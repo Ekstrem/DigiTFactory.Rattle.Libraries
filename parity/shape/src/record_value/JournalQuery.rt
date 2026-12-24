@@ -1,0 +1,4 @@
+#![dialect(Rust)]
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct JournalQuery(u64);

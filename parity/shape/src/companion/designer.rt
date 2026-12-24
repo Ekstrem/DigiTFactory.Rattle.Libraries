@@ -1,0 +1,4 @@
+// Companion unit: same type, no second declaration and no exemption for arbitrary files.
+impl super::JournalQuery {
+    pub fn id(&self) -> u64 { self.0 }
+}

@@ -1,0 +1,4 @@
+#![dialect(Rust)]
+
+pub struct JournalQuery(pub u64);
+mod designer;

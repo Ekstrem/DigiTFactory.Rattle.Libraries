@@ -5,15 +5,33 @@ import json
 import sys
 from pathlib import Path
 
-from .domain import analyze, matrix
+from . import crosscutting, domain
+from .syntax import Source
+
+
+def inspect_file(path, suite):
+    source = Source(path.read_bytes())
+    result = (domain.inspect_source(source) if suite != 'crosscutting' else
+              {'operations': [], 'diagnostics': [], 'gaps': []})
+    if suite != 'domain':
+        if crosscutting.generated(source):
+            result['excluded'] = ['crosscutting: generated header']
+        else:
+            result['diagnostics'].extend(crosscutting.diagnostics(source, path.name))
+            result['diagnostics'].sort(key=lambda d: (d['line'], d['column'], d['id']))
+    return result
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('paths', nargs='+', type=Path)
     parser.add_argument('--json', action='store_true', help='emit the full matrix and diagnostics as JSON')
+    parser.add_argument('--suite', choices=('all', 'domain', 'crosscutting'), default='all',
+                        help='analyzer family; default: all')
     parser.add_argument('--require-operations', action='store_true', help='fail if no SeedWorks calls were found')
     args = parser.parse_args(argv)
+    if args.suite == 'crosscutting' and args.require_operations:
+        parser.error('--require-operations requires domain analysis')
     files = set()
     report = {}
     for path in args.paths:
@@ -23,7 +41,7 @@ def main(argv=None):
         files.update(found)
     for path in sorted(files):
         try:
-            report[path.as_posix()] = analyze(path.read_bytes())
+            report[path.as_posix()] = inspect_file(path, args.suite)
         except (ValueError, OSError) as exc:
             print(f'{path}: {exc}', file=sys.stderr)
             return 2
@@ -31,8 +49,10 @@ def main(argv=None):
         print(json.dumps(report, ensure_ascii=False, indent=2))
     else:
         for path, result in report.items():
+            for exclusion in result.get('excluded', []):
+                print(f'{path}: excluded {exclusion}')
             for row in result['operations']:
-                print(f'{path}:{row["line"]}: {matrix(row)}')
+                print(f'{path}:{row["line"]}: {domain.matrix(row)}')
             for item in result['diagnostics']:
                 print(f'{path}:{item["line"]}:{item["column"]}: {item["severity"]} {item["id"]}: '
                       f'{item["rule"]}: {item["message"]} ({item["help"]})')

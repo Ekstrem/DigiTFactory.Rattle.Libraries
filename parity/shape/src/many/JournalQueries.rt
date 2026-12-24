@@ -1,0 +1,12 @@
+#![dialect(Rust)]
+
+pub struct ListRecordsQuery(pub [u8; 16]);
+pub struct GetRecordByIdQuery(pub [u8; 16]);
+pub struct RecentDefaultsQuery(pub [u8; 16]);
+pub struct JournalPlacesQuery(pub [u8; 16]);
+pub struct JournalFantasiesQuery(pub [u8; 16]);
+pub struct ListRecordsHandler;
+pub struct GetRecordByIdHandler;
+pub struct RecentDefaultsHandler;
+pub struct JournalPlacesHandler;
+pub struct JournalFantasiesHandler;

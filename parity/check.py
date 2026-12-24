@@ -12,6 +12,7 @@ from pathlib import Path
 from contracts import inventory as compiler_probes
 from live import live_tests
 from native import ROOT, native_tests
+from shape import ORIGINS, inventory as shape_probes
 from specifications import inventory as analyzer_probes
 
 
@@ -20,6 +21,16 @@ UPSTREAM = f'https://github.com/Ekstrem/DigiTFactory.Libraries/blob/{REV}'
 HERE = Path(__file__).resolve().parent
 METHOD = re.compile(r'^[ \t]*\[(Fact|Theory)\]((?:\s*\[(?:MemberData|InlineData).*\])*)'
                     r'\s*public (?:async )?(?:void|Task) (\w+)\(', re.M)
+ACCEPTED = {
+    'QG615_NestedPrivateAndFileLocalTypes_AreAllowed',
+    'QG615_PartialCompanion_HasSafeFileNameException',
+    'QG615_GeneratedCode_IsNotAnalyzed',
+    'QG616_ToListAtCallBoundary_IsAllowed',
+    'QG616_LazySinglePassPipeline_IsAllowed',
+    'QG616_IntentionalMutableCopy_IsAllowed',
+    'QG616_SnapshotWithoutMaterializedCollectionUse_IsAllowed',
+    'QG616_CustomSameNamedToList_IsNotConfusedWithLinq',
+}
 
 
 def require(condition, message):
@@ -88,6 +99,13 @@ def report(cases, gates, diagnostics):
     postgres = live_tests()
     probes = compiler_probes()
     clients = analyzer_probes()
+    shapes = shape_probes()
+    require(not (clients.keys() & shapes.keys()), 'Duplicate analyzer clients')
+    clients.update(shapes)
+    expected_shape = {key: 'analyze::' + ORIGINS[int(origin.split('#L')[1])] for key, (_, origin) in cases.items()
+                      if '/CodeShapeAnalyzerTests.cs#L' in origin}
+    require(len(expected_shape) == len(ORIGINS) == 20 and all(mapped.get(k) == v for k, v in expected_shape.items()),
+            'Missing or substituted CodeShape analyzer case')
     require(set(mapped) <= set(cases), f'Unknown scenarios: {set(mapped) - set(cases)}')
     require(set(partial) <= set(gates), 'Unknown QG')
 
@@ -142,9 +160,13 @@ def report(cases, gates, diagnostics):
         'В строках «компилятор» допуск означает компиляцию корректного API, отказ — ожидаемую причину '
         'в отмеченной строке. Это проверка конкретных ограничений типов, не перенос Roslyn один к одному. '
         'При пропуске стадии компилятор проверяет число аргументов, но не имя пропущенной стадии.', '',
-        f'[Статический анализ](../analyzers/README.md): {len(clients)} примеров. Все обязаны компилироваться Rattle. '
+        f'[Статический анализ](../analyzers/README.md): число примеров — {len(clients)}. Все обязаны компилироваться Rattle. '
         'Допуск и отказ здесь проверяет анализатор по точным диагностикам и матрицам стадий. Некорректная комбинация '
         'WithoutValidation после регистрации спецификаций в исходном API не имеет прямого аналога и не засчитана.', '',
+        '[CodeShape](shape/__init__.py): 11 случаев QG-615 и 9 случаев QG-616. Сопоставляются '
+        'форма типа и файла, а не семантика class/record в CLR. Вместо partial проверяется отдельный файл impl, '
+        'вместо прямого ToList — collect в Vec. [Оригинальные xUnit](../compat/analyzers/verify.py) запускаются отдельно. '
+        'Ещё семь клиентов QG-602/603 не увеличивают число перенесённых xUnit.', '',
         '| Проект .NET | Случаев | Есть связь | Нет связи |', '|---|---:|---:|---:|',
     ]
     for project, total in sorted(projects.items()):
@@ -163,6 +185,9 @@ def report(cases, gates, diagnostics):
         if number in partial:
             note, *names = partial[number]
             require(len(set(names)) >= 2 and note, f'Need controls: QG-{number}')
+            if number in ('004', '602', '603', '615', '616'):
+                require({clients[name.removeprefix('analyze::')][1] for name in names if name.startswith('analyze::')}
+                        == {'допуск', 'отказ'}, f'Need positive and negative analyzer cases: QG-{number}')
             status = 'Частично: ' + note + '. ' + ', '.join(link(name, number) for name in names)
         elif number in ('604', '701'):
             what = 'сборка и наличие каждого теста в логе' if number == '604' else 'предупреждение для имён с менее чем двумя `_`'
@@ -190,8 +215,9 @@ def report(cases, gates, diagnostics):
                         target = link(name, gate)
                         mode, probe = name.split('::', 1)
                         allowed = (probes if mode == 'compile' else clients)[probe][1] == 'допуск'
-                        require(any(token in key for token in ('HasNoDiagnostic', 'DoesNotSpeculateWarning',
-                                                              'IsValidBusinessResult')) == allowed, key)
+                        positive = key in ACCEPTED or any(token in key for token in (
+                            'HasNoDiagnostic', 'DoesNotSpeculateWarning', 'IsValidBusinessResult'))
+                        require(positive == allowed, key)
                     else:
                         if project == 'CrossCutting.Tests':
                             require(name.startswith('crosscutting::') and list(mapped.values()).count(name) == 1,

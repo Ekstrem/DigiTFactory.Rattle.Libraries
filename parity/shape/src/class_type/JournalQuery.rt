@@ -1,0 +1,7 @@
+#![dialect(Rust)]
+
+pub struct JournalQuery { id: u64 }
+
+impl JournalQuery {
+    pub fn id(&self) -> u64 { self.id }
+}

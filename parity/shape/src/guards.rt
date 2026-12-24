@@ -1,0 +1,41 @@
+// Private stand-ins model forbidden third-party types. These are not library exports.
+struct DynamicAggregateRoot { id: u64 }
+struct AbstractAggregateFactory;
+struct Aggregate<T>(T);
+struct NotImplementedException;
+
+impl AbstractAggregateFactory {
+    fn new() -> Self { Self }
+}
+
+pub fn metadata_root() -> u64 {
+    let root = DynamicAggregateRoot { id: 8 };
+    root.id
+}
+
+pub fn metadata_factory() {
+    let _ = AbstractAggregateFactory::new();
+}
+
+pub fn generic_wrapper() -> u64 {
+    let item = Aggregate::<u64>(3);
+    item.0
+}
+
+trait BusinessAggregate<V: dtf_seedworks::ValueObject>: dtf_seedworks::Aggregate<dtf_seedworks::Guid, V> {}
+
+pub fn typed_aggregate<V: dtf_seedworks::ValueObject, A: dtf_seedworks::Aggregate<dtf_seedworks::Guid, V>>(item: &A) -> i64 {
+    dtf_seedworks::HasVersion::version(item)
+}
+
+pub fn exception_stub() {
+    let _ = NotImplementedException;
+}
+
+pub fn panic_stub() -> u64 {
+    panic!("not yet implemented: total")
+}
+
+pub fn concrete_result(valid: bool) -> Result<(), u8> {
+    if valid { Ok(()) } else { Err(1) }
+}

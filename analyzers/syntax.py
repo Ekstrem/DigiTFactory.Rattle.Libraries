@@ -156,7 +156,7 @@ class Source:
                         aliases[alias] = full
             elif item.type == 'function_item':
                 self.functions[qualified(item)] = item
-            elif item.type in ('enum_item', 'struct_item', 'mod_item'):
+            elif item.type in ('enum_item', 'struct_item', 'mod_item', 'trait_item', 'type_item', 'union_item'):
                 self.types.add(qualified(item))
             elif item.type == 'static_item':
                 self.globals.add(qualified(item))
@@ -181,7 +181,7 @@ class Source:
             if first in imports:
                 name = join(imports[first], tail)
                 break
-            if scope in self.seed_globs and first in ('commit', 'Rules', 'ValueObject'):
+            if scope in self.seed_globs and first in ('commit', 'Rules', 'ValueObject', 'Aggregate'):
                 local = join(prefix, first)
                 if local not in self.functions and local not in self.types:
                     return join('dtf_seedworks', name)

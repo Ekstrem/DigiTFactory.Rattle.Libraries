@@ -8,8 +8,8 @@ HELP = ('https://github.com/Ekstrem/DigiTFactory.Libraries/blob/'
         '86813b39ba50c00189b926cfbf6f0d57c764bc05/Docs/qg/01-domain.md#qg-')
 INFRASTRUCTURE = (
     'std::fs', 'std::io', 'std::net', 'std::process', 'std::env', 'std::thread',
-    'std::sync', 'std::cell', 'core::cell', 'core::sync', 'std::time::SystemTime',
-    'dtf_eventbus', 'dtf_postgres', 'dtf_seedworks::ReadRepository',
+    'std::sync', 'std::cell', 'core::cell', 'core::sync', 'std::time::SystemTime', 'std::time::Instant',
+    'dtf_eventbus', 'dtf_postgres', 'dtf_crosscutting', 'dtf_seedworks::ReadRepository',
     'dtf_seedworks::ReadModelStore', 'dtf_seedworks::ModelRepository',
     'dtf_seedworks::EventWriter', 'dtf_seedworks::EventBusProducer',
 )
@@ -108,7 +108,10 @@ def diagnostic(number, node, operation, rule, stage, message):
 
 
 def analyze(data):
-    source = Source(data)
+    return inspect_source(Source(data))
+
+
+def inspect_source(source):
     operations, diagnostics, gaps = [], [], []
     purity = {}
     for call in source.calls:

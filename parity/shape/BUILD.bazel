@@ -1,0 +1,21 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# Use separate crates to compile all of the different JournalQuery definitions under the
+# exact same filename. The CI target pattern :all must include every one (no manual tags).
+[
+    rattle_library(
+        name = "shape_" + root.split("/")[1],
+        root = root,
+        srcs = glob(["src/" + root.split("/")[1] + "/*.rt"]),
+        deps = ["@rattle//library/std"],
+        testonly = True,
+    )
+    for root in glob(["src/*/*.rt"], exclude = ["src/companion/designer.rt"])
+]
+
+rattle_library(
+    name = "guard_clients",
+    srcs = glob(["src/*.rt"]),
+    deps = ["@rattle//library/std", "//seedworks:dtf_seedworks"],
+    testonly = True,
+)

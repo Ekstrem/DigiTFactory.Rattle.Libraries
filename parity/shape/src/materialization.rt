@@ -1,0 +1,61 @@
+// QG-616: the method wants an already materialized, read-only collection.
+pub fn resolve_names(models: impl Iterator<Item = i32>) -> i32 {
+    let rows: Vec<i32> = models.collect();
+    if rows.is_empty() { return 0; }
+    let mut total = 0;
+    for row in &rows { total += *row; }
+    total
+}
+
+pub fn readonly_slice(models: &[i32]) -> i32 {
+    if models.is_empty() { return 0; }
+    let mut total = 0;
+    for row in models { total += *row; }
+    total
+}
+
+pub fn caller_boundary(models: impl Iterator<Item = i32>) -> i32 {
+    readonly_slice(&models.collect::<Vec<i32>>())
+}
+
+pub fn lazy_pass(models: impl Iterator<Item = i32>) -> usize {
+    models.filter(|row| *row > 0).count()
+}
+
+pub fn mutable_copy(models: impl Iterator<Item = i32>) -> usize {
+    let mut rows: Vec<i32> = models.collect();
+    rows.push(0);
+    rows.remove(0);
+    rows.sort();
+    rows.len()
+}
+
+pub fn return_snapshot(models: impl Iterator<Item = i32>) -> Vec<i32> {
+    let rows: Vec<i32> = models.collect();
+    rows
+}
+
+pub fn loop_after_collect(models: impl Iterator<Item = i32>) -> i32 {
+    let rows = models.collect::<Vec<i32>>();
+    let mut total = 0;
+    for row in rows { total += row; }
+    total
+}
+
+pub fn two_passes(models: impl Iterator<Item = i32>) -> usize {
+    let rows: Vec<i32> = models.collect();
+    let positive = rows.iter().filter(|row| **row > 0).count();
+    positive + rows.iter().filter(|row| **row <= 0).count()
+}
+
+struct Snapshot<I>(I);
+
+impl<I: Iterator<Item = i32>> Snapshot<I> {
+    fn collect(self) -> Vec<i32> { self.0.collect() }
+}
+
+pub fn custom_collect(models: impl Iterator<Item = i32>) -> usize {
+    let models = Snapshot(models);
+    let rows: Vec<i32> = models.collect();
+    rows.len()
+}

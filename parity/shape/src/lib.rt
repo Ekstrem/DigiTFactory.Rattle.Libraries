@@ -1,0 +1,5 @@
+#![dialect(Rust)]
+
+//! Compilation targets only; the forbidden clients must not run.
+pub mod guards;
+pub mod materialization;

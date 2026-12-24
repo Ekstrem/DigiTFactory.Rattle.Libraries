@@ -1,0 +1,8 @@
+#![dialect(Rust)]
+
+pub struct JournalQuery;
+struct FileImplementation;
+
+mod private {
+    struct State;
+}

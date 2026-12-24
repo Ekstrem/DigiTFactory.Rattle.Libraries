@@ -39,7 +39,8 @@ class Clients(unittest.TestCase):
 
     def test_public_cli_checks_compiling_clients_and_rejects_bad_inputs(self):
         def run(path):
-            return subprocess.run([sys.executable, '-B', '-m', 'analyzers', '--json', '--require-operations', path],
+            return subprocess.run([sys.executable, '-B', '-m', 'analyzers', '--suite', 'domain', '--json',
+                                   '--require-operations', path],
                                   cwd=Path(__file__).resolve().parents[1], text=True, capture_output=True)
         clean = run('parity/compile/src/accepted.rt')
         self.assertEqual(clean.returncode, 0, clean.stderr)
@@ -53,6 +54,13 @@ class Clients(unittest.TestCase):
 
 class Analysis(unittest.TestCase):
     # Parser-only edge cases. They are distinct from the clients built by Rattle.
+    def test_infrastructure_includes_crosscutting_and_the_monotonic_clock(self):
+        for symbol in ('dtf_crosscutting::resilience::Pipeline', 'std::time::Instant'):
+            report = scan(f'''use {symbol} as Adapter;
+                fn rule() {{ let _ = Adapter::new(); }}
+                fn run() {{ save(x, y, R::one(&rule), R::skip()); }}''')
+            self.assertEqual([d['id'] for d in report['diagnostics']], ['QG024'])
+
     def test_report_second_occurrence_per_declaration_and_stage(self):
         report = scan('''impl Aggregate {
           fn handle() { let alias = one;
