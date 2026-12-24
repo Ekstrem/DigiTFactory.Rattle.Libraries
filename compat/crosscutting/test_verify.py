@@ -66,6 +66,26 @@ class CrossCuttingControls(unittest.TestCase):
                 verify.main(Path('source-dotnet'))
             run.assert_not_called()
 
+    def test_bad_first_or_second_run_is_never_retried_or_ignored(self):
+        for fail_at in (1, 2):
+            calls = []
+
+            def execute(args, check, timeout):
+                self.assertTrue(check)
+                if args[0] == 'taskset':
+                    self.assertEqual(args[1:5], ['--cpu-list', '2', 'dotnet', 'test'])
+                    self.assertNotIn('--filter', args)
+                    calls.append(args)
+                    output = Path(args[args.index('--results-directory') + 1]) / 'original.trx'
+                    output.write_bytes(trx(self.passed if len(calls) != fail_at else []).getvalue())
+
+            with patch.object(verify.subprocess, 'check_output', return_value=verify.REVISION), \
+                    patch.object(verify.os, 'sched_getaffinity', create=True, return_value={4, 2}), \
+                    patch.object(verify.subprocess, 'run', side_effect=execute), \
+                    patch('builtins.print'), self.assertRaisesRegex(ValueError, 'Missing'):
+                verify.main(Path('source-dotnet'))
+            self.assertEqual(len(calls), fail_at)
+
 
 if __name__ == '__main__':
     unittest.main()

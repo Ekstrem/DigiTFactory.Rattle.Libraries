@@ -1,5 +1,6 @@
 """Run the pinned .NET 10 CrossCutting suite and verify each original Fact in TRX."""
 
+import os
 import subprocess
 import sys
 from collections import Counter
@@ -36,15 +37,23 @@ def main(source):
     revision = subprocess.check_output(['git', '-C', source, 'rev-parse', 'HEAD'], text=True, timeout=10)
     if revision.strip() != REVISION:
         raise ValueError('Expected the reviewed .NET revision')
+    peer = Path(__file__).resolve().with_name('Reference.csproj')
+    subprocess.run(['dotnet', 'build', peer, '-c', 'Release', f'-p:DtfSource={source}',
+                    '-p:WarningsAsErrors=NU1603'], check=True, timeout=180)
+    subprocess.run(['dotnet', peer.parent / 'bin/Release/net10.0/Reference.dll'], check=True, timeout=30)
     project = source / 'Examples' / 'CrossCutting.Tests' / f'{SUITE}.csproj'
     subprocess.run(['dotnet', 'build', project, '-c', 'Release', '-p:WarningsAsErrors=NU1603'],
                    check=True, timeout=180)
-    with TemporaryDirectory(prefix='dtf-crosscutting-') as work:
-        subprocess.run(['dotnet', 'test', project, '-c', 'Release', '--no-build', '--no-restore',
-                        '--results-directory', work, '--logger', 'trx;LogFileName=original.trx'],
-                       check=True, timeout=90)
-        check_trx(Path(work) / 'original.trx')
-    print(f'CrossCutting source OK: {len(TESTS)} original xUnit cases, none skipped')
+    # The original timeout test disposes its callback registration when the delay resumes.
+    # Constrain only this baseline to one logical CPU. Require both runs; never retry a failure.
+    cpu = min(os.sched_getaffinity(0))
+    for index in range(2):
+        with TemporaryDirectory(prefix='dtf-crosscutting-') as work:
+            subprocess.run(['taskset', '--cpu-list', str(cpu), 'dotnet', 'test', project, '-c', 'Release',
+                            '--no-build', '--no-restore', '--results-directory', work,
+                            '--logger', 'trx;LogFileName=original.trx'], check=True, timeout=90)
+            check_trx(Path(work) / 'original.trx')
+            print(f'CrossCutting source OK: {len(TESTS)} original xUnit cases, none skipped; CPU {cpu}, pass {index+1}/2')
 
 
 if __name__ == '__main__':
