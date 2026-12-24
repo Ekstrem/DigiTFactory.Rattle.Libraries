@@ -1,0 +1,68 @@
+use dtf_crosscutting::http::Method;
+use dtf_eventbus::{CommandQueue, DeliveryError, Projection};
+use dtf_seedworks::{Cancellation, Command, DomainEvent, Outcome, Row};
+use dtf_testing::{FixtureError, Journal, ProjectionCheck};
+use journal_api::{Read, Search, Write, routes};
+use journal_contracts::Record;
+use journal_domain::Field;
+use journal_storage::amounts;
+use std::sync::{Arc, Mutex};
+
+fn metadata(version: i64, token: u8) -> Command {
+    Command { correlation_token: [token; 16], name: "Record".to_string(), subject: "tester".to_string(), version }
+}
+
+#[test]
+fn command_and_query_posts_use_distinct_ports() {
+    let api = routes().unwrap();
+    assert_eq!(api.get("Record"), Some(&Write::route()));
+    assert_eq!(api.get("Find"), Some(&Read::route()));
+    assert_eq!(Write::route().method, Method::Post);
+    assert_eq!(Read::route().method, Method::Post);
+    let id = [1; 16];
+    let ct = Cancellation::new();
+    let store = Arc::new(Mutex::new(Journal::<Field>::new()));
+    let view = Arc::new(Mutex::new(amounts()));
+    let writer = store.clone();
+    let worker = view.clone();
+    let queue = CommandQueue::start(4,
+        move |e: &DomainEvent<Field>| writer.lock().unwrap().append(e),
+        move |e| worker.lock().unwrap().apply(e),
+        |_, _| panic!("projection failed"),
+    ).unwrap();
+    let first = Write.post(&queue, &*store, Record { id, expected: 0, amount: 12 }, metadata(42, 1), &ct).unwrap();
+    assert_eq!(first.projection, Projection::Queued);
+    assert_eq!(store.lock().unwrap().len(), 1);
+    let rejected = Write.post(&queue, &*store, Record { id, expected: 42, amount: 0 }, metadata(46, 2), &ct).unwrap();
+    assert_eq!(rejected.result.outcome(), Outcome::Exception);
+    assert_eq!(rejected.projection, Projection::NotPublished);
+    assert_eq!(store.lock().unwrap().len(), 1);
+    let second = Write.post(&queue, &*store, Record { id, expected: 42, amount: 18 }, metadata(50, 3), &ct).unwrap();
+    assert_eq!(second.projection, Projection::Queued);
+    let stale = Write.post(&queue, &*store, Record { id, expected: 42, amount: 21 }, metadata(60, 4), &ct);
+    assert!(matches!(stale, Err(DeliveryError::Durable(FixtureError::VersionConflict))));
+    queue.shutdown();
+
+    let mut live = view.lock().unwrap();
+    let saved = store.lock().unwrap();
+    assert_eq!(saved.len(), 2);
+    let before = live.rows().clone();
+    // Both calls are reads. The query accepts only the projection's read port.
+    assert_eq!(Read.post(&mut *live, id, Search { minimum: 18 }, &ct).unwrap(), Some(Row { id, version: 50, data: 18 }));
+    assert_eq!(Read.post(&mut *live, id, Search { minimum: 19 }, &ct).unwrap(), None);
+    assert_eq!(Read.post(&mut *live, [9; 16], Search { minimum: 0 }, &ct).unwrap(), None);
+    assert_eq!(live.rows(), &before);
+    assert_eq!(saved.len(), 2);
+
+    let mut clean = amounts();
+    ProjectionCheck::Rebuild.verify(|| Ok(before.clone()), || {
+        saved.rebuild(&mut clean)?;
+        Ok::<_, FixtureError>(clean.rows().clone())
+    }).unwrap();
+    ProjectionCheck::Redelivery.verify(|| Ok(before.clone()), || {
+        live.apply(second.result.event().unwrap())?;
+        assert_eq!(live.rows(), &before);
+        live.apply(first.result.event().unwrap())?;
+        Ok::<_, FixtureError>(live.rows().clone())
+    }).unwrap();
+}

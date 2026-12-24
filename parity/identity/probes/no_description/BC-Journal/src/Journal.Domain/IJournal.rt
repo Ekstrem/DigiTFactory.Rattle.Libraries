@@ -1,0 +1,4 @@
+#![dialect(Rust)]
+
+pub trait IJournal: dtf_seedworks::BoundedContext {}
+// Valid as a declaration; insufficient for a service that must supply the description.

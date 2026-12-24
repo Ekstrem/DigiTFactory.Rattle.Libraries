@@ -1,0 +1,6 @@
+#![dialect(Rust)]
+
+use dtf_seedworks::Guid;
+
+/// Internal command, after binding path and payload. The subject is not request data.
+pub struct Record { pub id: Guid, pub expected: i64, pub amount: i32 }

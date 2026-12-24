@@ -1,0 +1,4 @@
+#![dialect(Rust)]
+
+use dtf_seedworks::BoundedContext as Base;
+pub trait IPrivacy: Base {}

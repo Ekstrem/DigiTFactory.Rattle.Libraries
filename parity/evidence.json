@@ -1,5 +1,17 @@
 {
   "tests": {
+    "CommandController_IsAllowed": "analyze::command_controller",
+    "QueryController_IsAllowed": "analyze::query_controller",
+    "InternalController_IsAllowed": "analyze::internal",
+    "ContextNamedController_IsReported": "analyze::context_controller",
+    "PrivacyController_IsReported": "analyze::privacy_controller",
+    "NonControllerClass_IsIgnored": "analyze::non_controller",
+    "ControllerWithoutApiControllerAttribute_IsIgnored": "analyze::no_attribute",
+    "JournalContext_MatchingAssemblyAndPath_IsAllowed": "analyze::journal_context",
+    "WrongMarkerName_IsReported": "analyze::wrong_marker",
+    "PathBelongsToAnotherContext_IsReported": "analyze::wrong_folder",
+    "AssemblyOnly_MatchingName_IsAllowed": "analyze::project_only",
+    "NonMarkerInterface_IsIgnored": "analyze::non_marker",
     "QG017_WhenCanonicalChain_HasNoDiagnostic[inline:48]": "compile::both_stages",
     "QG017_WhenCanonicalChain_HasNoDiagnostic[inline:49]": "compile::state_only",
     "QG017_WhenCanonicalChain_HasNoDiagnostic[inline:50]": "compile::command_only",
@@ -103,6 +115,8 @@
     "Registry_WhenUnknownType_ShouldThrow": "serialization::registry_when_unknown_should_reject_type"
   },
   "partial_gates": {
+    "002": ["Флаг --require-context проверяет один маркер на набор файлов домена. Без глобального разрешения типов", "analyze::journal_context", "analyze::no_marker"],
+    "003": ["Явный BoundedContext::description для типа маркера. Содержимое Context проверяется на примере события, не у каждого сервиса", "analyze::journal_description", "analyze::no_description", "seedworks::marker_supplies_explicit_wire_identity_to_event", "journal_domain_tests::record_when_positive_emits_journal_amount"],
     "004": ["Как QG-602: запрещены известные динамические и generic обёртки, разрешён штатный trait. Не требует реализации trait каждым фактическим агрегатом", "analyze::typed_aggregate", "analyze::metadata_root", "analyze::generic_wrapper"],
     "008": ["Проверена независимость кандидата и исходной модели в примере. Не запрещает изменяемое внутреннее состояние VO в пользовательском коде", "seedworks::result_retains_both_models_without_expanding_event_delta", "testing::provider_rejects_substituted_snapshots_and_mismatched_candidates_without_writing"],
     "009": ["commit сохраняет обе модели и метаданные даже при отказе. Не проверяет заполнение метаданных всеми вызывающими", "seedworks::result_retains_both_models_without_expanding_event_delta", "seedworks::blocked_result_retains_candidate_but_no_event", "seedworks::restored_key_overrides_untrusted_command_version_and_token"],
@@ -128,6 +142,9 @@
     "310": ["Раздельные схемы и соединения в сценариях PostgreSQL. Нет статического контроля прав доступа и конфигурации сервиса", "postgres::durable_queue_rebuild_and_redelivery_match", "postgres::failed_projection_recovers_without_resending_command"],
     "311": ["Нельзя передать changes напрямую в json::stringify. Не контролирует ручную конвертацию и сторонние сериализаторы", "compile::typed_storage", "compile::raw_changes", "serialization::envelope_when_null_or_unknown_should_not_erase_delta"],
     "312": ["Типизированная запись сохраняет command.version. Только период снимков зависит от числа событий. Нет анализа произвольных вызовов импорта", "seedworks::event_keys_distinguish_acted_on_and_recorded_versions", "postgres::typed_deltas_preserve_keys_and_rollback_invalid_data", "postgres::simultaneous_writers_cannot_branch_from_one_head", "postgres::snapshots_follow_per_stream_event_counts", "postgres::snapshots_reject_backfill_and_mismatched_metadata"],
+    "401": ["Для объявленных команд нового профиля только POST. POST с фильтром чтения не становится командой. Проверка эффектов лишь на примере", "crosscutting::routes_require_matching_methods_and_filter_schema", "crosscutting::routes_enforce_deployment_roles_for_both_posts", "journal_integration_tests::command_and_query_posts_use_distinct_ports"],
+    "402": ["Для новых маршрутов профиль ADR-008, а не старая форма .NET. Не проверяет все привязки и публикацию схем", "crosscutting::routes_validate_version_group_and_resource_segments", "crosscutting::routes_require_declared_event_method_and_path", "crosscutting::routes_reject_malformed_templates", "crosscutting::routes_preserve_explicit_legacy_addresses", "crosscutting::routes_reject_conflicts_without_partial_registration"],
+    "410": ["Имена реализаций ApiController, не произвольных обработчиков. Назначение маршрута проверяется отдельно по ADR-008", "analyze::command_controller", "analyze::query_controller", "analyze::internal", "analyze::context_controller", "analyze::privacy_controller", "analyze::non_controller", "analyze::no_attribute", "crosscutting::routes_keep_command_and_query_posts_distinct"],
     "602": ["AST конструкторов, impl и базовых trait, прямые импорты и локальные псевдонимы. Нет общего разрешения символов, фабрик и раскрытия макросов", "analyze::typed_aggregate", "analyze::metadata_root", "analyze::metadata_factory", "analyze::generic_wrapper"],
     "603": ["Явные заглушки по именам и литералам, не распознаёт произвольный пустой код", "analyze::exception_stub", "analyze::panic_stub", "analyze::concrete_result"],
     "606": ["Full ES и SnapshotAfterN восстанавливают историю из событий. Контрпример StateOnly хранит только текущее состояние. Нет контроля выбора стратегии в сервисе", "postgres::snapshots_preserve_history_and_tokens", "postgres::manual_snapshot_replays_only_the_tail", "postgres::corrupt_and_orphan_snapshots_fail_closed", "postgres::state_only_merges_deltas_and_tracks_current_tokens"],
@@ -137,6 +154,7 @@
     "614": ["Проверена регистрация и выполнение проб, не публикация HTTP-маршрута и не анализ точки входа сервиса", "crosscutting::named_dependency_runs_once_and_reports_healthy", "crosscutting::failed_probe_reports_original_error_without_copying", "crosscutting::health_registry_filters_tags_rejects_duplicates_and_preserves_false"],
     "615": ["Явно видимые struct, trait, enum и union в файлах сервиса. Не раскрывает макросы и не устанавливает происхождение метки генератора", "analyze::journal_queries", "analyze::wrong_filename", "analyze::private_types", "analyze::companion_impl", "analyze::generated_header"],
     "616": ["Проверяет прямое сохранение итератора в локальный Vec и последующее использование. Не доказывает разрешение произвольных методов и типов", "analyze::resolve_names", "analyze::readonly_slice", "analyze::caller_boundary", "analyze::loop_after_collect", "analyze::two_passes", "analyze::custom_collect"],
+    "619": ["Маркер trait, имя проекта и каталог BC-*; локальные supertrait, без транзитивного анализа других файлов. Не изменяет wire-имя", "analyze::journal_context", "analyze::wrong_marker", "analyze::wrong_folder", "analyze::project_only", "analyze::non_marker", "seedworks::marker_supplies_explicit_wire_identity_to_event"],
     "704": ["Сквозной путь через реальные SQL, очередь и проекцию. Контекст Scalar, не сервисные потоки Manual и Garmin", "postgres::durable_queue_rebuild_and_redelivery_match", "postgres::failed_projection_recovers_without_resending_command"],
     "707": ["ProjectionCheck на двух настоящих таблицах с повторным rebuild. Нет проверки обязательных тестов самого владельца", "testing::rebuild_when_different_should_report_mismatch", "testing::redelivery_when_changed_should_report_mismatch", "postgres::durable_queue_rebuild_and_redelivery_match", "postgres::persistent_versioned_upsert"],
     "708": ["Чистый кластер, начальные DDL и запись MV, а также откат ошибочного DDL. Не проверены миграции и схемы самих сервисов", "postgres::default_migration_provider", "postgres::failed_migration_is_not_committed", "postgres::persistent_versioned_upsert", "postgres::failed_projection_recovers_without_resending_command"]

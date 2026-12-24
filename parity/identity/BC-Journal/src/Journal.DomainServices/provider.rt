@@ -1,0 +1,13 @@
+#![dialect(Rust)]
+
+use dtf_eventbus::{CommandQueue, Completion, DeliveryError};
+use dtf_seedworks::{Cancellation, Command, ModelRepository, Version};
+use journal_contracts::Record;
+use journal_domain::{Field, record};
+
+pub fn submit<E: Send + 'static>(queue: &CommandQueue<Field, E>, repo: &mut dyn ModelRepository<Field, E>,
+    input: Record, metadata: Command, ct: &Cancellation) -> Result<Completion<Field, E>, DeliveryError<E>>
+{
+    queue.execute(repo, input.id, Version::Expected(input.expected), ct,
+        |old| record(old, metadata, input.amount))
+}

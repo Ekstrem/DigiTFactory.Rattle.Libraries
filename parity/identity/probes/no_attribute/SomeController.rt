@@ -1,0 +1,5 @@
+#![dialect(Rust)]
+
+trait ControllerBase {}
+pub struct SomeController;
+impl ControllerBase for SomeController {}

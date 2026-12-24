@@ -1,0 +1,23 @@
+#![dialect(Rust)]
+
+use dtf_eventbus::{CommandQueue, DeliveryError, Receipt};
+use dtf_seedworks::{Cancellation, Command, Guid, ModelRepository, ReadRepository, Row, StoreError};
+use journal_contracts::Record;
+use journal_domain::Field;
+use std::sync::Mutex;
+
+pub fn record<E: Send + 'static, R: ModelRepository<Field, E>>(queue: &CommandQueue<Field, E>, store: &Mutex<R>,
+    input: Record, metadata: Command, ct: &Cancellation) -> Result<Receipt<Field>, DeliveryError<E>>
+{
+    let pending = {
+        let mut reader = store.lock().unwrap();
+        journal_services::submit(queue, &mut *reader, input, metadata, ct)?
+    };
+    pending.wait()
+}
+
+pub fn query<E>(view: &mut dyn ReadRepository<i32, E>, id: Guid, minimum: i32, ct: &Cancellation)
+    -> Result<Option<Row<i32>>, StoreError<E>>
+{
+    Ok(view.get(id, ct)?.filter(|row| row.data >= minimum))
+}

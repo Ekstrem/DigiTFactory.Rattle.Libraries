@@ -1,0 +1,6 @@
+#![dialect(Rust)]
+
+pub struct CommandController;
+impl dtf_crosscutting::routing::ApiController for CommandController {}
+
+struct SomeDomainService;

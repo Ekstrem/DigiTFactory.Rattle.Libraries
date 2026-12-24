@@ -1,0 +1,17 @@
+#![dialect(Rust)]
+
+use dtf_seedworks::DomainEvent;
+use dtf_testing::{FixtureError, View};
+use journal_domain::Field;
+
+pub fn amounts() -> View<Field, i32> {
+    View::new(project)
+}
+
+fn project(previous: Option<&i32>, event: &DomainEvent<Field>) -> Result<i32, FixtureError> {
+    match event.changes().get(&"Amount".to_string()) {
+        Some(Some(amount)) => Ok(amount.0),
+        None => previous.copied().ok_or(FixtureError::InvalidDelta),
+        _ => Err(FixtureError::InvalidDelta),
+    }
+}

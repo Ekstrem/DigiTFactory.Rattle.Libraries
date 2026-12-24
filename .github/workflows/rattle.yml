@@ -76,21 +76,28 @@ jobs:
       - name: Compile Rattle libraries without proofs
         working-directory: dtf
         run: ../bazel build --output_groups=code $LIBRARIES
-      - name: Compile analyzer clients and verify exact domain and cross-cutting diagnostics
+      - name: Compile analyzer clients and check diagnostics, project layout and identities
         working-directory: dtf
         run: |
-          ../bazel build --output_groups=code //parity/specifications:specification_clients //parity/shape:all //parity/compile:accepted
+          ../bazel build --output_groups=code //parity/specifications:specification_clients //parity/shape:all //parity/compile:accepted //parity/identity/...
           /usr/bin/python3.12 -m venv "$RUNNER_TEMP/analysis"
           py="$RUNNER_TEMP/analysis/bin/python"
           "$py" -m pip install --only-binary=:all: --require-hashes -r analyzers/requirements.txt
           "$py" -m analyzers --suite domain --require-operations parity/compile/src/accepted.rt
-          "$py" -m unittest -v analyzers.test_domain analyzers.test_crosscutting analyzers.test_materialization
+          service=parity/identity/BC-Journal
+          "$py" -m analyzers.structure "$service"
+          "$py" -m analyzers --require-context --require-operations "$service/src/Journal.Domain"
+          "$py" -m analyzers --require-controller "$service/src/Journal.Api"
+          "$py" -m analyzers "$service/src"
+          "$py" -m unittest -v analyzers.test_domain analyzers.test_crosscutting analyzers.test_materialization analyzers.test_identity analyzers.test_structure
       - name: Run native Rattle tests without proofs
         working-directory: dtf
         shell: bash
         run: |
           set -euo pipefail
-          ../bazel test --color=no --curses=no --keep_going --test_output=all //seedworks:seedworks_test //eventbus:eventbus_test //testing:testing_test //serialization:serialization_test //transport:transport_test //crosscutting:crosscutting_test 2>&1 | tee "$RUNNER_TEMP/native.log"
+          ../bazel test --color=no --curses=no --keep_going --test_output=all //seedworks:seedworks_test //eventbus:eventbus_test //testing:testing_test //serialization:serialization_test //transport:transport_test //crosscutting:crosscutting_test \
+            //parity/identity/BC-Journal/src/Journal.Domain.Tests:domain_test \
+            //parity/identity/BC-Journal/src/Journal.IntegrationTests:integration_test 2>&1 | tee "$RUNNER_TEMP/native.log"
           python3 parity/native.py "$RUNNER_TEMP/native.log"
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:

@@ -9,6 +9,12 @@ pub struct Context {
     pub microservice_version: i32,
 }
 
+/// Service-specific markers extend this trait. The wire name and version are explicit:
+/// neither a renamed project nor a new build should silently change event metadata.
+pub trait BoundedContext {
+    fn description() -> Context;
+}
+
 /// Use a closed enum of typed values per context, not a stringified payload.
 pub trait ValueObject: Clone + PartialEq {
     fn context() -> Context;

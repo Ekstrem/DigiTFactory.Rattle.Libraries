@@ -3,6 +3,7 @@
 pub mod health;
 pub mod http;
 pub mod resilience;
+pub mod routing;
 
 #[cfg(test)]
 mod tests;

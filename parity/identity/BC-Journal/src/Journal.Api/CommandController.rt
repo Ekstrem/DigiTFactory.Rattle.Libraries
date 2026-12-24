@@ -1,0 +1,25 @@
+use dtf_crosscutting::http::Method;
+use dtf_crosscutting::routing::{ApiController, Operation, Profile, Route};
+use dtf_eventbus::{CommandQueue, DeliveryError, Receipt};
+use dtf_seedworks::{Cancellation, Command, ModelRepository};
+use journal_contracts::Record;
+use journal_domain::Field;
+use std::sync::Mutex;
+
+pub struct CommandController;
+impl ApiController for CommandController {}
+
+impl CommandController {
+    pub fn route() -> Route<'static> {
+        Route {
+            operation_id: "Record", method: Method::Post, path: "/api/v1/commands/records/{id}",
+            profile: Profile::Versioned { api_version: "1.0.0", operation: Operation::Command("records") },
+        }
+    }
+
+    pub fn post<E: Send + 'static, R: ModelRepository<Field, E>>(&self, queue: &CommandQueue<Field, E>,
+        store: &Mutex<R>, input: Record, metadata: Command, ct: &Cancellation) -> Result<Receipt<Field>, DeliveryError<E>>
+    {
+        journal_application::record(queue, store, input, metadata, ct)
+    }
+}

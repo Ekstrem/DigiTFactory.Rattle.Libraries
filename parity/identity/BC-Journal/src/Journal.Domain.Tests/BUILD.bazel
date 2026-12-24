@@ -1,0 +1,20 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "dtf_journal_domain_tests",
+    root = "lib.rt",
+    srcs = glob(["*.rt"]),
+    deps = [
+        "@rattle//library/std",
+        "//seedworks:dtf_seedworks",
+        "//parity/identity/BC-Journal/src/Journal.Domain:journal_domain",
+    ],
+    testonly = True,
+)
+
+rattle_test(
+    name = "domain_test",
+    crate = ":dtf_journal_domain_tests",
+    proved = False,
+    size = "small",
+)

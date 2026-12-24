@@ -1,0 +1,28 @@
+use dtf_seedworks::{Command, Context, Model, Outcome};
+use journal_domain::{Field, record};
+
+fn metadata() -> Command {
+    Command { correlation_token: [4; 16], name: "Record".to_string(), subject: "tester".to_string(), version: 42 }
+}
+
+#[test]
+fn record_when_positive_emits_journal_amount() {
+    let result = record(&Model::empty([2; 16]), metadata(), 15);
+    assert_eq!(result.outcome(), Outcome::Success);
+    let event = result.event().unwrap();
+    assert_eq!(event.context(), Context { name: "Journal", microservice_version: 1 });
+    assert_eq!(event.changes().get(&"Amount".to_string()), Some(&Some(Field(15))));
+    assert_eq!(event.command(), &metadata());
+}
+
+#[test]
+fn record_when_nonpositive_blocks_without_event() {
+    let old = Model::empty([2; 16]);
+    for n in [0, -1] {
+        let result = record(&old, metadata(), n);
+        assert_eq!(result.outcome(), Outcome::Exception);
+        assert_eq!(result.reasons()[0], "positive amount required");
+        assert!(result.event().is_none());
+        assert!(old.values().is_empty());
+    }
+}

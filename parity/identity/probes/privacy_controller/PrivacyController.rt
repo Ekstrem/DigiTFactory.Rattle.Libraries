@@ -1,0 +1,5 @@
+#![dialect(Rust)]
+
+use dtf_crosscutting::routing::*;
+pub struct PrivacyController;
+impl ApiController for PrivacyController {}

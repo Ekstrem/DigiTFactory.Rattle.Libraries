@@ -1,0 +1,151 @@
+//! Registration metadata only: no dispatch, authorization or schema/parameter binding.
+//! The caller supplies the published contract, not a profile inferred from a request.
+//! Both profiles accept absolute paths of unescaped URI-unreserved literals and whole
+//! `{name}` segments. Parameter and filter schema names use `[A-Za-z_][A-Za-z0-9_]*`.
+use crate::http::Method;
+
+/// A type witness at registration, not a handler or proof of its side effects.
+pub trait ApiController {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role { All, Command, Query, Event }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Operation<'a> {
+    /// POST with the command contract's literal uriName.
+    Command(&'a str),
+    /// GET with the query contract's literal uriName.
+    Query(&'a str),
+    /// POST remains a read. Only the local schema name is checked here.
+    QueryFilter { uri_name: &'a str, schema: &'a str },
+    /// Exact declaration from the HTTP event contract; there is no default verb.
+    Event { method: Method, path: &'a str },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Profile<'a> {
+    /// No declared role: preserve the method and template only under Role::All.
+    Legacy,
+    /// Canonical decimal major.minor.patch only. The path carries just the major.
+    Versioned { api_version: &'a str, operation: Operation<'a> },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Route<'a> {
+    pub operation_id: &'a str,
+    pub method: Method,
+    pub path: &'a str,
+    pub profile: Profile<'a>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteError {
+    InvalidOperationId, InvalidVersion, InvalidPath, InvalidMethod, InvalidSchema,
+    EventMismatch, WrongRole, DuplicateOperationId, DuplicateRoute,
+}
+
+/// One active API. Keep the unmodified contract alongside its conflict key.
+pub struct Routes<'a> {
+    role: Role,
+    entries: Vec<(Route<'a>, String)>,
+}
+
+impl<'a> Routes<'a> {
+    pub fn new() -> Self { Self::for_role(Role::All) }
+
+    pub fn for_role(role: Role) -> Self { Self { role, entries: Vec::new() } }
+
+    pub fn get(&self, operation_id: &str) -> Option<&Route<'a>> {
+        for (route, _) in &self.entries {
+            if route.operation_id == operation_id { return Some(route); }
+        }
+        None
+    }
+
+    pub fn register<C: ApiController>(&mut self, _: &C, route: Route<'a>) -> Result<(), RouteError> {
+        if route.operation_id.is_empty() || route.operation_id.trim() != route.operation_id {
+            return Err(RouteError::InvalidOperationId);
+        }
+        let path = route.path.strip_prefix('/').ok_or(RouteError::InvalidPath)?;
+        let segments: Vec<&str> = path.split('/').collect();
+        let key = normalize(&segments)?;
+        let role = route.validate(&segments)?;
+        if self.role != Role::All && self.role != role { return Err(RouteError::WrongRole); }
+        for (known, template) in &self.entries {
+            if known.operation_id == route.operation_id { return Err(RouteError::DuplicateOperationId); }
+            if known.method == route.method && template == &key { return Err(RouteError::DuplicateRoute); }
+        }
+        self.entries.push((route, key));
+        Ok(())
+    }
+}
+
+impl Route<'_> {
+    fn validate(&self, segments: &[&str]) -> Result<Role, RouteError> {
+        let (version, operation) = match self.profile {
+            Profile::Legacy => return Ok(Role::All),
+            Profile::Versioned { api_version, operation } => (api_version, operation),
+        };
+        let major = version_major(version)?;
+        if segments.len() < 4 || segments[0] != "api" || segments[1].strip_prefix('v') != Some(major) {
+            return Err(RouteError::InvalidPath);
+        }
+        let (role, group, name, method) = match operation {
+            Operation::Command(name) => (Role::Command, "commands", name, Method::Post),
+            Operation::Query(name) => (Role::Query, "queries", name, Method::Get),
+            Operation::QueryFilter { uri_name, schema } => {
+                if !identifier(schema) { return Err(RouteError::InvalidSchema); }
+                (Role::Query, "queries", uri_name, Method::Post)
+            }
+            Operation::Event { method, path } => {
+                if segments[2] != "events" { return Err(RouteError::InvalidPath); }
+                if self.method != method || self.path != path { return Err(RouteError::EventMismatch); }
+                return Ok(Role::Event);
+            }
+        };
+        if segments[2] != group || segments[3] != name || !literal(name) {
+            return Err(RouteError::InvalidPath);
+        }
+        if self.method != method { return Err(RouteError::InvalidMethod); }
+        Ok(role)
+    }
+}
+
+fn version_major(version: &str) -> Result<&str, RouteError> {
+    let (major, rest) = version.split_once('.').ok_or(RouteError::InvalidVersion)?;
+    let (minor, patch) = rest.split_once('.').ok_or(RouteError::InvalidVersion)?;
+    for part in [major, minor, patch] {
+        if part.is_empty() || (part.len() > 1 && part.starts_with('0')) || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(RouteError::InvalidVersion);
+        }
+    }
+    Ok(major)
+}
+
+fn identifier(text: &str) -> bool {
+    !text.is_empty() && !text.as_bytes()[0].is_ascii_digit() &&
+        text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn literal(text: &str) -> bool {
+    !text.is_empty() && text != "." && text != ".." &&
+        text.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
+}
+
+fn normalize(segments: &[&str]) -> Result<String, RouteError> {
+    let mut key = String::new();
+    let mut names = Vec::new();
+    for &segment in segments {
+        key.push('/');
+        if let Some(rest) = segment.strip_prefix('{') {
+            let name = rest.strip_suffix('}').ok_or(RouteError::InvalidPath)?;
+            if !identifier(name) || names.contains(&name) { return Err(RouteError::InvalidPath); }
+            names.push(name);
+            key.push_str("{}");
+        } else {
+            if !literal(segment) { return Err(RouteError::InvalidPath); }
+            key.push_str(segment);
+        }
+    }
+    Ok(key)
+}

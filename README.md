@@ -8,6 +8,8 @@
 
 В `dtf_seedworks` контекст задаёт закрытый тип `V: ValueObject`, например enum со строго типизированными вариантами. Создай модель `Model<V>` и передай в `commit` исходную модель, кандидата, правила команды и правила состояния. Примеры — [тесты](seedworks/src/tests.rt).
 
+Для сервисов объяви [маркер](parity/identity/BC-Journal/src/Journal.Domain/IJournal.rt) `IJournal: BoundedContext`. У [типа значений](parity/identity/BC-Journal/src/Journal.Domain/Amount.rt) реализуй маркер и `BoundedContext::description()`; верни это описание из `ValueObject::context()`. Имя и версия для хранения задаются явно. Перенос или переименование проекта не должен менять данные исторических событий.
+
 ```rattle
 let next = old.candidate(command).with("n", Some(Field::Number(12)));
 let result = commit(&old, &next, Rules::one(&can_change), Rules::one(&valid_state));
@@ -159,7 +161,7 @@ python3 compat/transport.py compat/event-dotnet/bin/Release/net8.0/Reference.dll
 
 ## CrossCutting
 
-`//crosscutting:dtf_crosscutting` — только `std` и `dtf_seedworks`. См. [17 тестов](crosscutting/src/tests.rt) и [проверку исходных шести xUnit](compat/crosscutting/verify.py). Успех тестов библиотечной политики не означает, что сервис зарегистрировал пробу или применил политику ко всем зависимостям.
+`//crosscutting:dtf_crosscutting` — только `std` и `dtf_seedworks`. См. [тесты](crosscutting/src/tests.rt) и [проверку исходных шести xUnit](compat/crosscutting/verify.py). Успех тестов библиотечной политики не означает, что сервис зарегистрировал пробу или применил политику ко всем зависимостям.
 
 В [первом прогоне .NET 10](https://github.com/Ekstrem/DigiTFactory.Rattle.Libraries/actions/runs/51669493082) и [на одном CPU](https://github.com/Ekstrem/DigiTFactory.Rattle.Libraries/actions/runs/51670114739) VSTest дал **5/6**: `Timeout_OperationExceedsLimit_CancelsOperationAndThrows` получил `TimeoutRejectedException`, но не дождался callback на строке 53. Возможна гонка: [регистрация освобождается при выходе из операции](https://github.com/Ekstrem/DigiTFactory.Libraries/blob/86813b3/Examples/CrossCutting.Tests/ResiliencePoliciesTests.cs#L45-L53), а ожидание callback находится снаружи. [С одним рабочим потоком VSTest не подключился к testhost](https://github.com/Ekstrem/DigiTFactory.Rattle.Libraries/actions/runs/51670791448). Повтори обычный режим с проверкой TRX: `python3 compat/crosscutting/verify.py ../DigiTFactory.Libraries --vstest`.
 
@@ -169,6 +171,21 @@ CI проверяет [прямой вызов](compat/crosscutting/Program.cs) 
 - [Pipeline](crosscutting/src/resilience.rt): одна изменяемая цепочка на зависимость, операции последовательны. Измеряй время монотонными часами. `Breaker` хранит результаты за скользящее окно, открывается на ошибке при достижении минимального числа вызовов и порога, допускает одну пробу после паузы. Не пересоздавай его на каждом вызове. `Attempt` учитывает отмену родителя и отдельный срок каждой попытки. `wait` прерывается по обоим сигналам. Это **не** принудительная остановка потока: ограничивай ввод-вывод через `remaining` и проверяй отмену. Таймаут не доказывает откат.
 - [Типизированный клиент](crosscutting/src/http.rt): `http::resilient` принимает настроенный origin (ASCII-имя хоста или IPv4), реализацию `Transport` и `Options`. По умолчанию до 6 повторов, экспоненциальная задержка от 1 с с равномерным разбросом ±50% (предел — сутки), порог 0,5 при 10 попытках за 10 с, разрыв 30 с, на попытку 100 с. Это не точное распределение Polly. `once` не повторяет ничего; `replayable` разрешает повтор при `Transient` и таймауте, не при `Indeterminate`, `Permanent`, отмене или разомкнутой цепи. Не выбирай повтор только по HTTP-глаголу. Ответы, в том числе 503, не считаются исключениями автоматически. Статус обрабатывай явно.
 - В тесте TCP сервер на `127.0.0.1:0` закрывает первое соединение после получения точного запроса, на второе отвечает `pong`. Адаптер теста знает только одну форму запроса и ответа. Это не готовый HTTP-стек, TLS, пул, `IHttpClientFactory` или механизм автоматических повторов транзакций PostgreSQL.
+
+### Маршруты и профиль ADR-008
+
+[Routes](crosscutting/src/routing.rt) хранит активные объявления одного API. Укажи `Routes::for_role(Role::Query)` для чтения или `Routes::new()` для All. Регистрация принимает ссылку на `ApiController` и отдельное объявление. `Profile::Versioned` требует полную десятичную версию `x.y.z` без ведущих нулей. Для `1.3.2`:
+
+| Назначение | Метод | Шаблон |
+|---|---|---|
+| `Command("records")` | POST | `/api/v1/commands/records/{id}` |
+| `Query("records")` | GET | `/api/v1/queries/records` |
+| `QueryFilter { uri_name: "records", schema: "Filter" }` | POST | `/api/v1/queries/records/{id}` |
+| `Event { method, path }` | из явного контракта | точный путь в `/api/v1/events/…` |
+
+Имена параметров не различают маршруты одного метода. Повтор `operation_id` или пары «метод, нормализованный путь» отклоняется до изменения реестра. Старый адрес регистрируют без переписывания как `Profile::Legacy`, только в All. Оба профиля поддерживают непустые ASCII-сегменты URI-unreserved (кроме `.` и `..`) и целые `{name}` без повторов. Для имён параметров и схем применён `[A-Za-z_][A-Za-z0-9_]*`. Другие формы старых маршрутов требуют отдельной проверки совместимости, не автоматической конверсии.
+
+Реестр не проверяет существование схемы, привязку тела и параметров, авторизацию или эффекты обработчика. В [тестовом клиенте](parity/identity/BC-Journal/src/Journal.IntegrationTests/tests.rt) два POST вызываются напрямую: команда ждёт запись в `Journal`, запросу передаётся только `ReadRepository`. Проверяются отказ домена, конфликт версии, неизменность данных при чтении, чистый rebuild и повторы. Это не HTTP-сервер и не проверка долговечности хранения.
 
 ## Сборка
 
@@ -183,6 +200,6 @@ bazel test --test_output=all //seedworks:seedworks_test //eventbus:eventbus_test
 
 Отдельно запусти `python3 parity/contracts.py bazel`. Это клиенты настоящих библиотек, а не копии их сигнатур. Сначала собирается [допустимый код](parity/compile/src/accepted.rt). Каждый отрицательный пример — отдельная цель `manual`, исключённая из обычной сборки. [Проверка](parity/contracts.py) требует отказа компилятора с ожидаемой причиной на строке `// reject`; сбой Bazel, ошибка другой строки и принятие неправильного кода не проходят. Охват ограничен: проверяется арность `commit`, тип результата правила, закрытость решения, передача `Option` вместо события и прямая передача дельты в JSON. Эти проверки не выявляют все обходные пути в произвольном коде.
 
-Для сервисов используй [статический анализатор](analyzers/README.md). `--suite domain` проверяет QG-024/025: стадии, повторы, зависимости от инфраструктуры и недопустимые захваты. `--suite crosscutting` проверяет QG-602/603/615/616: создание динамических агрегатов, заглушки, размещение типов, границу материализации коллекций. По умолчанию включены обе группы. В отличие от `compile-fail`, [доменные](parity/specifications/src/lib.rt) и [сквозные](parity/shape/src) контрпримеры должны пройти компиляцию. Затем проверяются точные места и причины диагностик. [Отдельный прогон](compat/analyzers/verify.py) сверяет все 105 исходных случаев `Analyzers.Tests` по TRX, в том числе ещё не перенесённые.
+Для сервисов используй [статический анализатор](analyzers/README.md). По умолчанию работают `domain` (QG-024/025), `crosscutting` (QG-602/603/615/616) и `identity` (QG-410/619). Наличие маркера и описания проверяется с `--require-context` на одном домене (QG-002/003), наличие контроллеров — с `--require-controller` на API. Отдельно запусти `python -m analyzers.structure ROOT` для проверки восьми проектов QG-618. В отличие от `compile-fail`, [примеры домена](parity/specifications/src/lib.rt), [формы кода](parity/shape/src) и [идентичности](parity/identity) должны пройти компиляцию. [Отдельный прогон](compat/analyzers/verify.py) сверяет все 105 исходных случаев `Analyzers.Tests` по TRX, в том числе ещё не перенесённые.
 
 [Actions](.github/workflows/rattle.yml) запускается только при push в `main` и вручную. Вместо многочасового bootstrap на одноразовый runner загружается [неофициальный бинарник](https://github.com/mquan1192/rattle-toolchain/releases/tag/rattle-3237c1496), с проверкой SHA-256 по [независимой сборке](https://github.com/oh-meh/rattle-unofficial-build#release-3237c14-1). Это допущение о доверии, не подпись разработчиков Rattle. Исходники стандартной библиотеки берутся из закреплённого upstream. Режим `proofs` — отдельная экспериментальная проверка.

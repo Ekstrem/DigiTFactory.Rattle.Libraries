@@ -367,3 +367,173 @@ fn loopback_dependency_recovers_after_server_drops_first_response() {
     assert_eq!(response.body, b"pong".to_vec());
     worker.join().unwrap();
 }
+
+use crate::routing::{ApiController, Operation, Profile, Role, Route, RouteError, Routes};
+
+struct CommandController;
+struct QueryController;
+struct InternalEventController;
+impl ApiController for CommandController {}
+impl ApiController for QueryController {}
+impl ApiController for InternalEventController {}
+
+fn versioned<'a>(operation_id: &'a str, method: Method, path: &'a str, operation: Operation<'a>) -> Route<'a> {
+    Route { operation_id, method, path, profile: Profile::Versioned { api_version: "1.3.2", operation } }
+}
+
+#[test]
+fn routes_keep_command_and_query_posts_distinct() {
+    let mut routes = Routes::new();
+    let command = versioned("Save", Method::Post, "/api/v1/commands/records/{id}/draft", Operation::Command("records"));
+    let read = versioned("List", Method::Get, "/api/v1/queries/records", Operation::Query("records"));
+    let search = versioned("Search", Method::Post, read.path,
+        Operation::QueryFilter { uri_name: "records", schema: "SearchFilter" });
+    routes.register(&CommandController, command).unwrap();
+    routes.register(&QueryController, read).unwrap();
+    routes.register(&QueryController, search).unwrap();
+    assert_eq!(routes.get("Save"), Some(&command));
+    assert_eq!(routes.get("List"), Some(&read));
+    assert_eq!(routes.get("Search"), Some(&search));
+    assert_eq!(routes.get("Unknown"), None);
+}
+
+#[test]
+fn routes_require_matching_methods_and_filter_schema() {
+    let mut routes = Routes::new();
+    for method in [Method::Get, Method::Head, Method::Put, Method::Patch, Method::Delete] {
+        let command = versioned("Save", method, "/api/v1/commands/records", Operation::Command("records"));
+        assert_eq!(routes.register(&CommandController, command), Err(RouteError::InvalidMethod));
+    }
+    let path = "/api/v1/queries/records";
+    for method in [Method::Post, Method::Head, Method::Put, Method::Patch, Method::Delete] {
+        let read = versioned("List", method, path, Operation::Query("records"));
+        assert_eq!(routes.register(&QueryController, read), Err(RouteError::InvalidMethod));
+    }
+    for schema in ["", " ", "https://example.test/filter", "#/Filter", "a b"] {
+        let bad = versioned("Search", Method::Post, path, Operation::QueryFilter { uri_name: "records", schema });
+        assert_eq!(routes.register(&QueryController, bad), Err(RouteError::InvalidSchema));
+    }
+    let filter = Operation::QueryFilter { uri_name: "records", schema: "Filter" };
+    let get = versioned("Search", Method::Get, path, filter);
+    assert_eq!(routes.register(&QueryController, get), Err(RouteError::InvalidMethod));
+    let wrong = versioned("Search", Method::Post, "/api/v1/commands/records", filter);
+    assert_eq!(routes.register(&QueryController, wrong), Err(RouteError::InvalidPath));
+    let write = versioned("Save", Method::Post, path, Operation::Command("records"));
+    assert_eq!(routes.register(&CommandController, write), Err(RouteError::InvalidPath));
+}
+
+#[test]
+fn routes_require_declared_event_method_and_path() {
+    let mut routes = Routes::for_role(Role::Event);
+    let path = "/api/v1/events/records/changed";
+    let contract = Operation::Event { method: Method::Get, path };
+    let event = versioned("Changes", Method::Get, path, contract);
+    let wrong = Route { method: Method::Post, ..event };
+    assert_eq!(routes.register(&InternalEventController, wrong), Err(RouteError::EventMismatch));
+    let unknown = Route { path: "/api/v1/events/records/other", ..event };
+    assert_eq!(routes.register(&InternalEventController, unknown), Err(RouteError::EventMismatch));
+    for path in ["/api/v2/events/records", "/api/v1/events", "/api/v1/events-other/records", "/api/v1/queries/records"] {
+        let declared = Operation::Event { method: Method::Get, path };
+        let bad = versioned("Changes", Method::Get, path, declared);
+        assert_eq!(routes.register(&InternalEventController, bad), Err(RouteError::InvalidPath));
+    }
+    routes.register(&InternalEventController, event).unwrap();
+    assert_eq!(routes.get("Changes"), Some(&event));
+}
+
+#[test]
+fn routes_validate_version_group_and_resource_segments() {
+    let mut routes = Routes::new();
+    let operation = Operation::Query("records");
+    let read = versioned("Read", Method::Get, "/api/v1/queries/records/{id}", operation);
+    for api_version in ["", "1", "1.0", "1.0.", "1.x.2", "1.0.2.3", "01.0.0", "1.01.2", "1.0.-1"] {
+        let profile = Profile::Versioned { api_version, operation };
+        assert_eq!(routes.register(&QueryController, Route { profile, ..read }), Err(RouteError::InvalidVersion));
+    }
+    for path in ["/api/query/records", "/api/v1/records", "/api/queries/records", "/api/v10/queries/records",
+        "/api/v01/queries/records", "/api/{major}/queries/records", "/api/v{major}/queries/records",
+        "/api/v1/Queries/records", "/api/v1/queries-other/records", "/api/v1/queries/records-old",
+        "/api/v1/queries/{name}", "/api/v1/events/records", "/other/v1/queries/records"] {
+        assert_eq!(routes.register(&QueryController, Route { path, ..read }), Err(RouteError::InvalidPath));
+    }
+    let variable = versioned("Read", Method::Get, "/api/v1/queries/{name}", Operation::Query("{name}"));
+    assert_eq!(routes.register(&QueryController, variable), Err(RouteError::InvalidPath));
+    let profile = Profile::Versioned { api_version: "10.2.0", operation };
+    let valid = Route { profile, path: "/api/v10/queries/records/{id}", ..read };
+    routes.register(&QueryController, valid).unwrap();
+    assert_eq!(routes.get("Read"), Some(&valid));
+}
+
+#[test]
+fn routes_reject_malformed_templates() {
+    for suffix in ["", "/more", ".", "..", "%2F", "a\\b", "a b", "?search", "x#y", "{}", "{a", "a}", "a{id}",
+        "{id}x", "{a}{b}", "{1a}", "{a-b}", "{id}/{id}"] {
+        let path = format!("/api/v1/queries/records/{}", suffix);
+        let read = versioned("Read", Method::Get, &path, Operation::Query("records"));
+        assert_eq!(Routes::new().register(&QueryController, read), Err(RouteError::InvalidPath));
+    }
+    for path in ["", "api/query", "//host/path", "https://host/path", "/api/query/{id}/.."] {
+        let bad = Route { operation_id: "Read", method: Method::Get, path, profile: Profile::Legacy };
+        assert_eq!(Routes::new().register(&QueryController, bad), Err(RouteError::InvalidPath));
+    }
+}
+
+#[test]
+fn routes_preserve_explicit_legacy_addresses() {
+    let mut routes = Routes::new();
+    let old = Route { operation_id: "One", method: Method::Get, path: "/api/query/records/{key}", profile: Profile::Legacy };
+    let canvas = Route { operation_id: "Two", path: "/api/v1/records/{id}", ..old };
+    let similar = Route { operation_id: "Three", method: Method::Post, path: "/api/v1/queries/records", ..old };
+    for route in [old, canvas, similar] {
+        routes.register(&QueryController, route).unwrap();
+        assert_eq!(routes.get(route.operation_id), Some(&route));
+    }
+    let write = Route { operation_id: "Save", method: Method::Post, path: "/api/command/records", ..old };
+    routes.register(&CommandController, write).unwrap();
+    assert_eq!(routes.get("Save"), Some(&write));
+}
+
+#[test]
+fn routes_reject_conflicts_without_partial_registration() {
+    let mut routes = Routes::new();
+    let operation = Operation::Query("records");
+    let first = versioned("Read", Method::Get, "/api/v1/queries/records/{id}/tags/{tag}", operation);
+    for operation_id in ["", " ", "Read "] {
+        let bad = Route { operation_id, ..first };
+        assert_eq!(routes.register(&QueryController, bad), Err(RouteError::InvalidOperationId));
+    }
+    routes.register(&QueryController, first).unwrap();
+    let moved = Route { path: "/api/v1/queries/records/{id}/tags", ..first };
+    assert_eq!(routes.register(&QueryController, moved), Err(RouteError::DuplicateOperationId));
+    let later = Profile::Versioned { api_version: "1.4.0", operation };
+    for profile in [first.profile, later, Profile::Legacy] {
+        let alias = Route { operation_id: "Other", path: "/api/v1/queries/records/{key}/tags/{name}", profile, ..first };
+        assert_eq!(routes.register(&QueryController, alias), Err(RouteError::DuplicateRoute));
+    }
+    assert_eq!(routes.get("Read"), Some(&first));
+    assert_eq!(routes.get("Other"), None);
+    let retry = Route { operation_id: "Other", ..moved };
+    routes.register(&QueryController, retry).unwrap();
+    assert_eq!(routes.get("Other"), Some(&retry));
+}
+
+#[test]
+fn routes_enforce_deployment_roles_for_both_posts() {
+    let mut writer = Routes::for_role(Role::Command);
+    let mut reader = Routes::for_role(Role::Query);
+    let mut events = Routes::for_role(Role::Event);
+    let save = versioned("Save", Method::Post, "/api/v1/commands/records", Operation::Command("records"));
+    let search = versioned("Search", Method::Post, "/api/v1/queries/records",
+        Operation::QueryFilter { uri_name: "records", schema: "Filter" });
+    let path = "/api/v1/events/records/changed";
+    let event = versioned("Changed", Method::Post, path, Operation::Event { method: Method::Post, path });
+    assert_eq!(writer.register(&QueryController, search), Err(RouteError::WrongRole));
+    assert_eq!(reader.register(&CommandController, save), Err(RouteError::WrongRole));
+    assert_eq!(reader.register(&InternalEventController, event), Err(RouteError::WrongRole));
+    assert_eq!(events.register(&QueryController, search), Err(RouteError::WrongRole));
+    let legacy = Route { profile: Profile::Legacy, ..search };
+    assert_eq!(reader.register(&QueryController, legacy), Err(RouteError::WrongRole));
+    writer.register(&CommandController, save).unwrap();
+    reader.register(&QueryController, search).unwrap();
+    events.register(&InternalEventController, event).unwrap();
+}

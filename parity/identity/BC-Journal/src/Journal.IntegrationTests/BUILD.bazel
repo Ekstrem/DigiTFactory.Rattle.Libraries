@@ -1,0 +1,26 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "dtf_journal_integration_tests",
+    root = "lib.rt",
+    srcs = glob(["*.rt"]),
+    deps = [
+        "@rattle//library/std",
+        "//seedworks:dtf_seedworks",
+        "//crosscutting:dtf_crosscutting",
+        "//eventbus:dtf_eventbus",
+        "//testing:dtf_testing",
+        "//parity/identity/BC-Journal/src/Journal.Api:journal_api",
+        "//parity/identity/BC-Journal/src/Journal.Domain:journal_domain",
+        "//parity/identity/BC-Journal/src/Journal.InternalContracts:journal_contracts",
+        "//parity/identity/BC-Journal/src/Journal.Storage:journal_storage",
+    ],
+    testonly = True,
+)
+
+rattle_test(
+    name = "integration_test",
+    crate = ":dtf_journal_integration_tests",
+    proved = False,
+    size = "small",
+)

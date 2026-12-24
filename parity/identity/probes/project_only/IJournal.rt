@@ -1,0 +1,4 @@
+#![dialect(Rust)]
+
+use dtf_seedworks::*;
+pub trait IJournal: BoundedContext {}

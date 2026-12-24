@@ -1,0 +1,20 @@
+#![dialect(Rust)]
+
+use dtf_seedworks::{AggregateResult, BoundedContext, Check, Command, Model, Rules, commit};
+
+mod Amount;
+pub use Amount::Amount as Field;
+
+pub trait IJournal: BoundedContext {}
+
+fn positive(_: &Model<Field>, next: &Model<Field>) -> Check {
+    match next.values().get(&"Amount".to_string()) {
+        Some(Some(n)) if n.0 > 0 => Check::Pass,
+        _ => Check::Block("positive amount required".to_string()),
+    }
+}
+
+pub fn record(old: &Model<Field>, metadata: Command, amount: i32) -> AggregateResult<Field> {
+    let next = old.candidate(metadata).with("Amount", Some(Field(amount)));
+    commit(old, &next, Rules::skip(), Rules::one(&positive))
+}

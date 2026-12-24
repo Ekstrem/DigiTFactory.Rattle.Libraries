@@ -1,0 +1,23 @@
+use dtf_crosscutting::http::Method;
+use dtf_crosscutting::routing::{Operation, Profile, Route};
+use dtf_seedworks::{Cancellation, Guid, ReadRepository, Row, StoreError};
+use super::Search;
+
+pub struct QueryController;
+impl dtf_crosscutting::routing::ApiController for QueryController {}
+
+impl QueryController {
+    pub fn route() -> Route<'static> {
+        Route {
+            operation_id: "Find", method: Method::Post, path: "/api/v1/queries/records/{id}",
+            profile: Profile::Versioned { api_version: "1.0.0",
+                operation: Operation::QueryFilter { uri_name: "records", schema: "Filter" } },
+        }
+    }
+
+    pub fn post<E>(&self, view: &mut dyn ReadRepository<i32, E>, id: Guid, body: Search, ct: &Cancellation)
+        -> Result<Option<Row<i32>>, StoreError<E>>
+    {
+        journal_application::query(view, id, body.minimum, ct)
+    }
+}

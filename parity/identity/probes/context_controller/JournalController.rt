@@ -1,0 +1,5 @@
+#![dialect(Rust)]
+
+use dtf_crosscutting::routing::ApiController as Controller;
+pub struct JournalController;
+impl Controller for JournalController {}

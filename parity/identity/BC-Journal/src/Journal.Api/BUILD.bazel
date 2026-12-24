@@ -1,0 +1,18 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "journal_api",
+    root = "lib.rt",
+    srcs = glob(["*.rt"]),
+    deps = [
+        "@rattle//library/std",
+        "//seedworks:dtf_seedworks",
+        "//crosscutting:dtf_crosscutting",
+        "//eventbus:dtf_eventbus",
+        "//parity/identity/BC-Journal/src/Journal.Application:journal_application",
+        "//parity/identity/BC-Journal/src/Journal.Domain:journal_domain",
+        "//parity/identity/BC-Journal/src/Journal.InternalContracts:journal_contracts",
+    ],
+    testonly = True,
+    visibility = ["//visibility:public"],
+)

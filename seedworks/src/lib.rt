@@ -8,7 +8,7 @@ mod repository;
 
 pub use characteristics::{Aggregate, AggregateRoot, AnemicModel, CommandSubject, Entity,
     HasCorrelationToken, HasKey, HasNext, HasParent, HasPrevious, HasVersion};
-pub use model::{Command, ComplexKey, Context, Guid, Model, ValueObject, Values};
+pub use model::{BoundedContext, Command, ComplexKey, Context, Guid, Model, ValueObject, Values};
 pub use operation::{AggregateResult, Check, DomainEvent, Outcome, Rules, commit};
 pub use repository::{Cancellation, EventWriter, ModelRepository, Page, ReadModelStore,
     ReadRepository, Row, StoreError, Version, load};

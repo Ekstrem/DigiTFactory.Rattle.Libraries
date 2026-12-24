@@ -1,0 +1,13 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# Each controller or marker probe is its own crate, including the negative examples.
+[
+    rattle_library(
+        name = "probe_" + root.split("/")[1],
+        root = root,
+        srcs = [root],
+        deps = ["@rattle//library/std", "//seedworks:dtf_seedworks", "//crosscutting:dtf_crosscutting"],
+        testonly = True,
+    )
+    for root in glob(["probes/**/*.rt"])
+]

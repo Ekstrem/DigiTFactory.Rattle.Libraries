@@ -1,0 +1,15 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "journal_storage",
+    root = "projection.rt",
+    srcs = ["projection.rt"],
+    deps = [
+        "@rattle//library/std",
+        "//seedworks:dtf_seedworks",
+        "//testing:dtf_testing",
+        "//parity/identity/BC-Journal/src/Journal.Domain:journal_domain",
+    ],
+    testonly = True,
+    visibility = ["//visibility:public"],
+)

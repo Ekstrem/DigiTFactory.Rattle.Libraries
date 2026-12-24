@@ -10,6 +10,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from contracts import inventory as compiler_probes
+import identity
 from live import live_tests
 from native import ROOT, native_tests
 from shape import ORIGINS, inventory as shape_probes
@@ -107,9 +108,19 @@ def report(cases, gates, diagnostics):
     postgres = live_tests()
     probes = compiler_probes()
     clients = analyzer_probes()
-    shapes = shape_probes()
-    require(not (clients.keys() & shapes.keys()), 'Duplicate analyzer clients')
-    clients.update(shapes)
+    for group in (shape_probes(), identity.inventory()):
+        require(not (clients.keys() & group.keys()), 'Duplicate analyzer clients')
+        clients.update(group)
+    identity_gates = {}
+    for key, (_, origin) in cases.items():
+        source, line = origin.rsplit('#L', 1)
+        suite = Path(source).stem
+        if suite in (identity.MASTER, identity.NAMING):
+            probe = identity.ORIGINS.get((suite, int(line)))
+            require(probe and mapped.get(key) == 'analyze::' + probe and
+                    list(mapped.values()).count(mapped[key]) == 1, f'Missing or substituted identity case: {key}')
+            identity_gates[key] = '619' if suite == identity.MASTER else '410'
+    require(len(identity_gates) == len(identity.ORIGINS) == 12, 'Identity probe count')
     expected_shape = {key: 'analyze::' + ORIGINS[int(origin.split('#L')[1])] for key, (_, origin) in cases.items()
                       if '/CodeShapeAnalyzerTests.cs#L' in origin}
     require(len(expected_shape) == len(ORIGINS) == 20 and all(mapped.get(k) == v for k, v in expected_shape.items()),
@@ -140,7 +151,7 @@ def report(cases, gates, diagnostics):
         'Счёт по исходникам, не отчёт о запуске .NET. 103 Fact и 14 Theory '
         '(43 InlineData и 2 × 3 Formats). Для InlineData указан номер исходной строки.', '',
         f'**{len(mapped)} из {len(cases)} сценариев имеют связь с Rattle.** '
-        f'Нативных тестов в библиотеке: {len(native)}. Связь фиксирует проверяемое поведение, '
+        f'Нативных тестов с клиентами: {len(native)}. Связь фиксирует проверяемое поведение, '
         'а не тождество API. Несколько проверок могут находиться в одном тесте. '
         'У InMemory есть синхронный API и отдельный путь с фоновыми записью и проекцией; ожидание Completion блокирует вызывающий поток. '
         'Ошибки выражены через Result/Option вместо исключений. Проверки .NET-эталонов не засчитаны.', '',
@@ -176,6 +187,10 @@ def report(cases, gates, diagnostics):
         'вместо прямого ToList — collect в Vec. [Все 105 исходных случаев анализаторов](../compat/analyzers/verify.py) '
         'запускаются отдельно. Сверка TRX не считается переносом на Rattle. '
         'Ещё семь клиентов QG-602/603 не увеличивают число перенесённых xUnit.', '',
+        '[Идентичность](identity/__init__.py): 7 проверок имени контроллера и 5 проверок маркера контекста. '
+        'Вместо атрибутов MVC и assembly используются явный impl и проект. Проверки наличия маркера и описания '
+        'не увеличивают число xUnit. [Journal](identity/BC-Journal/src) — тестовый клиент без HTTP-сервера: '
+        'регистрация маршрутов и вызовы обработчиков в памяти проверяются раздельно.', '',
         '| Проект .NET | Случаев | Есть связь | Нет связи |', '|---|---:|---:|---:|',
     ]
     for project, total in sorted(projects.items()):
@@ -194,10 +209,17 @@ def report(cases, gates, diagnostics):
         if number in partial:
             note, *names = partial[number]
             require(len(set(names)) >= 2 and note, f'Need controls: QG-{number}')
-            if number in ('004', '602', '603', '615', '616'):
+            if number in ('002', '003', '004', '410', '602', '603', '615', '616', '619'):
                 require({clients[name.removeprefix('analyze::')][1] for name in names if name.startswith('analyze::')}
                         == {'допуск', 'отказ'}, f'Need positive and negative analyzer cases: QG-{number}')
             status = 'Частично: ' + note + '. ' + ', '.join(link(name, number) for name in names)
+        elif number == '618':
+            checks = (ROOT / 'analyzers/test_structure.py').read_text(encoding='utf-8')
+            require((ROOT / 'analyzers/structure.py').is_file() and all(f'def test_{name}(' in checks for name in
+                    ('each_required_layer_is_mandatory', 'foreign_layer_cannot_complete_context',
+                     'links_cannot_supply_a_project_or_source')), 'Missing QG-618 controls')
+            status = ('Частично: [структура](../analyzers/structure.py) и [отрицательные проверки](../analyzers/test_structure.py). '
+                      'Восемь [пакетов Journal](identity/BC-Journal/src) собираются отдельно. Состав целей из BUILD не выводится')
         elif number in ('604', '701'):
             what = 'сборка и наличие каждого теста в логе' if number == '604' else 'предупреждение для имён с менее чем двумя `_`'
             status = f'Частично: {what}, только для текущих библиотек. [CI](native.py), [контроли](test_native.py)'
@@ -216,16 +238,19 @@ def report(cases, gates, diagnostics):
                     if project == 'Analyzers.Tests':
                         require(name.startswith(('compile::', 'analyze::')), f'Expected analyzer evidence: {key}')
                         match = re.search(r'QG(\d{3})', key)
-                        gate = match[1] if match else {
+                        gate = identity_gates.get(key) or (match[1] if match else {
                             'Validator_WhenWarnings_IsValidBusinessResult': '018',
                             'PureSpecification_WhenExceptionAndWithoutDependencies_HasNoDiagnostic': '024',
                             'InputAwareValidator_WhenConstructorUsesValueObject_HasNoDiagnostic': '024',
-                        }.get(key)
+                        }.get(key))
                         target = link(name, gate)
                         mode, probe = name.split('::', 1)
                         allowed = (probes if mode == 'compile' else clients)[probe][1] == 'допуск'
-                        positive = key in ACCEPTED or any(token in key for token in (
-                            'HasNoDiagnostic', 'DoesNotSpeculateWarning', 'IsValidBusinessResult'))
+                        if key in identity_gates:
+                            positive = key.endswith(('_IsAllowed', '_IsIgnored'))
+                        else:
+                            positive = key in ACCEPTED or any(token in key for token in (
+                                'HasNoDiagnostic', 'DoesNotSpeculateWarning', 'IsValidBusinessResult'))
                         require(positive == allowed, key)
                     else:
                         if project == 'CrossCutting.Tests':

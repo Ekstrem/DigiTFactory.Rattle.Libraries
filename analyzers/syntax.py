@@ -139,7 +139,7 @@ class Source:
             at = next((n for n in walk(root) if n.is_error or n.is_missing), root)
             raise ValueError(f'Unsupported syntax at {position(at)}')
         self.imports = {}
-        self.seed_globs = set()
+        self.globs = {}
         self.functions = {}
         self.types = set()
         self.globals = set()
@@ -150,9 +150,9 @@ class Source:
             if item.type == 'use_declaration':
                 aliases = self.imports.setdefault(item.parent, {})
                 for alias, full in uses(field(item, 'argument')):
-                    if alias == '*' and full == 'dtf_seedworks':
-                        self.seed_globs.add(item.parent)
-                    elif alias != '*':
+                    if alias == '*':
+                        self.globs.setdefault(item.parent, set()).add(full)
+                    else:
                         aliases[alias] = full
             elif item.type == 'function_item':
                 self.functions[qualified(item)] = item
@@ -181,10 +181,14 @@ class Source:
             if first in imports:
                 name = join(imports[first], tail)
                 break
-            if scope in self.seed_globs and first in ('commit', 'Rules', 'ValueObject', 'Aggregate'):
+            if scope in self.globs:
                 local = join(prefix, first)
                 if local not in self.functions and local not in self.types:
-                    return join('dtf_seedworks', name)
+                    if ('dtf_seedworks' in self.globs[scope] and first in
+                            ('commit', 'Rules', 'ValueObject', 'Aggregate', 'BoundedContext')):
+                        return join('dtf_seedworks', name)
+                    if 'dtf_crosscutting::routing' in self.globs[scope] and first == 'ApiController':
+                        return join('dtf_crosscutting::routing', name)
             if scope.parent is not None and scope.parent.type == 'mod_item':
                 break  # imports are not inherited by a child module
         if name.startswith('crate::'):

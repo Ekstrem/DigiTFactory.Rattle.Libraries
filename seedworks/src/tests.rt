@@ -371,3 +371,31 @@ fn task_match_routes_mapping_errors_but_not_recovery_errors() {
         |_| panic!("no second recovery"), || Err(TaskError::Failed(9)));
     assert_eq!(cancelled, Err(TaskError::Failed(9)));
 }
+
+trait IJournal: crate::BoundedContext {}
+
+#[derive(Clone, PartialEq)]
+struct JournalEntry(i32);
+
+impl crate::BoundedContext for JournalEntry {
+    fn description() -> Context { Context { name: "Journal", microservice_version: 7 } }
+}
+
+impl IJournal for JournalEntry {}
+
+fn journal_context<V: IJournal>() -> Context { V::description() }
+
+impl ValueObject for JournalEntry {
+    fn context() -> Context { journal_context::<Self>() }
+}
+
+#[test]
+fn marker_supplies_explicit_wire_identity_to_event() {
+    let old = Model::<JournalEntry>::empty([2; 16]);
+    let next = old.candidate(command(42)).with("Count", Some(JournalEntry(8)));
+    let result = commit(&old, &next, Rules::skip(), Rules::skip());
+    let event = result.event().unwrap();
+    assert_eq!(event.context(), Context { name: "Journal", microservice_version: 7 });
+    assert_ne!(event.context(), Field::context());
+    assert_eq!(event.command().version, 42);
+}

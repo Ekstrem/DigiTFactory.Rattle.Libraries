@@ -1,0 +1,18 @@
+#![dialect(Rust)]
+
+//! In-process fixture for registered operations, not a TCP listener or an authorization layer.
+use dtf_crosscutting::routing::{RouteError, Routes};
+
+mod CommandController;
+mod QueryController;
+mod Filter;
+pub use CommandController::CommandController as Write;
+pub use QueryController::QueryController as Read;
+pub use Filter::Filter as Search;
+
+pub fn routes() -> Result<Routes<'static>, RouteError> {
+    let mut routes = Routes::new();
+    routes.register(&Write, Write::route())?;
+    routes.register(&Read, Read::route())?;
+    Ok(routes)
+}
