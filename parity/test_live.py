@@ -19,7 +19,7 @@ pub mod live_read;
 mod live_event;
 fn main() {
     let dsn = format!("host={}", socket);
-    let mut db = Client::connect(&dsn).unwrap();
+''' + live.DISPATCH + '''    let mut db = Client::connect(&dsn).unwrap();
     let sample = r#"{"test":"/*"}"#;
     println!("PostgreSQL server_version_num={}", version);
     println!("PostgreSQL boundary OK: two connections, nullable text, JSONB, rollback, commit, SQLSTATE 23505");
@@ -48,6 +48,8 @@ class LiveControls(unittest.TestCase):
         self.event = src / 'live_event.rt'
         self.runner = src / 'live.rt'
         self.log = root / 'check.log'
+        self.recovery = root / 'recovery.log'
+        self.recovery.write_text(live.RECOVERY + '\n', encoding='utf-8')
         self.read.write_text('// Read model\n' + READ, encoding='utf-8')
         self.event.write_text(EVENT, encoding='utf-8')
         self.runner.write_text(RUNNER, encoding='utf-8')
@@ -127,12 +129,25 @@ class LiveControls(unittest.TestCase):
     def test_cli_summary_and_nonzero_failure(self):
         self.log.write_bytes(('\r\n'.join(LOG) + '\r\n').replace('160016', '170003').encode())
         with redirect_stdout(io.StringIO()) as output:
-            live.main([self.log])
+            live.main([self.log, self.recovery])
         self.assertEqual(output.getvalue(), 'PostgreSQL live OK: 2 scenarios; server_version_num=170003; boundary OK\n')
         self.log.write_text('\n'.join(LOG[:-1]), encoding='utf-8')
         with self.assertRaisesRegex(SystemExit, 'append_when_stale') as failed:
-            live.main([self.log])
+            live.main([self.log, self.recovery])
         self.assertTrue(failed.exception.code)
+
+    def test_restart_requires_its_own_call_and_log(self):
+        self.log.write_text('\n'.join(LOG), encoding='utf-8')
+        with self.assertRaises(SystemExit):
+            live.main([self.log])
+        for bad in ['', live.RECOVERY + '\n' + live.RECOVERY, 'ok', live.RECOVERY + ' ']:
+            self.recovery.write_text(bad, encoding='utf-8')
+            with self.assertRaisesRegex(SystemExit, 'post-restart'):
+                live.main([self.log, self.recovery])
+        for bad in ['', '/*\n' + live.DISPATCH + '*/\n', live.DISPATCH.replace('recover_after_restart', 'unused')]:
+            self.runner.write_text(RUNNER.replace(live.DISPATCH, bad), encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'recovery dispatch'):
+                live.live_tests()
 
 
 if __name__ == '__main__':

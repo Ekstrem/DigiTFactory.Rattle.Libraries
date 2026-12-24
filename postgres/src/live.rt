@@ -12,6 +12,11 @@ fn main() {
     let suffix = socket.strip_prefix("/tmp/dtf-pg.").expect("use postgres/live.sh");
     assert!(suffix.len() == 8 && suffix.bytes().all(|b| b.is_ascii_alphanumeric()));
     let dsn = format!("host={} port=5432 dbname=postgres user=dtf_ci connect_timeout=5", socket);
+    if std::env::args().nth(1).as_deref() == Some("recover") {
+        live_flow::recover_after_restart(&dsn);
+        println!("PostgreSQL recovery OK: 3 events, MV 50 -> 93, replay writes 1 then 0");
+        return;
+    }
     let mut db = Client::connect(&dsn).unwrap();
     let mut reader = Client::connect(&dsn).unwrap();
     let version = db.query("SHOW server_version_num", &[]).unwrap();
@@ -73,4 +78,6 @@ fn main() {
     println!("ok postgres::durable_queue_rebuild_and_redelivery_match");
     live_flow::failed_projection_recovers_without_resending_command(&dsn);
     println!("ok postgres::failed_projection_recovers_without_resending_command");
+    live_flow::backlog_leaves_a_durable_tail(&dsn);
+    println!("ok postgres::backlog_leaves_a_durable_tail");
 }

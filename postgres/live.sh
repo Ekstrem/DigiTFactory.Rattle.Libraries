@@ -19,7 +19,9 @@ data="$work/data"
 trap '"$bin/pg_ctl" -D "$data" -m fast -w stop' EXIT
 "$bin/pg_ctl" -D "$data" -o "-h '' -k $work -p 5432" -l "$work/server.log" -w start
 env -i DTF_TEST_PG_SOCKET="$work" "$1" | tee "$work/check.log"
-python3 "$(dirname "$0")/../parity/live.py" "$work/check.log"
+"$bin/pg_ctl" -D "$data" -m fast -o "-h '' -k $work -p 5432" -l "$work/server.log" -w restart
+env -i DTF_TEST_PG_SOCKET="$work" "$1" recover | tee "$work/recovery.log"
+python3 "$(dirname "$0")/../parity/live.py" "$work/check.log" "$work/recovery.log"
 if [[ $# == 2 ]]; then
     python3 "$(dirname "$0")/../compat/postgres/verify.py" "$2" "$bin" "$work"
 fi

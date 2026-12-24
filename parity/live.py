@@ -2,7 +2,8 @@
 
 This is a source convention, not a Rattle parser or a proof of execution. In
 live_*.rt each public function must start at column one with a one-line DSN
-signature. In live.rt put module declarations before a final, flat fn main().
+signature. In live.rt put module declarations before a final, flat fn main()
+with a single reserved early dispatch for the separate restart process.
 Setup can pass &dsn to Client::connect and print the version and boundary.
 Then use only literal call/println! pairs, four spaces, adjacent lines.
 Blank lines and comments are fine between pairs. No aliases, generated calls
@@ -17,6 +18,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 BOUNDARY = 'PostgreSQL boundary OK: two connections, nullable text, JSONB, rollback, commit, SQLSTATE 23505'
+RECOVERY = 'PostgreSQL recovery OK: 3 events, MV 50 -> 93, replay writes 1 then 0'
+DISPATCH = ('    if std::env::args().nth(1).as_deref() == Some("recover") {\n'
+            '        live_flow::recover_after_restart(&dsn);\n'
+            f'        println!("{RECOVERY}");\n'
+            '        return;\n'
+            '    }\n')
 VERSION = re.compile(r'PostgreSQL server_version_num=([1-9][0-9]{4,5})')
 SCENARIO = re.compile(r'^pub fn ([a-zA-Z_]\w*)\(_?dsn: &str\) \{', re.M | re.ASCII)
 NON_CODE = re.compile(r'//[^\n]*|/\*|\b[bc]?r(?P<hashes>#*)"|"(?:\\.|[^"\\])*"|'
@@ -52,6 +59,10 @@ def _code(text):
 
 def _check_main(text, calls):
     code = _code(text)
+    pos = text.find(DISPATCH)
+    if pos < 0 or code[pos:pos + len(DISPATCH)] != _code(DISPATCH):
+        raise ValueError('Missing recovery dispatch')
+    code = code[:pos] + re.sub(r'[^\n]', ' ', DISPATCH) + code[pos + len(DISPATCH):]
     main = re.fullmatch(r'(.*?)^fn main\(\) \{\n([^{}]*)^}\s*', code, re.M | re.S)
     if not main:
         raise ValueError('Expected a final flat fn main() in live.rt')
@@ -134,11 +145,13 @@ def check_log(text, expected):
 
 
 def main(args):
-    if len(args) != 1:
-        raise SystemExit('Usage: python3 parity/live.py LOG')
+    if len(args) != 2:
+        raise SystemExit('Usage: python3 parity/live.py LOG RECOVERY_LOG')
     try:
         tests = live_tests()
         version = check_log(Path(args[0]).read_bytes().decode('utf-8'), tests)
+        if Path(args[1]).read_text(encoding='utf-8').splitlines() != [RECOVERY]:
+            raise ValueError('Missing or unexpected post-restart output')
     except (OSError, ValueError) as error:
         raise SystemExit(f'PostgreSQL live: {error}') from None
     print(f'PostgreSQL live OK: {len(tests)} scenarios; server_version_num={version}; boundary OK')

@@ -97,7 +97,10 @@ pub fn simultaneous_writers_cannot_branch_from_one_head(dsn: &str) {
     let right = thread::spawn(move || contender(b, id, 51));
     let mut both_waiting = false;
     for _ in 0..300 {
-        let rows = gate.query("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted", &[]).unwrap();
+        let rows = gate.query("SELECT count(DISTINCT waiter.pid) FROM pg_locks waiter JOIN pg_locks held
+            USING (locktype, database, classid, objid, objsubid)
+            WHERE held.pid = pg_backend_pid() AND held.locktype = 'advisory' AND held.granted
+            AND NOT waiter.granted AND waiter.mode = 'ExclusiveLock'", &[]).unwrap();
         if rows.required(0, 0).unwrap() == "2" { both_waiting = true; break; }
         gate.query("SELECT pg_sleep(0.01)", &[]).unwrap();
     }
@@ -133,9 +136,9 @@ fn view(dsn: &str, table: &str) -> Result<ReadStore<Snapshot>, Error> {
     ReadStore::new(Client::connect(dsn)?, "ReadModel", table, "Snapshot", Snapshot)
 }
 
-fn project(dsn: &str, event: &DomainEvent<Scalar>) -> Result<(), Error> {
+fn project(dsn: &str, table: &str, event: &DomainEvent<Scalar>) -> Result<(), Error> {
     let ct = Cancellation::new();
-    let mut target = view(dsn, "Current")?;
+    let mut target = view(dsn, table)?;
     let previous = target.get(event.id(), &ct).map_err(|_| Error::InvalidData)?;
     let version = previous.as_ref().map(|r| r.version).unwrap_or(0);
     if version >= event.command().version { return Ok(()); }
@@ -147,11 +150,11 @@ fn project(dsn: &str, event: &DomainEvent<Scalar>) -> Result<(), Error> {
     Ok(())
 }
 
-fn rebuild(dsn: &str, table: &str) -> Result<usize, StoreError<Error>> {
+fn rebuild(dsn: &str, schema: &str, table: &str) -> Result<usize, StoreError<Error>> {
     let ct = Cancellation::new();
     let mut states = BTreeMap::new();
     let mut updated = 0;
-    let mut source = writer(dsn, "Flow").unwrap();
+    let mut source = writer(dsn, schema).map_err(StoreError::Backend)?;
     source.log().rebuild(&ct, |e: &Entry| {
         if e.context != "Scalar" { return Err(StoreError::WrongStream); }
         let before = states.remove(&e.id).unwrap_or_else(|| Model::empty(e.id));
@@ -183,7 +186,7 @@ pub fn durable_queue_rebuild_and_redelivery_match(dsn: &str) {
     let (report, errors) = mpsc::channel();
     let queue = CommandQueue::<Scalar, Error>::start(8,
         move |e| writer(&command, "Flow")?.save(e),
-        move |e| project(&query, e),
+        move |e| project(&query, "Current", e),
         move |e, error| report.send((e.command().version, error)).unwrap(),
     ).unwrap();
     let mut expected = Vec::new();
@@ -205,11 +208,11 @@ pub fn durable_queue_rebuild_and_redelivery_match(dsn: &str) {
     assert!(errors.recv().is_err());
     assert_eq!(rows(dsn, "Current"), Ok(expected.clone()));
     ProjectionCheck::Rebuild.verify(|| rows(dsn, "Current"), || {
-        assert_eq!(rebuild(dsn, "Clean")?, 4);
+        assert_eq!(rebuild(dsn, "Flow", "Clean")?, 4);
         rows(dsn, "Clean")
     }).unwrap();
     ProjectionCheck::Redelivery.verify(|| rows(dsn, "Clean"), || {
-        assert_eq!(rebuild(dsn, "Clean")?, 0);
+        assert_eq!(rebuild(dsn, "Flow", "Clean")?, 0);
         rows(dsn, "Clean")
     }).unwrap();
     assert_eq!(rows(dsn, "Clean"), Ok(expected));
@@ -245,13 +248,77 @@ pub fn failed_projection_recovers_without_resending_command(dsn: &str) {
     target.migrate().unwrap();
     assert_eq!(target.count(&ct), Ok(0));
     assert_eq!(repo.log().count(id), Ok(1));
-    let mut recovered = writer(dsn, "Recovery").unwrap();
-    recovered.log().rebuild(&ct, |e| {
-        let data = codec().apply(&Model::empty(e.id), e).map_err(StoreError::Backend)?;
-        target.upsert_if_newer(Row { id: e.id, version: e.command.version, data }, &ct)?;
-        Ok(())
-    }).unwrap();
+    assert_eq!(rebuild(dsn, "Recovery", "Recovery"), Ok(1));
     assert_eq!(target.get(id, &ct), Ok(Some(Row { id, version: 80,
         data: receipt.result.candidate().values().clone() })));
     assert_eq!(repo.log().count(id), Ok(1));
+}
+
+fn backlog_row(version: i64) -> Row<Values<Scalar>> {
+    let mut data = Values::new();
+    data.insert("count".to_string(), Some(Scalar::Int(version as i32)));
+    data.insert("name".to_string(), Some(Scalar::Text("Тест".to_string())));
+    Row { id: [9; 16], version, data }
+}
+
+pub fn backlog_leaves_a_durable_tail(dsn: &str) {
+    let mut repo = writer(dsn, "Backlog").unwrap();
+    repo.log().migrate().unwrap();
+    view(dsn, "Pending").unwrap().migrate().unwrap();
+    let mut witness = Client::connect(dsn).unwrap();
+    witness.query("CREATE TABLE restart_witness AS SELECT pg_postmaster_start_time() AS started", &[]).unwrap();
+    let ct = Cancellation::new();
+    let id = [9; 16];
+    let (projecting, observed) = mpsc::channel();
+    let (resume, blocked) = mpsc::channel();
+    let command = dsn.to_string();
+    let query = dsn.to_string();
+    let queue = CommandQueue::<Scalar, Error>::start(1,
+        move |e| writer(&command, "Backlog")?.save(e),
+        move |e| {
+            projecting.send(e.command().version).unwrap();
+            if e.command().version == 42 { blocked.recv().unwrap(); }
+            project(&query, "Pending", e)
+        },
+        |_, _| panic!("unexpected projection failure"),
+    ).unwrap();
+    for (old, next) in [(0, 42), (42, 50), (50, 93)] {
+        let receipt = queue.execute(&mut repo, id, Version::Expected(old), &ct,
+            |m| change(m, next, next as u8, next as i32)).unwrap().wait().unwrap();
+        if next == 42 { assert_eq!(observed.recv().unwrap(), 42); }
+        let status = if next == 93 { Projection::BacklogFull } else { Projection::Queued };
+        assert_eq!(receipt.projection, status);
+        assert_eq!(receipt.result.candidate().values(), &backlog_row(next).data);
+    }
+    assert_eq!(repo.log().count(id), Ok(3));
+    assert_eq!(rows(dsn, "Pending"), Ok(Vec::new()));
+    resume.send(()).unwrap();
+    queue.shutdown();
+    assert_eq!(observed.iter().collect::<Vec<i64>>(), vec![50]);
+    assert_eq!(rows(dsn, "Pending"), Ok(vec![backlog_row(50)]));
+}
+
+// Invoked by a new process after live.sh restarts PostgreSQL. There is deliberately
+// no queue, migration or append in this phase; only persisted service data remains.
+pub(crate) fn recover_after_restart(dsn: &str) {
+    let mut witness = Client::connect(dsn).unwrap();
+    let changed = witness.query("SELECT started <> pg_postmaster_start_time() FROM restart_witness", &[]).unwrap();
+    assert_eq!(changed.len(), 1);
+    assert_eq!(changed.required(0, 0).unwrap(), "t");
+    let id = [9; 16];
+    let mut repo = writer(dsn, "Backlog").unwrap();
+    let ct = Cancellation::new();
+    let history = repo.history(id, &ct).unwrap();
+    assert_eq!(history.len(), 3);
+    for (model, version) in history.iter().zip([42, 50, 93]) {
+        assert_eq!(model.key().version, version);
+        assert_eq!(model.values(), &backlog_row(version).data);
+    }
+    assert_eq!(repo.by_correlation([93; 16], &ct), Ok(Some(history[2].clone())));
+    assert_eq!(rows(dsn, "Pending"), Ok(vec![backlog_row(50)]));
+    assert_eq!(rebuild(dsn, "Backlog", "Pending"), Ok(1));
+    assert_eq!(rows(dsn, "Pending"), Ok(vec![backlog_row(93)]));
+    assert_eq!(rebuild(dsn, "Backlog", "Pending"), Ok(0));
+    assert_eq!(rows(dsn, "Pending"), Ok(vec![backlog_row(93)]));
+    assert_eq!(repo.history(id, &ct), Ok(history));
 }

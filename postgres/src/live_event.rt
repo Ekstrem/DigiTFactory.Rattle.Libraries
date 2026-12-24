@@ -26,7 +26,7 @@ pub fn default_migration_provider(dsn: &str) {
     assert!(exists(dsn, r#""Commands"."DomainEvents""#));
     assert!(exists(dsn, r#""Commands"."IX_DomainEvents_CorrelationToken""#));
     assert!(exists(dsn, r#""Commands"."IX_DomainEvents_CreatedAt""#));
-    assert!(!exists(dsn, r#""Custom"."Extra""#));
+    assert!(!exists(dsn, r#""Commands"."Extra""#));
 }
 
 pub fn consumer_migration_provider(dsn: &str) {
