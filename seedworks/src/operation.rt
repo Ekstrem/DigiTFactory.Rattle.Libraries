@@ -1,4 +1,4 @@
-use crate::model::{Command, Context, Guid, Model, ValueObject, Values, changes};
+use crate::model::{Command, ComplexKey, Context, Guid, Model, ValueObject, Values, changes};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -68,6 +68,14 @@ pub struct DomainEvent<V> {
 impl<V> DomainEvent<V> {
     pub fn id(&self) -> Guid { self.id }
     pub fn version(&self) -> i64 { self.version }
+    /// Expected stream version for optimistic locking, with the current operation's token.
+    pub fn acted_on_key(&self) -> ComplexKey {
+        ComplexKey::new(self.id, self.version, self.command.correlation_token)
+    }
+    /// Stream key to record on success; not proof that the write has completed.
+    pub fn recorded_key(&self) -> ComplexKey {
+        ComplexKey::from_command(self.id, &self.command)
+    }
     pub fn command(&self) -> &Command { &self.command }
     pub fn context(&self) -> Context { self.context }
     pub fn changes(&self) -> &Values<V> { &self.changes }
@@ -90,10 +98,16 @@ enum Decision<V> {
 }
 
 pub struct AggregateResult<V> {
+    before: Model<V>,
+    candidate: Model<V>,
     decision: Decision<V>,
 }
 
 impl<V> AggregateResult<V> {
+    pub fn before(&self) -> &Model<V> { &self.before }
+    /// May have been rejected. Never use as a substitute for a persisted model.
+    pub fn candidate(&self) -> &Model<V> { &self.candidate }
+
     pub fn outcome(&self) -> Outcome {
         match &self.decision {
             Decision::Accepted(event) => event.outcome(),
@@ -146,5 +160,5 @@ pub fn commit<V: ValueObject>(
     } else {
         Decision::Rejected(delta, errors)
     };
-    AggregateResult { decision }
+    AggregateResult { before: old.clone(), candidate: next.clone(), decision }
 }

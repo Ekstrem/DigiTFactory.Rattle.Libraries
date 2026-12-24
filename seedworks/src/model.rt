@@ -33,8 +33,12 @@ pub struct ComplexKey {
 }
 
 impl ComplexKey {
+    pub fn new(id: Guid, version: i64, correlation_token: Guid) -> Self {
+        Self { id, version, correlation_token }
+    }
+
     pub fn from_command(id: Guid, command: &Command) -> Self {
-        Self { id, version: command.version, correlation_token: command.correlation_token }
+        Self::new(id, command.version, command.correlation_token)
     }
 
     pub fn from_correlation(command: &Command) -> Self {
@@ -54,13 +58,18 @@ impl<V> Model<V> {
         Self { id, command, values }
     }
 
+    /// The persisted key is authoritative. Metadata contributes only command and subject names.
+    pub fn from_key(key: ComplexKey, metadata: Option<&Command>, values: Values<V>) -> Self {
+        let (name, subject) = match metadata {
+            Some(command) => (command.name.clone(), command.subject.clone()),
+            None => (String::new(), String::new()),
+        };
+        let command = Command { name, subject, version: key.version, correlation_token: key.correlation_token };
+        Self::new(key.id, command, values)
+    }
+
     pub fn empty(id: Guid) -> Self {
-        Self::new(id, Command {
-            correlation_token: [0; 16],
-            name: String::new(),
-            subject: String::new(),
-            version: 0,
-        }, Values::new())
+        Self::from_key(ComplexKey::new(id, 0, [0; 16]), None, Values::new())
     }
 
     pub fn key(&self) -> ComplexKey {

@@ -40,6 +40,10 @@
     "AggregateOperation_WhenWithoutCommandValidation_ShouldAllowStateAssertion": "seedworks::input_only_rule_is_not_an_event_field",
     "AggregateOperation_WhenWithoutStateAssertions_ShouldCompleteAfterCommandValidation": "seedworks::input_only_rule_is_not_an_event_field",
     "AggregateOperation_WhenWithoutValidation_ShouldReturnExplicitPublishableSuccess": "seedworks::distinct_versions_and_command_source",
+    "LegacyValidateCommand_WhenValidatorDeclaresException_ShouldReturnExceptionWithReason": "testing::legacy_validate_command_keeps_reason_and_skips_assertions_on_block",
+    "LegacyResultConstruction_WhenSpecificationsAreEmpty_ShouldThrow": "testing::legacy_empty_specifications_reject_all_three_construction_paths",
+    "AggregateBusinessOperation_WhenModelValidationFails_ShouldReturnExceptionWithReason": "testing::legacy_failed_model_validation_preserves_validator_name_and_unchanged_model",
+    "Test1": "testing::employee_scope_resolves_create_and_change_second_name",
     "AggregateOperation_WhenBuilt_ShouldEvaluateEachSpecificationOnce": "seedworks::commit_when_accepted_should_run_both_specifications_once",
     "AggregateOperation_WhenValidatorHasImmutableInput_ShouldNotEventInput": "seedworks::commit_when_input_rejected_should_not_capture_input_or_emit",
     "Commit_returns_all_changed_value_objects": "seedworks::commit_when_all_changed_should_include_every_key",
@@ -62,6 +66,9 @@
     "Registry_WhenUnknownType_ShouldThrow": "serialization::registry_when_unknown_should_reject_type"
   },
   "partial_gates": {
+    "008": ["Проверена независимость кандидата и исходной модели в примере. Не запрещает изменяемое внутреннее состояние VO в пользовательском коде", "seedworks::result_retains_both_models_without_expanding_event_delta", "testing::provider_rejects_substituted_snapshots_and_mismatched_candidates_without_writing"],
+    "009": ["commit сохраняет обе модели и метаданные даже при отказе. Не проверяет заполнение метаданных всеми вызывающими", "seedworks::result_retains_both_models_without_expanding_event_delta", "seedworks::blocked_result_retains_candidate_but_no_event", "seedworks::restored_key_overrides_untrusted_command_version_and_token"],
+    "012": ["Model::empty(id) — типизированное пустое состояние, используется при отсутствии записи. Не проверены фабрики пользовательских обёрток", "seedworks::absent_metadata_preserves_key_without_fabricating_names", "testing::history_by_token_returns_state_at_that_command_not_latest"],
     "017": ["Явные стадии и пропуск. Контроль арности, не перестановок, helper или области действия", "compile::both_stages", "compile::missing_command", "compile::missing_state", "seedworks::input_only_rule_is_not_an_event_field"],
     "018": ["Предикат возвращает Check, а не Outcome::Success. Ссылка на правило выдаётся проверкой, не компилятором. Нет проверки, что бизнес-условие действительно отвергнуто", "compile::warning_validator", "compile::success_for_rejection", "seedworks::command_warning_when_state_valid_should_be_publishable", "seedworks::state_errors_dominate_warnings_without_short_circuit"],
     "021": ["Одно событие в принятом решении, ни одного при отказе; не проверяет все сервисы", "seedworks::warnings_preserve_order_and_publish_first_reason", "seedworks::all_validators_run_once_and_block_state"],
@@ -78,7 +85,7 @@
     "307": ["Чистый и повторный Rebuild в памяти, не PostgreSQL", "testing::history_and_clean_rebuild_match_live_delivery", "testing::rebuild_when_different_should_report_mismatch"],
     "309": ["Три типа VO в трёх форматах; отказ при {} и потере типа. Не проверены реальные хранилища и чужие адаптеры", "serialization::create_default_should_return_json_envelope", "serialization::registry_when_codec_loses_type_should_reject_result"],
     "311": ["Нельзя передать changes напрямую в json::stringify. Не контролирует ручную конвертацию и сторонние сериализаторы", "compile::typed_storage", "compile::raw_changes", "serialization::envelope_when_null_or_unknown_should_not_erase_delta"],
-    "312": ["Раздельные версии и конфликт; нет проверки внешней БД", "seedworks::distinct_versions_and_command_source", "testing::rejection_and_conflicts_do_not_mutate_either_store"],
+    "312": ["Раздельные ключи блокировки и записи, конфликт; нет проверки внешней БД", "seedworks::distinct_versions_and_command_source", "seedworks::event_keys_distinguish_acted_on_and_recorded_versions", "testing::rejection_and_conflicts_do_not_mutate_either_store"],
     "707": ["ProjectionCheck и стенд; нет анализа обязательных тестов владельца и его реальной БД", "testing::rebuild_when_equal_should_pass", "testing::rebuild_when_different_should_report_mismatch", "testing::redelivery_when_stable_should_pass", "testing::redelivery_when_changed_should_report_mismatch"]
   }
 }

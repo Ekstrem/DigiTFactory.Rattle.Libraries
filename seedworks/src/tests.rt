@@ -209,3 +209,165 @@ fn commit_when_nothing_changed_should_return_empty_delta() {
     assert!(result.changes().is_empty());
     assert!(result.event().unwrap().changes().is_empty());
 }
+
+#[test]
+fn restored_key_overrides_untrusted_command_version_and_token() {
+    use crate::{AnemicModel, CommandSubject, Guid};
+    let key = ComplexKey::new([2; 16], 42, [3; 16]);
+    let metadata = command(900);
+    let values = three_fields().values().clone();
+    let loaded = Model::from_key(key, Some(&metadata), values.clone());
+    assert_eq!(loaded.key(), key);
+    assert_eq!(loaded.command().version, 42);
+    assert_eq!(loaded.command().correlation_token, [3; 16]);
+    assert_eq!(loaded.command_name(), metadata.command_name());
+    assert_eq!(loaded.subject_name(), metadata.subject_name());
+    fn count(model: &impl AnemicModel<Guid, Field>) -> usize { model.values().len() }
+    assert_eq!(count(&loaded), 3);
+    assert_eq!(loaded.values(), &values);
+    assert_eq!(metadata, command(900));
+}
+
+#[test]
+fn absent_metadata_preserves_key_without_fabricating_names() {
+    let key = ComplexKey::new([0; 16], -1, [4; 16]);
+    let restored = Model::<Field>::from_key(key, None, Values::new());
+    assert_eq!(restored.key(), key);
+    assert!(restored.command().name.is_empty());
+    assert!(restored.command().subject.is_empty());
+    let empty = Model::<Field>::empty([2; 16]);
+    assert_eq!(empty.key(), ComplexKey::new([2; 16], 0, [0; 16]));
+    assert!(empty.values().is_empty());
+    assert_ne!(restored.key(), empty.key());
+}
+
+#[test]
+fn event_keys_distinguish_acted_on_and_recorded_versions() {
+    use crate::{Guid, HasCorrelationToken, HasKey, HasVersion};
+    fn key<T: HasKey<Guid> + HasVersion<i64> + HasCorrelationToken<Guid>>(t: &T) -> ComplexKey {
+        ComplexKey::new(t.id(), t.version(), t.correlation_token())
+    }
+    let (old, _) = pair();
+    let mut op = command(50);
+    op.correlation_token = [9; 16];
+    let next = Model::new([2; 16], op.clone(), Values::new());
+    let result = commit(&old, &next, Rules::skip(), Rules::skip());
+    let event = result.event().unwrap();
+    assert_eq!(key(&old), ComplexKey::new([1; 16], 42, [7; 16]));
+    assert_eq!(key(event), ComplexKey::new([1; 16], 42, [9; 16]));
+    assert_eq!(event.acted_on_key(), key(event));
+    assert_eq!(event.recorded_key(), ComplexKey::new([1; 16], 50, [9; 16]));
+    assert_eq!(key(&event.recorded_key()), ComplexKey::from_command(old.key().id, &op));
+    assert_ne!(key(&next), event.recorded_key());
+    assert_eq!(ComplexKey::from_correlation(&op), ComplexKey::new([9; 16], 50, [9; 16]));
+}
+
+#[derive(Clone, PartialEq)]
+struct Item { id: i32, parent: Option<i32> }
+
+impl ValueObject for Item { fn context() -> Context { Field::context() } }
+impl crate::HasKey<i32> for Item { fn id(&self) -> i32 { self.id } }
+impl crate::HasVersion<u32> for Item { fn version(&self) -> u32 { 4 } }
+impl crate::Entity<i32> for Item {}
+impl crate::HasParent<i32> for Item {
+    fn parent_id(&self) -> Option<&i32> { self.parent.as_ref() }
+    fn set_parent(&mut self, id: Option<i32>) { self.parent = id; }
+}
+
+#[test]
+fn generic_entity_does_not_require_guid_or_token() {
+    use crate::{Entity, HasParent, HasVersion};
+    fn identity<T: Entity<i32> + HasVersion<u32>>(item: &T) -> (i32, u32) {
+        (item.id(), item.version())
+    }
+    let mut item = Item { id: 8, parent: None };
+    assert_eq!(identity(&item), (8, 4));
+    assert!(item.parent_id().is_none());
+    item.set_parent(Some(0));
+    assert_eq!(item.parent_id(), Some(&0));
+    item.set_parent(None);
+    assert!(item.parent_id().is_none());
+}
+
+#[test]
+fn result_retains_both_models_without_expanding_event_delta() {
+    let old = three_fields();
+    let next = old.candidate(command(50)).with("B", Some(Field::Number(12)));
+    let result = commit(&old, &next, Rules::skip(), Rules::skip());
+    let later = next.with("B", None);
+    assert_eq!(result.before(), &old);
+    assert_eq!(old, three_fields());
+    assert_ne!(result.candidate(), &later);
+    assert_eq!(result.candidate().command(), &command(50));
+    assert_eq!(result.candidate().values().len(), 3);
+    assert_eq!(result.candidate().values().get(&"B".to_string()), Some(&Some(Field::Number(12))));
+    let event = result.event().unwrap();
+    assert_eq!(event.changes().len(), 1);
+    assert_eq!(event.changes().get(&"B".to_string()), Some(&Some(Field::Number(12))));
+    assert_eq!(event.recorded_key(), result.candidate().key());
+    assert_eq!(event.context(), Context { name: "ITest", microservice_version: 3 });
+}
+
+#[test]
+fn blocked_result_retains_candidate_but_no_event() {
+    let (old, next) = pair();
+    let result = commit(&old, &next, Rules::skip(), Rules::one(&|_, _| Check::Block("invalid".to_string())));
+    assert_eq!(result.before(), &old);
+    assert_eq!(result.candidate(), &next);
+    assert_ne!(result.before(), result.candidate());
+    assert!(result.event().is_none());
+    assert_eq!(result.outcome(), Outcome::Exception);
+}
+
+#[test]
+fn either_evaluates_once_and_preserves_owned_input() {
+    use crate::monads::either;
+    let calls = Cell::new(0);
+    let value = either("value".to_string(), |s| {
+        calls.set(calls.get() + 1);
+        !s.is_empty()
+    }, |s| s, |_| panic!("wrong branch"));
+    assert_eq!(value, "value");
+    assert_eq!(calls.get(), 1);
+    let absent: Option<i32> = None;
+    assert!(either(absent, |n| n.is_some(), |_| panic!("wrong branch"), |n| n.is_none()));
+}
+
+#[test]
+fn pipe_and_effect_treat_absence_differently() {
+    use crate::monads::{pipe_to, tap_some};
+    let seen = Cell::new(0);
+    let input = Some("input".to_string());
+    let result = tap_some(input, |s| seen.set(s.len()));
+    assert_eq!(result, Some("input".to_string()));
+    assert_eq!(seen.get(), 5);
+    let absent: Option<i32> = tap_some(None, |_| panic!("effect on None"));
+    assert_eq!(pipe_to(absent, |n| n.unwrap_or(17)), 17);
+    let ok: Result<Option<i32>, Option<i32>> = Ok(None);
+    let err: Result<Option<i32>, Option<i32>> = Err(None);
+    assert!(ok.is_ok());
+    assert!(err.is_err());
+    assert_ne!(ok, err);
+}
+
+#[test]
+fn task_match_separates_success_failure_and_cancellation() {
+    use crate::monads::{TaskError, TaskResult, match_task};
+    fn resolve(value: TaskResult<i32, i32>) -> TaskResult<i32, i32> {
+        match_task(value, |n| Ok(n + 1), |error| Ok(-error), || Ok(0))
+    }
+    assert_eq!(resolve(Ok(5)), Ok(6));
+    assert_eq!(resolve(Err(TaskError::Failed(7))), Ok(-7));
+    assert_eq!(resolve(Err(TaskError::Cancelled)), Ok(0));
+}
+
+#[test]
+fn task_match_routes_mapping_errors_but_not_recovery_errors() {
+    use crate::monads::{TaskError, TaskResult, match_task};
+    let failed: TaskResult<i32, i32> = match_task(Ok(1), |_| Err(TaskError::Failed(7)),
+        |e| Err(TaskError::Failed(e + 1)), || panic!("not cancelled"));
+    assert_eq!(failed, Err(TaskError::Failed(8)));
+    let cancelled: TaskResult<i32, i32> = match_task(Ok(1), |_| Err(TaskError::Cancelled),
+        |_| panic!("no second recovery"), || Err(TaskError::Failed(9)));
+    assert_eq!(cancelled, Err(TaskError::Failed(9)));
+}

@@ -1,0 +1,72 @@
+//! Read-only identities. A custom id/version pair need not carry a command token.
+use crate::{Command, ComplexKey, DomainEvent, Guid, Model, Row, ValueObject, Values};
+
+pub trait HasKey<K> { fn id(&self) -> K; }
+pub trait HasVersion<T> { fn version(&self) -> T; }
+pub trait HasCorrelationToken<T> { fn correlation_token(&self) -> T; }
+
+pub trait CommandSubject {
+    fn command_name(&self) -> &str;
+    fn subject_name(&self) -> &str;
+}
+
+pub trait Entity<K>: ValueObject + HasKey<K> {}
+pub trait AggregateRoot: ValueObject {}
+
+/// A domain-specific wrapper may expose the same immutable view as Model.
+pub trait AnemicModel<K, V: ValueObject>: HasKey<K> + HasVersion<i64> + HasCorrelationToken<Guid> + CommandSubject {
+    fn values(&self) -> &Values<V>;
+}
+
+pub trait Aggregate<K, V: ValueObject>: AnemicModel<K, V> {}
+
+// None denotes no adjacent object. There is no separate boolean to get out of sync.
+pub trait HasParent<K> {
+    fn parent_id(&self) -> Option<&K>;
+    fn set_parent(&mut self, id: Option<K>);
+}
+pub trait HasPrevious<K> {
+    fn previous_id(&self) -> Option<&K>;
+    fn set_previous(&mut self, id: Option<K>);
+}
+pub trait HasNext<K> {
+    fn next_id(&self) -> Option<&K>;
+    fn set_next(&mut self, id: Option<K>);
+}
+
+impl HasKey<Guid> for ComplexKey { fn id(&self) -> Guid { self.id } }
+impl HasVersion<i64> for ComplexKey { fn version(&self) -> i64 { self.version } }
+impl HasCorrelationToken<Guid> for ComplexKey {
+    fn correlation_token(&self) -> Guid { self.correlation_token }
+}
+
+impl HasVersion<i64> for Command { fn version(&self) -> i64 { self.version } }
+impl HasCorrelationToken<Guid> for Command {
+    fn correlation_token(&self) -> Guid { self.correlation_token }
+}
+impl CommandSubject for Command {
+    fn command_name(&self) -> &str { self.name.as_str() }
+    fn subject_name(&self) -> &str { self.subject.as_str() }
+}
+
+impl<V> HasKey<Guid> for Model<V> { fn id(&self) -> Guid { self.key().id } }
+impl<V> HasVersion<i64> for Model<V> { fn version(&self) -> i64 { self.key().version } }
+impl<V> HasCorrelationToken<Guid> for Model<V> {
+    fn correlation_token(&self) -> Guid { self.key().correlation_token }
+}
+impl<V> CommandSubject for Model<V> {
+    fn command_name(&self) -> &str { self.command().command_name() }
+    fn subject_name(&self) -> &str { self.command().subject_name() }
+}
+impl<V: ValueObject> AnemicModel<Guid, V> for Model<V> {
+    fn values(&self) -> &Values<V> { Model::values(self) }
+}
+
+impl<V> HasKey<Guid> for DomainEvent<V> { fn id(&self) -> Guid { DomainEvent::id(self) } }
+impl<V> HasVersion<i64> for DomainEvent<V> { fn version(&self) -> i64 { DomainEvent::version(self) } }
+impl<V> HasCorrelationToken<Guid> for DomainEvent<V> {
+    fn correlation_token(&self) -> Guid { self.command().correlation_token }
+}
+
+impl<R> HasKey<Guid> for Row<R> { fn id(&self) -> Guid { self.id } }
+impl<R> HasVersion<i64> for Row<R> { fn version(&self) -> i64 { self.version } }

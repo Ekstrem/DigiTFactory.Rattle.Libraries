@@ -107,10 +107,8 @@ impl<V: ValueObject + Send + 'static, E: Send + 'static> CommandQueue<V, E> {
     ) -> Result<Completion<V, E>, DeliveryError<E>> {
         let old = load(repo, id, version, ct).map_err(DeliveryError::Load)?;
         let result = operation(&old);
-        if let Some(event) = result.event() {
-            if event.id() != id || event.version() != old.key().version {
-                return Err(DeliveryError::WrongBase);
-            }
+        if result.before() != &old {
+            return Err(DeliveryError::WrongBase);
         }
         self.submit(result, ct)
     }
@@ -119,6 +117,9 @@ impl<V: ValueObject + Send + 'static, E: Send + 'static> CommandQueue<V, E> {
         -> Result<Completion<V, E>, DeliveryError<E>>
     {
         if ct.is_cancelled() { return Err(DeliveryError::Cancelled); }
+        if result.candidate().key().id != result.before().key().id {
+            return Err(DeliveryError::WrongBase);
+        }
         let (tx, reply) = mpsc::channel();
         if result.event().is_none() {
             let _ = tx.send(Ok(Receipt { result, projection: Projection::NotPublished }));

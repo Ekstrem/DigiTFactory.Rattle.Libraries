@@ -1,0 +1,80 @@
+//! Migration harness only. Do not select outcomes or dispatch by string in a new aggregate.
+use dtf_seedworks::{AggregateResult, Check, Model, Outcome, Rules, ValueObject, commit};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LegacyCall { ValidateCommand, Exception, WithWarnings }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MigrationError { EmptySpecifications, InconsistentOutcome, DuplicateOperation, UnknownOperation }
+
+pub enum Specification<'a, V> {
+    Command(&'a dyn Fn(&Model<V>, &Model<V>) -> Check),
+    State(&'a dyn Fn(&Model<V>, &Model<V>) -> Check),
+}
+
+/// Replay the old list-based contract. A constructor name is an expectation, never
+/// authority to turn a blocking decision into a publishable event or vice versa.
+pub fn validate<V: ValueObject>(call: LegacyCall, old: &Model<V>, next: &Model<V>,
+    specs: &[Specification<'_, V>],
+) -> Result<AggregateResult<V>, MigrationError> {
+    if specs.is_empty() { return Err(MigrationError::EmptySpecifications); }
+    let mut command = Rules::skip();
+    let mut state = Rules::skip();
+    for spec in specs {
+        match spec {
+            Specification::Command(check) => command = command.and(*check),
+            Specification::State(check) => state = state.and(*check),
+        }
+    }
+    let result = commit(old, next, command, state);
+    match (call, result.outcome()) {
+        (LegacyCall::Exception, Outcome::WithWarnings) | (LegacyCall::WithWarnings, Outcome::Exception) =>
+            Err(MigrationError::InconsistentOutcome),
+        _ => Ok(result),
+    }
+}
+
+pub struct ModelValidator<'a, V> {
+    pub name: &'a str,
+    pub check: &'a dyn Fn(&Model<V>) -> bool,
+}
+
+/// The legacy AggregateBusinessOperation validates an unchanged model. The scope's
+/// entity validators are available to callers, not automatically run by Handle.
+pub struct Scope<'a, V> {
+    operations: BTreeMap<String, Option<ModelValidator<'a, V>>>,
+    entities: Vec<ModelValidator<'a, V>>,
+}
+
+impl<'a, V: ValueObject> Scope<'a, V> {
+    pub fn new(entities: Vec<ModelValidator<'a, V>>) -> Self {
+        Self { operations: BTreeMap::new(), entities }
+    }
+
+    pub fn register(&mut self, operation: &str, validator: Option<ModelValidator<'a, V>>)
+        -> Result<(), MigrationError>
+    {
+        let key = operation.to_string();
+        if self.operations.contains_key(&key) { return Err(MigrationError::DuplicateOperation); }
+        self.operations.insert(key, validator);
+        Ok(())
+    }
+
+    pub fn validators(&self) -> &[ModelValidator<'a, V>] { self.entities.as_slice() }
+
+    pub fn handle(&self, operation: &str, model: &Model<V>) -> Result<AggregateResult<V>, MigrationError> {
+        let registered = self.operations.get(&operation.to_string()).ok_or(MigrationError::UnknownOperation)?;
+        match registered {
+            None => Ok(commit(model, model, Rules::skip(), Rules::skip())),
+            Some(validator) => {
+                let check = |old: &Model<V>, _: &Model<V>| {
+                    if (validator.check)(old) { return Check::Pass; }
+                    let name = if validator.name.trim().is_empty() { "unknown" } else { validator.name };
+                    Check::Block(format!("Model validation failed by {}", name))
+                };
+                Ok(commit(model, model, Rules::one(&check), Rules::skip()))
+            }
+        }
+    }
+}

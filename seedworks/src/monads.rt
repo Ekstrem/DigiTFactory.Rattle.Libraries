@@ -1,0 +1,39 @@
+//! Plain Result and Option are the monads. No implicit success conversion or hidden runtime.
+
+/// Evaluate the condition once. Only the selected branch takes ownership of the input.
+pub fn either<T, R>(value: T, condition: impl FnOnce(&T) -> bool,
+    yes: impl FnOnce(T) -> R, no: impl FnOnce(T) -> R,
+) -> R {
+    if condition(&value) { yes(value) } else { no(value) }
+}
+
+/// Unlike Option::map the function runs even on None.
+pub fn pipe_to<T, R>(value: T, apply: impl FnOnce(T) -> R) -> R { apply(value) }
+
+/// Observe only a present value; do not replace the input with the callback result.
+pub fn tap_some<T>(value: Option<T>, observe: impl FnOnce(&T)) -> Option<T> {
+    if let Some(item) = &value { observe(item); }
+    value
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TaskError<E> {
+    Cancelled,
+    Failed(E),
+}
+
+pub type TaskResult<T, E> = Result<T, TaskError<E>>;
+
+/// Match a completed operation. A fallible success mapping may also fail or cancel.
+/// Recovery errors are returned directly, never routed through recovery a second time.
+pub fn match_task<T, E, R>(completed: TaskResult<T, E>,
+    success: impl FnOnce(T) -> TaskResult<R, E>,
+    failure: impl FnOnce(E) -> TaskResult<R, E>,
+    cancel: impl FnOnce() -> TaskResult<R, E>,
+) -> TaskResult<R, E> {
+    match completed.and_then(success) {
+        Ok(value) => Ok(value),
+        Err(TaskError::Failed(error)) => failure(error),
+        Err(TaskError::Cancelled) => cancel(),
+    }
+}

@@ -1,6 +1,8 @@
 #![dialect(Rust)]
 
 //! In-process fixtures for event-sourcing tests, not durable storage.
+pub mod migration;
+
 use dtf_seedworks::{Cancellation, DomainEvent, EventWriter, Guid, Model, ModelRepository,
     Page, ReadModelStore, ReadRepository, Row, StoreError, ValueObject};
 use std::collections::BTreeMap;

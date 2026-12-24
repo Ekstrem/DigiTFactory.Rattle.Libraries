@@ -1,9 +1,13 @@
 #![dialect(Rust)]
 
+mod characteristics;
 mod model;
+pub mod monads;
 mod operation;
 mod repository;
 
+pub use characteristics::{Aggregate, AggregateRoot, AnemicModel, CommandSubject, Entity,
+    HasCorrelationToken, HasKey, HasNext, HasParent, HasPrevious, HasVersion};
 pub use model::{Command, ComplexKey, Context, Guid, Model, ValueObject, Values};
 pub use operation::{AggregateResult, Check, DomainEvent, Outcome, Rules, commit};
 pub use repository::{Cancellation, EventWriter, ModelRepository, Page, ReadModelStore,

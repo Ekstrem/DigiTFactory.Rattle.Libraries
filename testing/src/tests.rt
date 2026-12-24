@@ -277,6 +277,30 @@ fn provider_rejects_foreign_results_and_does_not_run_on_cancelled_load() {
 }
 
 #[test]
+fn provider_rejects_substituted_snapshots_and_mismatched_candidates_without_writing() {
+    let mut repo = Journal::new();
+    let queue = CommandQueue::<Field, FixtureError>::start(1,
+        |_| panic!("unexpected write"), |_| panic!("unexpected event"), |_, _| panic!("projection"),
+    ).unwrap();
+    let ct = Cancellation::new();
+    let id = [1; 16];
+    let bad_base = queue.execute(&mut repo, id, Version::Latest, &ct, |old| {
+        let substituted = old.clone().with("n", Some(Field::Number(1)));
+        assert_eq!(substituted.key(), old.key());
+        change(&substituted, 42, 2)
+    });
+    assert!(matches!(bad_base, Err(DeliveryError::WrongBase)));
+    let bad_rejection = queue.execute(&mut repo, id, Version::Latest, &ct,
+        |_| change(&Model::empty([2; 16]), 42, -1));
+    assert!(matches!(bad_rejection, Err(DeliveryError::WrongBase)));
+    let old = Model::<Field>::empty(id);
+    let foreign = Model::empty([2; 16]).candidate(command(42));
+    let result = commit(&old, &foreign, Rules::skip(), Rules::skip());
+    assert!(matches!(queue.submit(result, &ct), Err(DeliveryError::WrongBase)));
+    queue.shutdown();
+}
+
+#[test]
 fn read_ports_page_update_version_and_delete_without_stale_overwrite() {
     let mut store = View::new(project);
     let ct = Cancellation::new();
@@ -357,4 +381,135 @@ fn projection_through_ports_merges_deltas_and_detects_a_missing_predecessor() {
     assert!(!apply_row(&mut store, first.event().unwrap(), &ct).unwrap());
     assert!(!apply_row(&mut store, second.event().unwrap(), &ct).unwrap());
     assert_eq!(store.get(id, &ct).unwrap(), Some(ReadRow { id, version: 50, data: (7, true) }));
+}
+
+#[test]
+fn legacy_validate_command_keeps_reason_and_skips_assertions_on_block() {
+    use crate::migration::{LegacyCall, Specification, validate};
+    let old = Model::<Field>::empty([1; 16]);
+    let next = old.candidate(command(42));
+    let block = |_: &Model<Field>, _: &Model<Field>| Check::Block("command blocked".to_string());
+    let never = |_: &Model<Field>, _: &Model<Field>| -> Check { panic!("state must be skipped") };
+    let result = validate(LegacyCall::ValidateCommand, &old, &next,
+        &[Specification::State(&never), Specification::Command(&block)]).unwrap();
+    assert_eq!(result.outcome(), Outcome::Exception);
+    assert_eq!(result.reasons(), &["command blocked".to_string()]);
+    assert!(result.event().is_none());
+}
+
+#[test]
+fn legacy_empty_specifications_reject_all_three_construction_paths() {
+    use crate::migration::{LegacyCall, MigrationError, validate};
+    let old = Model::<Field>::empty([1; 16]);
+    let next = old.candidate(command(42));
+    for call in [LegacyCall::ValidateCommand, LegacyCall::Exception, LegacyCall::WithWarnings] {
+        assert!(matches!(validate(call, &old, &next, &[]), Err(MigrationError::EmptySpecifications)));
+    }
+    let explicit = commit(&old, &next, Rules::skip(), Rules::skip());
+    assert_eq!(explicit.outcome(), Outcome::Success);
+}
+
+#[test]
+fn legacy_constructor_cannot_force_publication_or_rejection() {
+    use crate::migration::{LegacyCall, MigrationError, Specification, validate};
+    let old = Model::<Field>::empty([1; 16]);
+    let next = old.candidate(command(42));
+    let warn = |_: &Model<Field>, _: &Model<Field>| Check::Warn("review".to_string());
+    let block = |_: &Model<Field>, _: &Model<Field>| Check::Block("reject".to_string());
+    let warnings = [Specification::State(&warn)];
+    let blocked = [Specification::Command(&block)];
+    assert!(matches!(validate(LegacyCall::Exception, &old, &next, &warnings),
+        Err(MigrationError::InconsistentOutcome)));
+    assert!(matches!(validate(LegacyCall::WithWarnings, &old, &next, &blocked),
+        Err(MigrationError::InconsistentOutcome)));
+    let accepted = validate(LegacyCall::WithWarnings, &old, &next, &warnings).unwrap();
+    assert_eq!(accepted.event().unwrap().reason(), "review");
+    let rejected = validate(LegacyCall::Exception, &old, &next, &blocked).unwrap();
+    assert!(rejected.event().is_none());
+}
+
+fn invalid_model(_: &Model<Field>) -> bool { false }
+
+#[test]
+fn legacy_failed_model_validation_preserves_validator_name_and_unchanged_model() {
+    use crate::migration::{ModelValidator, Scope};
+    let model = Model::<Field>::empty([1; 16]);
+    for (name, reason) in [("AlwaysFailsModelValidator", "Model validation failed by AlwaysFailsModelValidator"),
+            (" \t", "Model validation failed by unknown")] {
+        let mut scope = Scope::new(Vec::new());
+        scope.register("Handle", Some(ModelValidator { name, check: &invalid_model })).unwrap();
+        let result = scope.handle("Handle", &model).unwrap();
+        assert_eq!(result.outcome(), Outcome::Exception);
+        assert_eq!(result.reasons(), &[reason.to_string()]);
+        assert!(result.event().is_none());
+        assert!(result.changes().is_empty());
+        assert_eq!(result.before(), &model);
+        assert_eq!(result.candidate(), &model);
+    }
+}
+
+#[derive(Clone, PartialEq)]
+enum Employee {
+    Root(String, String),
+    Department(String),
+    User(String),
+    NtId(String, String),
+}
+impl ValueObject for Employee {
+    fn context() -> Context { Context { name: "IEmployee", microservice_version: 1 } }
+}
+
+fn long_second_name(model: &Model<Employee>) -> bool {
+    match model.values().get(&"Root".to_string()) {
+        Some(Some(Employee::Root(_, second))) => second.encode_utf16().count() > 2,
+        _ => false,
+    }
+}
+
+fn valid_names(model: &Model<Employee>) -> bool {
+    let fields = model.values();
+    long_second_name(model)
+        && matches!(fields.get(&"Root".to_string()), Some(Some(Employee::Root(first, _)))
+            if first.encode_utf16().count() > 2)
+        && matches!(fields.get(&"Department".to_string()), Some(Some(Employee::Department(name)))
+            if name.encode_utf16().count() > 2)
+        && matches!(fields.get(&"User".to_string()), Some(Some(Employee::User(login)))
+            if login.encode_utf16().count() > 2)
+        && matches!(fields.get(&"NtId".to_string()), Some(Some(Employee::NtId(login, domain)))
+            if login.encode_utf16().count() > 4 && domain.encode_utf16().count() >= 2)
+}
+
+fn employee(id: Guid, second: &str) -> Model<Employee> {
+    Model::empty(id)
+        .with("Root", Some(Employee::Root("Jane".to_string(), second.to_string())))
+        .with("Department", Some(Employee::Department("Sales".to_string())))
+        .with("User", Some(Employee::User("jane".to_string())))
+        .with("NtId", Some(Employee::NtId("jane01".to_string(), "DO".to_string())))
+}
+
+#[test]
+fn employee_scope_resolves_create_and_change_second_name() {
+    use crate::migration::{MigrationError, ModelValidator, Scope};
+    let names = ModelValidator { name: "NamesValidator", check: &valid_names };
+    let mut scope = Scope::new(vec![names]);
+    scope.register("Create", None).unwrap();
+    scope.register("ChangeSecondName", Some(ModelValidator {
+        name: "ChangeSecondName", check: &long_second_name,
+    })).unwrap();
+    let original = employee([1; 16], "Stone");
+    let changed = employee([2; 16], "Jones");
+    assert_eq!(scope.validators().len(), 1);
+    assert!((scope.validators()[0].check)(&changed));
+    assert!(scope.handle("Create", &original).unwrap().event().is_some());
+    let result = scope.handle("ChangeSecondName", &changed).unwrap();
+    assert_eq!(result.outcome(), Outcome::Success);
+    assert_eq!(result.event().unwrap().id(), [2; 16]);
+    assert!(result.changes().is_empty());
+    assert_eq!(scope.register("ChangeSecondName", None), Err(MigrationError::DuplicateOperation));
+    let short = employee([1; 16], "Ли");
+    assert!(!(scope.validators()[0].check)(&short));
+    assert!(!valid_names(&changed.with("NtId", None)));
+    assert_eq!(scope.handle("ChangeSecondName", &short).unwrap().outcome(), Outcome::Exception);
+    assert!(scope.handle("Create", &short).unwrap().event().is_some());
+    assert!(matches!(scope.handle("create", &short), Err(MigrationError::UnknownOperation)));
 }
