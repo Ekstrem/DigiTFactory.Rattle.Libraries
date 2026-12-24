@@ -2,7 +2,8 @@ load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 
 cc_library(
-    name = "pq",
+    # Do not name this archive libpq.a: it would shadow the system -lpq below.
+    name = "dtf_pq_adapter",
     srcs = ["pq.c"],
     copts = ["-Wall", "-Wextra", "-Werror"],
     linkopts = ["-lpq"],
@@ -12,7 +13,7 @@ rattle_library(
     name = "dtf_postgres",
     srcs = glob(["src/*.rt"], exclude = ["src/live.rt"]),
     deps = ["@rattle//library/std"],
-    cc_deps = [":pq"],
+    cc_deps = [":dtf_pq_adapter"],
     visibility = ["//visibility:public"],
 )
 

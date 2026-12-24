@@ -3,6 +3,12 @@
 set -euo pipefail
 if [[ $# != 1 || ! -x "$1" ]]; then echo 'Expected a hosted Rattle binary' >&2; exit 2; fi
 bin=$(pg_config --bindir)
+# The distribution's client development package may be newer than its server.
+if [[ ! -x "$bin/initdb" || ! -x "$bin/pg_ctl" ]]; then
+    for candidate in /usr/lib/postgresql/*/bin; do
+        if [[ -x "$candidate/initdb" && -x "$candidate/pg_ctl" ]]; then bin=$candidate; fi
+    done
+fi
 for tool in initdb pg_ctl; do
     if [[ ! -x "$bin/$tool" ]]; then echo "PostgreSQL server tool missing: $bin/$tool" >&2; exit 1; fi
 done
