@@ -2,6 +2,9 @@
 
 use dtf_seedworks::{DomainEvent, EventBusProducer};
 
+mod delivery;
+pub use delivery::{CommandQueue, Completion, DeliveryError, Projection, Receipt};
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct SubscriptionId(usize);
 

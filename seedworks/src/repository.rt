@@ -1,0 +1,95 @@
+use crate::{DomainEvent, Guid, Model};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Cancellation is cooperative. A writer that has started must report its actual result.
+#[derive(Clone)]
+pub struct Cancellation(Arc<AtomicBool>);
+
+impl Cancellation {
+    pub fn new() -> Self { Self(Arc::new(AtomicBool::new(false))) }
+    pub fn cancel(&self) { self.0.store(true, Ordering::SeqCst); }
+    pub fn is_cancelled(&self) -> bool { self.0.load(Ordering::SeqCst) }
+
+    pub fn check<E>(&self) -> Result<(), StoreError<E>> {
+        if self.is_cancelled() { Err(StoreError::Cancelled) } else { Ok(()) }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum StoreError<E> {
+    Cancelled,
+    Conflict,
+    WrongStream,
+    AmbiguousToken,
+    Backend(E),
+}
+
+/// All returned models are cumulative, not deltas. `through` is inclusive.
+pub trait ModelRepository<V, E> {
+    fn history(&mut self, id: Guid, ct: &Cancellation) -> Result<Vec<Model<V>>, StoreError<E>>;
+    fn through(&mut self, id: Guid, version: i64, ct: &Cancellation) -> Result<Option<Model<V>>, StoreError<E>>;
+    fn by_correlation(&mut self, token: Guid, ct: &Cancellation) -> Result<Option<Model<V>>, StoreError<E>>;
+}
+
+/// Recheck event.version() against the current head atomically with the append.
+/// Success must mean the write has completed, never just that it is scheduled.
+pub trait EventWriter<V, E> {
+    fn save(&mut self, event: &DomainEvent<V>) -> Result<(), E>;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Version { Latest, Expected(i64) }
+
+/// An exact expected version is stricter than a point-in-time query.
+/// A historical match still requires the atomic write-side check above.
+pub fn load<V, E>(repo: &mut dyn ModelRepository<V, E>, id: Guid, version: Version, ct: &Cancellation)
+    -> Result<Model<V>, StoreError<E>>
+{
+    ct.check()?;
+    let bound = match version { Version::Latest => i64::MAX, Version::Expected(v) => v };
+    let model = repo.through(id, bound, ct)?.unwrap_or_else(|| Model::empty(id));
+    ct.check()?;
+    if model.key().id != id { return Err(StoreError::WrongStream); }
+    if let Version::Expected(v) = version {
+        if model.key().version != v { return Err(StoreError::Conflict); }
+    }
+    Ok(model)
+}
+
+/// One-based paging. Invalid or overflowing offsets never become page one.
+#[derive(Clone, Copy)]
+pub struct Page {
+    offset: usize,
+    size: usize,
+}
+
+impl Page {
+    pub fn new(number: usize, size: usize) -> Option<Self> {
+        if number == 0 || size == 0 { return None; }
+        Some(Self { offset: (number - 1).checked_mul(size)?, size })
+    }
+
+    pub fn offset(self) -> usize { self.offset }
+    pub fn size(self) -> usize { self.size }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Row<R> {
+    pub id: Guid,
+    pub version: i64,
+    pub data: R,
+}
+
+/// Inject only the read side into query handlers.
+pub trait ReadRepository<R, E> {
+    fn get(&mut self, id: Guid, ct: &Cancellation) -> Result<Option<Row<R>>, StoreError<E>>;
+    fn page(&mut self, page: Page, ct: &Cancellation) -> Result<Vec<Row<R>>, StoreError<E>>;
+    fn count(&mut self, ct: &Cancellation) -> Result<u64, StoreError<E>>;
+}
+
+pub trait ReadModelStore<R, E> {
+    fn upsert(&mut self, row: Row<R>, ct: &Cancellation) -> Result<(), StoreError<E>>;
+    fn upsert_if_newer(&mut self, row: Row<R>, ct: &Cancellation) -> Result<bool, StoreError<E>>;
+    fn delete(&mut self, id: Guid, ct: &Cancellation) -> Result<(), StoreError<E>>;
+}

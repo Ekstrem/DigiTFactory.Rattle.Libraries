@@ -1,6 +1,9 @@
 use crate::{FixtureError, Journal, ProjectionCheck, ProjectionFailure, View};
-use dtf_eventbus::{InMemoryBus, Subscriber};
-use dtf_seedworks::{AggregateResult, Check, Command, Context, DomainEvent, EventBusProducer, Guid, Model, Outcome, Rules, ValueObject, commit};
+use dtf_eventbus::{CommandQueue, DeliveryError, InMemoryBus, Projection, Receipt, Subscriber};
+use dtf_seedworks::{AggregateResult, Cancellation, Check, Command, Context, DomainEvent,
+    EventBusProducer, EventWriter, Guid, Model, ModelRepository, Outcome, Page, ReadModelStore,
+    ReadRepository, Row as ReadRow, Rules, StoreError, ValueObject, Version, commit, load};
+use std::sync::{Arc, Mutex};
 
 // Test fixture only. Two independent fields force replay to merge, not replace.
 #[derive(Clone, Debug, PartialEq)]
@@ -180,4 +183,178 @@ fn coverage_when_comparer_is_supplied_should_use_it_in_order() {
     );
     assert_eq!(order.get(), 3);
     assert_eq!(result, Ok(()));
+}
+
+#[test]
+fn history_by_token_returns_state_at_that_command_not_latest() {
+    let id = [1; 16];
+    let ct = Cancellation::new();
+    let mut repo = Journal::<Field>::new();
+    let empty = load(&mut repo, id, Version::Latest, &ct).unwrap();
+    assert_eq!(empty, Model::empty(id));
+    assert!(repo.history(id, &ct).unwrap().is_empty());
+    let first = change(&empty, 42, 7);
+    repo.save(first.event().unwrap()).unwrap();
+    let original = load(&mut repo, id, Version::Expected(42), &ct).unwrap();
+    let mut cmd = command(50);
+    cmd.correlation_token = [6; 16];
+    let next = original.candidate(cmd).with("flag", Some(Field::Flag(true)));
+    let second = commit(&original, &next, Rules::skip(), Rules::skip());
+    repo.save(second.event().unwrap()).unwrap();
+    assert_eq!(repo.by_correlation([5; 16], &ct).unwrap(), Some(original.clone()));
+    assert_eq!(repo.by_correlation([6; 16], &ct).unwrap(), Some(next.clone()));
+    assert_eq!(repo.by_correlation([7; 16], &ct).unwrap(), None);
+    assert_eq!(repo.through(id, 49, &ct).unwrap(), Some(original.clone()));
+    assert_eq!(load(&mut repo, id, Version::Expected(49), &ct), Err(StoreError::Conflict));
+    assert_eq!(repo.history(id, &ct).unwrap(), vec![original, next]);
+    let other = change(&Model::empty([2; 16]), 30, 11);
+    repo.save(other.event().unwrap()).unwrap();
+    assert_eq!(repo.by_correlation([5; 16], &ct), Err(StoreError::AmbiguousToken));
+    ct.cancel();
+    assert_eq!(repo.history(id, &ct), Err(StoreError::Cancelled));
+    assert_eq!(repo.by_correlation([6; 16], &ct), Err(StoreError::Cancelled));
+    assert_eq!(load(&mut repo, [3; 16], Version::Latest, &ct), Err(StoreError::Cancelled));
+}
+
+fn run_change(queue: &CommandQueue<Field, FixtureError>, journal: &Mutex<Journal<Field>>,
+    id: Guid, expected: i64, version: i64, n: i32, ct: &Cancellation,
+) -> Result<Receipt<Field>, DeliveryError<FixtureError>> {
+    let pending = {
+        let mut repo = journal.lock().unwrap();
+        queue.execute(&mut *repo, id, Version::Expected(expected), ct, |old| change(old, version, n))?
+    };
+    pending.wait()
+}
+
+#[test]
+fn provider_completion_distinguishes_rejection_commit_and_stale_write() {
+    let id = [3; 16];
+    let ct = Cancellation::new();
+    let journal = Arc::new(Mutex::new(Journal::<Field>::new()));
+    let view = Arc::new(Mutex::new(View::new(project)));
+    let writer = journal.clone();
+    let projector = view.clone();
+    let queue = CommandQueue::start(8,
+        move |event| writer.lock().unwrap().save(event),
+        move |event| projector.lock().unwrap().apply(event),
+        |_, _| panic!("unexpected projection failure"),
+    ).unwrap();
+    let blocked = run_change(&queue, &journal, id, 0, 40, -1, &ct).unwrap();
+    assert_eq!(blocked.result.outcome(), Outcome::Exception);
+    assert_eq!(blocked.projection, Projection::NotPublished);
+    assert_eq!(journal.lock().unwrap().len(), 0);
+    let first = run_change(&queue, &journal, id, 0, 42, 0, &ct).unwrap();
+    assert_eq!(first.result.outcome(), Outcome::WithWarnings);
+    assert_eq!(first.projection, Projection::Queued);
+    assert_eq!(journal.lock().unwrap().len(), 1);
+    let next = run_change(&queue, &journal, id, 42, 50, 5, &ct).unwrap();
+    assert_eq!(next.result.outcome(), Outcome::Success);
+    assert_eq!(next.projection, Projection::Queued);
+    assert!(matches!(run_change(&queue, &journal, id, 49, 51, 6, &ct),
+        Err(DeliveryError::Load(StoreError::Conflict))));
+    assert!(matches!(run_change(&queue, &journal, id, 42, 51, 6, &ct),
+        Err(DeliveryError::Durable(FixtureError::VersionConflict))));
+    queue.shutdown();
+    assert_eq!(journal.lock().unwrap().len(), 2);
+    assert_eq!(view.lock().unwrap().rows().get(&id), Some(&(50, (5, false))));
+}
+
+#[test]
+fn provider_rejects_foreign_results_and_does_not_run_on_cancelled_load() {
+    let mut repo = Journal::new();
+    let ct = Cancellation::new();
+    let queue = CommandQueue::<Field, FixtureError>::start(1,
+        |_| panic!("unexpected write"), |_| panic!("unexpected event"), |_, _| panic!("projection"),
+    ).unwrap();
+    let wrong = queue.execute(&mut repo, [1; 16], Version::Latest, &ct,
+        |_| change(&Model::empty([2; 16]), 42, 1));
+    assert!(matches!(wrong, Err(DeliveryError::WrongBase)));
+    ct.cancel();
+    let cancelled = queue.execute(&mut repo, [1; 16], Version::Latest, &ct,
+        |_| panic!("business method should not run"));
+    assert!(matches!(cancelled, Err(DeliveryError::Load(StoreError::Cancelled))));
+    queue.shutdown();
+}
+
+#[test]
+fn read_ports_page_update_version_and_delete_without_stale_overwrite() {
+    let mut store = View::new(project);
+    let ct = Cancellation::new();
+    let id = [1; 16];
+    assert_eq!(store.get(id, &ct).unwrap(), None);
+    for key in [3, 1, 2] {
+        let row = ReadRow { id: [key; 16], version: 42, data: (1, false) };
+        store.upsert(row, &ct).unwrap();
+    }
+    assert_eq!(store.count(&ct).unwrap(), 3);
+    let applied = ReadRow { id, version: 50, data: (2, true) };
+    assert!(store.upsert_if_newer(applied.clone(), &ct).unwrap());
+    for version in [50, 42] {
+        let stale = ReadRow { id, version, data: (9, false) };
+        assert!(!store.upsert_if_newer(stale, &ct).unwrap());
+    }
+    assert_eq!(store.get(id, &ct).unwrap(), Some(applied));
+    let last = store.page(Page::new(2, 2).unwrap(), &ct).unwrap();
+    assert_eq!(last.len(), 1);
+    assert_eq!(last[0].id, [3; 16]);
+    assert!(store.page(Page::new(3, 2).unwrap(), &ct).unwrap().is_empty());
+    store.delete(id, &ct).unwrap();
+    store.delete(id, &ct).unwrap();
+    assert_eq!(store.count(&ct).unwrap(), 2);
+    assert_eq!(store.get(id, &ct).unwrap(), None);
+}
+
+#[test]
+fn invalid_pages_and_cancelled_reads_or_updates_do_not_change_rows() {
+    assert!(Page::new(0, 10).is_none());
+    assert!(Page::new(1, 0).is_none());
+    assert!(Page::new(usize::MAX, 2).is_none());
+    let mut store = View::new(project);
+    let ct = Cancellation::new();
+    let id = [1; 16];
+    let row = ReadRow { id, version: 42, data: (7, true) };
+    store.upsert(row.clone(), &ct).unwrap();
+    ct.cancel();
+    let newer = ReadRow { id, version: 50, data: (1, false) };
+    assert_eq!(store.upsert(newer.clone(), &ct), Err(StoreError::Cancelled));
+    assert_eq!(store.upsert_if_newer(newer, &ct), Err(StoreError::Cancelled));
+    assert_eq!(store.delete(id, &ct), Err(StoreError::Cancelled));
+    assert_eq!(store.get(id, &ct), Err(StoreError::Cancelled));
+    assert_eq!(store.page(Page::new(1, 2).unwrap(), &ct), Err(StoreError::Cancelled));
+    assert_eq!(store.count(&ct), Err(StoreError::Cancelled));
+    assert_eq!(store.get(id, &Cancellation::new()).unwrap(), Some(row));
+}
+
+fn apply_row<S: ReadRepository<Row, FixtureError> + ReadModelStore<Row, FixtureError>>(
+    store: &mut S, event: &DomainEvent<Field>, ct: &Cancellation,
+) -> Result<bool, StoreError<FixtureError>> {
+    let id = event.id();
+    let version = event.command().version;
+    let previous = store.get(id, ct)?;
+    let current = previous.as_ref().map(|row| row.version).unwrap_or(0);
+    if current >= version { return Ok(false); }
+    if current != event.version() { return Err(StoreError::Backend(FixtureError::ProjectionGap)); }
+    let data = project(previous.as_ref().map(|row| &row.data), event).map_err(StoreError::Backend)?;
+    store.upsert_if_newer(ReadRow { id, version, data }, ct)
+}
+
+#[test]
+fn projection_through_ports_merges_deltas_and_detects_a_missing_predecessor() {
+    let mut store = View::new(project);
+    let ct = Cancellation::new();
+    let id = [1; 16];
+    let first = change(&Model::empty(id), 42, 7);
+    let mut repo = Journal::new();
+    repo.save(first.event().unwrap()).unwrap();
+    let old = load(&mut repo, id, Version::Latest, &ct).unwrap();
+    let next = old.candidate(command(50)).with("flag", Some(Field::Flag(true)));
+    let second = commit(&old, &next, Rules::skip(), Rules::skip());
+    assert_eq!(apply_row(&mut store, second.event().unwrap(), &ct),
+        Err(StoreError::Backend(FixtureError::ProjectionGap)));
+    assert_eq!(store.count(&ct).unwrap(), 0);
+    assert!(apply_row(&mut store, first.event().unwrap(), &ct).unwrap());
+    assert!(apply_row(&mut store, second.event().unwrap(), &ct).unwrap());
+    assert!(!apply_row(&mut store, first.event().unwrap(), &ct).unwrap());
+    assert!(!apply_row(&mut store, second.event().unwrap(), &ct).unwrap());
+    assert_eq!(store.get(id, &ct).unwrap(), Some(ReadRow { id, version: 50, data: (7, true) }));
 }

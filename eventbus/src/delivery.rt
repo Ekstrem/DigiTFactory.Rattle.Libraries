@@ -1,0 +1,142 @@
+//! One ordered writer and one independent projection worker per queue.
+use dtf_seedworks::{AggregateResult, Cancellation, DomainEvent, Guid, Model, ModelRepository,
+    StoreError, ValueObject, Version, load};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
+use std::thread::{self, JoinHandle};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Projection {
+    NotPublished,
+    Queued,
+    /// The command committed. Recover the projection from the log, not by resending the command.
+    BacklogFull,
+    Disconnected,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum DeliveryError<E> {
+    Load(StoreError<E>),
+    WrongBase,
+    Cancelled,
+    Busy,
+    Closed,
+    Durable(E),
+    /// The reply channel vanished after admission. Check the correlation token before retrying.
+    Unknown,
+}
+
+pub struct Receipt<V> {
+    pub result: AggregateResult<V>,
+    pub projection: Projection,
+}
+
+type Reply<V, E> = Result<Receipt<V>, DeliveryError<E>>;
+
+/// Waiting consumes the handle. Dropping it does not cancel an admitted command.
+pub struct Completion<V, E> {
+    pub(crate) reply: Receiver<Reply<V, E>>,
+}
+
+impl<V, E> Completion<V, E> {
+    pub fn wait(self) -> Reply<V, E> {
+        match self.reply.recv() {
+            Ok(reply) => reply,
+            Err(_) => Err(DeliveryError::Unknown),
+        }
+    }
+}
+
+struct Work<V, E> {
+    result: AggregateResult<V>,
+    ct: Cancellation,
+    reply: Sender<Reply<V, E>>,
+}
+
+pub struct CommandQueue<V, E> {
+    requests: SyncSender<Work<V, E>>,
+    writer: JoinHandle<()>,
+    projector: JoinHandle<()>,
+}
+
+impl<V: ValueObject + Send + 'static, E: Send + 'static> CommandQueue<V, E> {
+    /// `save` is required. It may sequence several durable handlers but must not
+    /// return Ok before all of them have finished. Neither queue is persistent.
+    pub fn start(capacity: usize,
+        mut save: impl FnMut(&DomainEvent<V>) -> Result<(), E> + Send + 'static,
+        mut project: impl FnMut(&DomainEvent<V>) -> Result<(), E> + Send + 'static,
+        mut report: impl FnMut(&DomainEvent<V>, E) + Send + 'static,
+    ) -> Option<Self> {
+        if capacity == 0 { return None; }
+        let (requests, jobs) = mpsc::sync_channel::<Work<V, E>>(capacity);
+        let (dispatch, events) = mpsc::sync_channel::<DomainEvent<V>>(capacity);
+        let projector = thread::spawn(move || {
+            while let Ok(event) = events.recv() {
+                if let Err(error) = project(&event) { report(&event, error); }
+            }
+        });
+        let writer = thread::spawn(move || {
+            while let Ok(job) = jobs.recv() {
+                let reply = if job.ct.is_cancelled() {
+                    Err(DeliveryError::Cancelled)
+                } else {
+                    match job.result.event() {
+                        None => Ok(Projection::NotPublished),
+                        Some(event) => match save(event) {
+                            Err(error) => Err(DeliveryError::Durable(error)),
+                            Ok(()) => Ok(match dispatch.try_send(event.clone()) {
+                                Ok(()) => Projection::Queued,
+                                Err(TrySendError::Full(_)) => Projection::BacklogFull,
+                                Err(TrySendError::Disconnected(_)) => Projection::Disconnected,
+                            }),
+                        },
+                    }
+                };
+                let answer = match reply {
+                    Ok(projection) => Ok(Receipt { result: job.result, projection }),
+                    Err(error) => Err(error),
+                };
+                let _ = job.reply.send(answer);
+            }
+        });
+        Some(Self { requests, writer, projector })
+    }
+
+    /// Load and decide on the caller's thread. No durable IO for domain rejection.
+    pub fn execute(&self, repo: &mut dyn ModelRepository<V, E>, id: Guid, version: Version,
+        ct: &Cancellation, operation: impl FnOnce(&Model<V>) -> AggregateResult<V>,
+    ) -> Result<Completion<V, E>, DeliveryError<E>> {
+        let old = load(repo, id, version, ct).map_err(DeliveryError::Load)?;
+        let result = operation(&old);
+        if let Some(event) = result.event() {
+            if event.id() != id || event.version() != old.key().version {
+                return Err(DeliveryError::WrongBase);
+            }
+        }
+        self.submit(result, ct)
+    }
+
+    pub fn submit(&self, result: AggregateResult<V>, ct: &Cancellation)
+        -> Result<Completion<V, E>, DeliveryError<E>>
+    {
+        if ct.is_cancelled() { return Err(DeliveryError::Cancelled); }
+        let (tx, reply) = mpsc::channel();
+        if result.event().is_none() {
+            let _ = tx.send(Ok(Receipt { result, projection: Projection::NotPublished }));
+        } else {
+            let work = Work { result, ct: ct.clone(), reply: tx };
+            match self.requests.try_send(work) {
+                Ok(()) => (),
+                Err(TrySendError::Full(_)) => return Err(DeliveryError::Busy),
+                Err(TrySendError::Disconnected(_)) => return Err(DeliveryError::Closed),
+            }
+        }
+        Ok(Completion { reply })
+    }
+
+    /// Stop admission, finish writes, then drain the accepted projection jobs.
+    pub fn shutdown(self) {
+        drop(self.requests);
+        self.writer.join().unwrap();
+        self.projector.join().unwrap();
+    }
+}

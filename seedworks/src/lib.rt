@@ -2,9 +2,12 @@
 
 mod model;
 mod operation;
+mod repository;
 
 pub use model::{Command, ComplexKey, Context, Guid, Model, ValueObject, Values};
 pub use operation::{AggregateResult, Check, DomainEvent, Outcome, Rules, commit};
+pub use repository::{Cancellation, EventWriter, ModelRepository, Page, ReadModelStore,
+    ReadRepository, Row, StoreError, Version, load};
 
 /// Observer failures are diagnostics. Only a durable failure rejects delivery.
 pub trait EventBusProducer<V, E> {

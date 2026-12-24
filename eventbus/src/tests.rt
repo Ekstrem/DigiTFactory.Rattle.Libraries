@@ -1,6 +1,8 @@
-use crate::{InMemoryBus, Subscriber};
-use dtf_seedworks::{Command, Context, DomainEvent, EventBusProducer, Model, Rules, ValueObject, commit};
+use crate::{CommandQueue, DeliveryError, InMemoryBus, Projection, Subscriber};
+use dtf_seedworks::{AggregateResult, Cancellation, Command, Context, DomainEvent, EventBusProducer,
+    Model, Rules, ValueObject, commit};
 use std::cell::Cell;
+use std::sync::mpsc::{self, TryRecvError};
 
 #[derive(Clone, PartialEq)]
 struct Field;
@@ -78,4 +80,130 @@ fn observer_errors_do_not_block_later_observers() {
     assert!(bus.unsubscribe(a));
     assert_eq!(bus.publish(&event()), vec![2]);
     assert!(bus.unsubscribe(b));
+}
+
+fn accepted(version: i64) -> AggregateResult<Field> {
+    let old = Model::empty([1; 16]);
+    let next = old.candidate(Command {
+        correlation_token: [2; 16], name: "Change".to_string(), subject: String::new(), version,
+    });
+    commit(&old, &next, Rules::skip(), Rules::skip())
+}
+
+#[test]
+fn completion_waits_for_durable_but_not_for_projection() {
+    let (saving, started) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let (projecting, observed) = mpsc::channel();
+    let (resume, blocked) = mpsc::channel();
+    let queue = CommandQueue::<Field, i32>::start(1,
+        move |event| {
+            saving.send(event.command().version).unwrap();
+            gate.recv().unwrap();
+            Ok(())
+        },
+        move |event| {
+            projecting.send(event.command().version).unwrap();
+            blocked.recv().unwrap();
+            Ok(())
+        },
+        |_, _| panic!("unexpected projection failure"),
+    ).unwrap();
+    let ct = Cancellation::new();
+    let pending = queue.submit(accepted(42), &ct).unwrap();
+    assert_eq!(started.recv().unwrap(), 42);
+    assert!(matches!(pending.reply.try_recv(), Err(TryRecvError::Empty)));
+    assert!(matches!(observed.try_recv(), Err(TryRecvError::Empty)));
+    // The writer is already inside save. A late cancellation must not mask a commit.
+    ct.cancel();
+    release.send(()).unwrap();
+    assert_eq!(observed.recv().unwrap(), 42);
+    let receipt = pending.wait().unwrap();
+    assert_eq!(receipt.projection, Projection::Queued);
+    assert_eq!(receipt.result.event().unwrap().command().version, 42);
+    resume.send(()).unwrap();
+    queue.shutdown();
+}
+
+#[test]
+fn queued_cancellation_and_busy_admission_never_reach_the_writer() {
+    let (saving, started) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let queue = CommandQueue::<Field, i32>::start(1,
+        move |event| {
+            assert_eq!(event.command().version, 42);
+            saving.send(()).unwrap();
+            gate.recv().unwrap();
+            Ok(())
+        },
+        |event| { assert_eq!(event.command().version, 42); Ok(()) },
+        |_, _| panic!("unexpected projection failure"),
+    ).unwrap();
+    let ct = Cancellation::new();
+    let first = queue.submit(accepted(42), &ct).unwrap();
+    started.recv().unwrap();
+    let cancelled = Cancellation::new();
+    let second = queue.submit(accepted(43), &cancelled).unwrap();
+    assert!(matches!(queue.submit(accepted(44), &ct), Err(DeliveryError::Busy)));
+    cancelled.cancel();
+    assert!(matches!(queue.submit(accepted(45), &cancelled), Err(DeliveryError::Cancelled)));
+    release.send(()).unwrap();
+    assert_eq!(first.wait().unwrap().projection, Projection::Queued);
+    assert!(matches!(second.wait(), Err(DeliveryError::Cancelled)));
+    queue.shutdown();
+}
+
+#[test]
+fn projection_backlog_does_not_turn_a_commit_into_a_rejection() {
+    let (projecting, observed) = mpsc::channel();
+    let (resume, blocked) = mpsc::channel();
+    let (saved, writes) = mpsc::channel();
+    let queue = CommandQueue::<Field, i32>::start(1,
+        move |event| { saved.send(event.command().version).unwrap(); Ok(()) },
+        move |event| {
+            projecting.send(event.command().version).unwrap();
+            if event.command().version == 42 { blocked.recv().unwrap(); }
+            Ok(())
+        },
+        |_, _| panic!("unexpected projection failure"),
+    ).unwrap();
+    let ct = Cancellation::new();
+    let first = queue.submit(accepted(42), &ct).unwrap();
+    assert_eq!(observed.recv().unwrap(), 42);
+    assert_eq!(first.wait().unwrap().projection, Projection::Queued);
+    let second = queue.submit(accepted(43), &ct).unwrap();
+    assert_eq!(second.wait().unwrap().projection, Projection::Queued);
+    let third = queue.submit(accepted(44), &ct).unwrap();
+    assert_eq!(third.wait().unwrap().projection, Projection::BacklogFull);
+    resume.send(()).unwrap();
+    queue.shutdown();
+    assert_eq!(writes.iter().collect::<Vec<i64>>(), vec![42, 43, 44]);
+    assert_eq!(observed.iter().collect::<Vec<i64>>(), vec![43]);
+}
+
+#[test]
+fn worker_errors_keep_failed_writes_out_of_the_projection() {
+    let (applied, events) = mpsc::channel();
+    let (reported, errors) = mpsc::channel();
+    let queue = CommandQueue::<Field, i32>::start(4,
+        |event| if event.command().version == 42 { Err(7) } else { Ok(()) },
+        move |event| {
+            let version = event.command().version;
+            applied.send(version).unwrap();
+            if version == 43 { Err(8) } else { Ok(()) }
+        },
+        move |event, error| reported.send((event.command().version, error)).unwrap(),
+    ).unwrap();
+    let ct = Cancellation::new();
+    let first = queue.submit(accepted(42), &ct).unwrap();
+    assert!(matches!(first.wait(), Err(DeliveryError::Durable(7))));
+    let second = queue.submit(accepted(43), &ct).unwrap();
+    assert_eq!(second.wait().unwrap().projection, Projection::Queued);
+    // Losing the client cannot kill the writer or suppress an admitted event.
+    drop(queue.submit(accepted(44), &ct).unwrap());
+    let last = queue.submit(accepted(45), &ct).unwrap();
+    queue.shutdown();
+    assert_eq!(last.wait().unwrap().projection, Projection::Queued);
+    assert_eq!(events.iter().collect::<Vec<i64>>(), vec![43, 44, 45]);
+    assert_eq!(errors.iter().collect::<Vec<(i64, i32)>>(), vec![(43, 8)]);
 }

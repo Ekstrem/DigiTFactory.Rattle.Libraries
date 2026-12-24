@@ -1,7 +1,8 @@
 #![dialect(Rust)]
 
 //! In-process fixtures for event-sourcing tests, not durable storage.
-use dtf_seedworks::{DomainEvent, Guid, Model, ValueObject};
+use dtf_seedworks::{Cancellation, DomainEvent, EventWriter, Guid, Model, ModelRepository,
+    Page, ReadModelStore, ReadRepository, Row, StoreError, ValueObject};
 use std::collections::BTreeMap;
 
 /// QG-707: compare two independently captured snapshots, in this order.
@@ -68,10 +69,13 @@ impl<V: ValueObject> Journal<V> {
         Ok(())
     }
 
-    /// FullES through an inclusive command timestamp. No republishing on replay.
-    pub fn at(&self, id: Guid, through: i64) -> Option<Model<V>> {
+    fn replay(&self, id: Guid, through: i64, ct: &Cancellation, mut visit: impl FnMut(&Model<V>))
+        -> Result<Option<Model<V>>, StoreError<FixtureError>>
+    {
+        ct.check()?;
         let mut state = Model::empty(id);
         for event in self.events.values() {
+            ct.check()?;
             if event.command().version > through { break; }
             if event.id() != id { continue; }
             let mut values = state.values().clone();
@@ -79,8 +83,15 @@ impl<V: ValueObject> Journal<V> {
                 values.insert(key.clone(), value.clone());
             }
             state = Model::new(id, event.command().clone(), values);
+            visit(&state);
         }
-        if state.key().version == 0 { None } else { Some(state) }
+        Ok(if state.key().version == 0 { None } else { Some(state) })
+    }
+
+    /// FullES through an inclusive command timestamp. No republishing on replay.
+    pub fn at(&self, id: Guid, through: i64) -> Option<Model<V>> {
+        // A private, uncancelled token: the in-memory replay has no other failure mode.
+        self.replay(id, through, &Cancellation::new(), |_| ()).unwrap()
     }
 
     pub fn load(&self, id: Guid) -> Option<Model<V>> {
@@ -93,6 +104,44 @@ impl<V: ValueObject> Journal<V> {
             view.apply(event)?;
         }
         Ok(())
+    }
+}
+
+impl<V: ValueObject> EventWriter<V, FixtureError> for Journal<V> {
+    fn save(&mut self, event: &DomainEvent<V>) -> Result<(), FixtureError> {
+        self.append(event)
+    }
+}
+
+impl<V: ValueObject> ModelRepository<V, FixtureError> for Journal<V> {
+    fn history(&mut self, id: Guid, ct: &Cancellation) -> Result<Vec<Model<V>>, StoreError<FixtureError>> {
+        let mut history = Vec::new();
+        self.replay(id, i64::MAX, ct, |state| history.push(state.clone()))?;
+        Ok(history)
+    }
+
+    fn through(&mut self, id: Guid, version: i64, ct: &Cancellation)
+        -> Result<Option<Model<V>>, StoreError<FixtureError>>
+    {
+        self.replay(id, version, ct, |_| ())
+    }
+
+    fn by_correlation(&mut self, token: Guid, ct: &Cancellation)
+        -> Result<Option<Model<V>>, StoreError<FixtureError>>
+    {
+        ct.check()?;
+        let mut target = None;
+        for event in self.events.values() {
+            ct.check()?;
+            if event.command().correlation_token == token {
+                if target.is_some() { return Err(StoreError::AmbiguousToken); }
+                target = Some((event.id(), event.command().version));
+            }
+        }
+        match target {
+            None => Ok(None),
+            Some((id, version)) => self.through(id, version, ct),
+        }
     }
 }
 
@@ -120,7 +169,56 @@ impl<V, R> View<V, R> {
         // A delta cannot repair a missing predecessor by itself.
         if event.version() != current { return Err(FixtureError::ProjectionGap); }
         let projected = (self.project)(row, event)?;
-        self.rows.insert(id, (version, projected));
+        self.write_newer(Row { id, version, data: projected });
+        Ok(())
+    }
+
+    fn write_newer(&mut self, row: Row<R>) -> bool {
+        if let Some((stamp, _)) = self.rows.get(&row.id) {
+            if *stamp >= row.version { return false; }
+        }
+        self.rows.insert(row.id, (row.version, row.data));
+        true
+    }
+}
+
+impl<V, R: Clone> ReadRepository<R, FixtureError> for View<V, R> {
+    fn get(&mut self, id: Guid, ct: &Cancellation) -> Result<Option<Row<R>>, StoreError<FixtureError>> {
+        ct.check()?;
+        Ok(self.rows.get(&id).map(|(v, data)| Row { id, version: *v, data: data.clone() }))
+    }
+
+    fn page(&mut self, page: Page, ct: &Cancellation) -> Result<Vec<Row<R>>, StoreError<FixtureError>> {
+        ct.check()?;
+        let mut rows = Vec::new();
+        for (id, (v, data)) in self.rows.iter().skip(page.offset()).take(page.size()) {
+            ct.check()?;
+            rows.push(Row { id: *id, version: *v, data: data.clone() });
+        }
+        Ok(rows)
+    }
+
+    fn count(&mut self, ct: &Cancellation) -> Result<u64, StoreError<FixtureError>> {
+        ct.check()?;
+        Ok(self.rows.len() as u64)
+    }
+}
+
+impl<V, R> ReadModelStore<R, FixtureError> for View<V, R> {
+    fn upsert(&mut self, row: Row<R>, ct: &Cancellation) -> Result<(), StoreError<FixtureError>> {
+        ct.check()?;
+        self.rows.insert(row.id, (row.version, row.data));
+        Ok(())
+    }
+
+    fn upsert_if_newer(&mut self, row: Row<R>, ct: &Cancellation) -> Result<bool, StoreError<FixtureError>> {
+        ct.check()?;
+        Ok(self.write_newer(row))
+    }
+
+    fn delete(&mut self, id: Guid, ct: &Cancellation) -> Result<(), StoreError<FixtureError>> {
+        ct.check()?;
+        self.rows.remove(&id);
         Ok(())
     }
 }
