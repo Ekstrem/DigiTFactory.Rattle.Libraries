@@ -1,0 +1,159 @@
+//! protobuf-net List<PbEnvelope>. Only the outer field may repeat.
+
+use crate::{Entry, Error, Scalar, Kind, MAX_BYTES};
+
+fn put_varint(out: &mut Vec<u8>, mut value: u64) {
+    while value >= 0x80 {
+        out.push((value as u8) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+// All length-delimited fields here use a one-byte tag. Bound each size
+// before adding it to a message size or copying any of its contents.
+fn field_size(len: usize) -> Result<usize, Error> {
+    let mut header = 2;
+    let mut n = len;
+    while n >= 0x80 {
+        header += 1;
+        n >>= 7;
+    }
+    if len > MAX_BYTES - header { return Err(Error::Limit); }
+    Ok(header + len)
+}
+
+fn put_bytes(out: &mut Vec<u8>, tag: u8, bytes: &[u8]) {
+    out.push(tag);
+    put_varint(out, bytes.len() as u64);
+    out.extend_from_slice(bytes);
+}
+
+pub(crate) fn encode(entries: &[Entry]) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::new();
+    for entry in entries {
+        let size = field_size(entry.key.len())? + 2
+            + field_size(entry.alias.len())? + field_size(entry.bytes.len())?;
+        if out.len() + field_size(size)? > MAX_BYTES { return Err(Error::Limit); }
+
+        out.push(0x0a);
+        put_varint(&mut out, size as u64);
+        put_bytes(&mut out, 0x0a, entry.key.as_bytes());
+        out.extend_from_slice(&[0x10, 1]); // SchemaVersion
+        put_bytes(&mut out, 0x1a, entry.alias.as_bytes());
+        put_bytes(&mut out, 0x22, &entry.bytes);
+    }
+    Ok(out)
+}
+
+pub(crate) fn encode_scalar(value: &Scalar) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::new();
+    match value {
+        Scalar::Text(text) => {
+            field_size(text.len())?;
+            put_bytes(&mut out, 0x0a, text.as_bytes());
+        }
+        Scalar::Int(n) => {
+            out.push(0x08);
+            put_varint(&mut out, *n as i64 as u64); // int32, not zigzag
+        }
+        Scalar::Bool(flag) => {
+            out.push(0x08);
+            out.push(*flag as u8);
+        }
+    }
+    Ok(out)
+}
+
+struct Reader<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Reader<'a> {
+    fn varint(&mut self) -> Option<u64> {
+        let mut value = 0u64;
+        let mut shift = 0;
+        while shift < 64 {
+            let byte = self.rest.first().copied()?;
+            self.rest = &self.rest[1..];
+            // Only bit 63 can be set in byte ten. Reject redundant groups too.
+            if shift == 63 && byte > 1 { return None; }
+            value |= ((byte & 0x7f) as u64) << shift;
+            if byte < 0x80 {
+                if shift != 0 && byte == 0 { return None; }
+                return Some(value);
+            }
+            shift += 7;
+        }
+        None
+    }
+
+    fn bytes(&mut self) -> Option<&'a [u8]> {
+        let len = self.varint()?;
+        if len > self.rest.len() as u64 { return None; }
+        let (field, rest) = self.rest.split_at(len as usize);
+        self.rest = rest;
+        Some(field)
+    }
+
+    fn text(&mut self) -> Option<&'a str> {
+        std::str::from_utf8(self.bytes()?).ok()
+    }
+}
+
+fn decode_entry(bytes: &[u8]) -> Result<Entry, Error> {
+    let mut reader = Reader { rest: bytes };
+    let mut key = None;
+    let mut version = None;
+    let mut alias = None;
+    let mut payload = None;
+    while !reader.rest.is_empty() {
+        match reader.varint().ok_or(Error::Malformed)? {
+            0x0a if key.is_none() => key = Some(reader.text().ok_or(Error::Malformed)?),
+            0x10 if version.is_none() => version = Some(reader.varint().ok_or(Error::Malformed)?),
+            0x1a if alias.is_none() => alias = Some(reader.text().ok_or(Error::Malformed)?),
+            0x22 if payload.is_none() => payload = Some(reader.bytes().ok_or(Error::Malformed)?),
+            _ => return Err(Error::Malformed),
+        }
+    }
+    match (key, version, alias, payload) {
+        (Some(key), Some(1), Some(alias), Some(bytes)) => Ok(Entry {
+            key: key.to_string(), alias: alias.to_string(), bytes: bytes.to_vec(),
+        }),
+        (Some(_), Some(_), Some(_), Some(_)) => Err(Error::Version),
+        _ => Err(Error::Malformed),
+    }
+}
+
+pub(crate) fn decode(bytes: &[u8]) -> Result<Vec<Entry>, Error> {
+    if bytes.len() > MAX_BYTES { return Err(Error::Limit); }
+    let mut reader = Reader { rest: bytes };
+    let mut entries = Vec::new();
+    while !reader.rest.is_empty() {
+        if reader.varint() != Some(0x0a) { return Err(Error::Malformed); }
+        entries.push(decode_entry(reader.bytes().ok_or(Error::Malformed)?)?);
+    }
+    Ok(entries)
+}
+
+pub(crate) fn decode_scalar(kind: Kind, bytes: &[u8]) -> Result<Scalar, Error> {
+    if bytes.len() > MAX_BYTES { return Err(Error::Limit); }
+    let mut reader = Reader { rest: bytes };
+    let value = match (kind, reader.varint().ok_or(Error::Payload)?) {
+        (Kind::Text, 0x0a) => Scalar::Text(reader.text().ok_or(Error::Payload)?.to_string()),
+        (Kind::Int, 0x08) => {
+            let raw = reader.varint().ok_or(Error::Payload)?;
+            let n = raw as i32;
+            if n as i64 as u64 != raw { return Err(Error::Payload); }
+            Scalar::Int(n)
+        }
+        (Kind::Bool, 0x08) => match reader.varint() {
+            Some(0) => Scalar::Bool(false),
+            Some(1) => Scalar::Bool(true),
+            _ => return Err(Error::Payload),
+        },
+        _ => return Err(Error::Payload),
+    };
+    if !reader.rest.is_empty() { return Err(Error::Payload); }
+    Ok(value)
+}

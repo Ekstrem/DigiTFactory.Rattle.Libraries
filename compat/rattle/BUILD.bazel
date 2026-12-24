@@ -1,0 +1,11 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "vectors",
+    deps = [
+        "@rattle//library/std",
+        "//seedworks:dtf_seedworks",
+        "//serialization:dtf_serialization",
+    ],
+    proved = False,
+)

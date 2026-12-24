@@ -1,0 +1,61 @@
+#![dialect(Rust)]
+
+//! Interop probe, not a byte copier. Check each concrete VO independently of
+//! the source file, then serialize a newly constructed dictionary for .NET.
+use dtf_seedworks::Values;
+use dtf_serialization::{Format, Scalar, ScalarCodec, Serializer};
+use dtf_serialization::json::{self, Json};
+use std::collections::BTreeMap;
+
+fn expected(case: &str) -> Values<Scalar> {
+    let mut values = Values::new();
+    match case {
+        "empty" => (),
+        "mixed" | "unicode" => {
+            let mixed = case == "mixed";
+            let text = if mixed { "hello" } else { "Привет \"α\"\n🦀" };
+            values.insert("Name".to_string(), Some(Scalar::Text(text.to_string())));
+            values.insert("Count".to_string(), Some(Scalar::Int(if mixed { 7 } else { -42 })));
+            values.insert("Flag".to_string(), Some(Scalar::Bool(mixed)));
+        }
+        "limits" => {
+            values.insert("Min".to_string(), Some(Scalar::Int(i32::MIN)));
+            values.insert("Max".to_string(), Some(Scalar::Int(i32::MAX)));
+            values.insert("Zero".to_string(), Some(Scalar::Int(0)));
+            values.insert("empty".to_string(), Some(Scalar::Text(String::new())));
+            values.insert("ключ/🦀".to_string(), Some(Scalar::Text("x".repeat(256))));
+            values.insert("flag".to_string(), Some(Scalar::Bool(false)));
+            values.insert("Flag".to_string(), Some(Scalar::Bool(true)));
+        }
+        _ => panic!("unknown case"),
+    }
+    values
+}
+
+fn main() {
+    let file = std::env::args().nth(1).expect("expected .NET vector path");
+    let input = std::fs::read_to_string(file.as_str()).unwrap();
+    let mut source = match json::parse(&input).unwrap() {
+        Json::Object(dict) => dict,
+        _ => panic!("expected dictionary"),
+    };
+    let mut result = BTreeMap::new();
+    for (name, format) in [("JsonEnvelope", Format::JsonEnvelope),
+        ("MessagePack", Format::MessagePack), ("Protobuf", Format::Protobuf)] {
+        let serializer = Serializer::new(ScalarCodec, ScalarCodec::registry().unwrap(), format);
+        for case in ["empty", "mixed", "unicode", "limits"] {
+            let key = format!("{}/{}", name, case);
+            let wire = match source.remove(&key) {
+                Some(Json::String(text)) => text,
+                _ => panic!("missing or invalid .NET vector"),
+            };
+            let values = expected(case);
+            if serializer.deserialize(&wire).unwrap() != values {
+                panic!("Mismatch in {}", key);
+            }
+            result.insert(key, Json::String(serializer.serialize(&values).unwrap()));
+        }
+    }
+    assert!(source.is_empty());
+    println!("{}", json::stringify(&Json::Object(result)).unwrap());
+}

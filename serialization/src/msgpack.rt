@@ -1,0 +1,216 @@
+use crate::{Entry, Error, Scalar, Kind, MAX_BYTES};
+use std::convert::{TryFrom, TryInto};
+
+// [fixarray(4), empty key, version 1, empty alias, bin8, length 0]
+const MIN_ENTRY_BYTES: usize = 6;
+
+fn append(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error> {
+    if bytes.len() > MAX_BYTES.saturating_sub(out.len()) {
+        return Err(Error::Limit);
+    }
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+// Only strings have a fixed-size prefix; binary always carries a length.
+fn write_data(out: &mut Vec<u8>, data: &[u8], text: bool) -> Result<(), Error> {
+    let len = u32::try_from(data.len()).map_err(|_| Error::Limit)?;
+    let [a, b, c, d] = len.to_be_bytes();
+    let (tag8, tag16, tag32) = if text { (0xd9, 0xda, 0xdb) } else { (0xc4, 0xc5, 0xc6) };
+    if text && len < 32 {
+        append(out, &[0xa0 | d])?;
+    } else if len <= 255 {
+        append(out, &[tag8, d])?;
+    } else if len <= 65535 {
+        append(out, &[tag16, c, d])?;
+    } else {
+        append(out, &[tag32, a, b, c, d])?;
+    }
+    append(out, data)
+}
+
+pub(crate) fn encode(entries: &[Entry]) -> Result<Vec<u8>, Error> {
+    if entries.len() > MAX_BYTES / MIN_ENTRY_BYTES {
+        return Err(Error::Limit);
+    }
+    let mut out = Vec::new();
+    let [a, b, c, d] = (entries.len() as u32).to_be_bytes();
+    match entries.len() {
+        0..=15 => out.push(0x90 | d),
+        16..=65535 => out.extend_from_slice(&[0xdc, c, d]),
+        _ => out.extend_from_slice(&[0xdd, a, b, c, d]),
+    }
+    for entry in entries {
+        append(&mut out, &[0x94])?;
+        write_data(&mut out, entry.key.as_bytes(), true)?;
+        append(&mut out, &[1])?;
+        write_data(&mut out, entry.alias.as_bytes(), true)?;
+        write_data(&mut out, &entry.bytes, false)?;
+    }
+    Ok(out)
+}
+
+fn write_int(out: &mut Vec<u8>, value: i32) {
+    let [a, b, c, d] = value.to_be_bytes();
+    match value {
+        -32..=127 => out.push(d),
+        128..=255 => out.extend_from_slice(&[0xcc, d]),
+        256..=65535 => out.extend_from_slice(&[0xcd, c, d]),
+        65536..=i32::MAX => out.extend_from_slice(&[0xce, a, b, c, d]),
+        -128..=-33 => out.extend_from_slice(&[0xd0, d]),
+        -32768..=-129 => out.extend_from_slice(&[0xd1, c, d]),
+        _ => out.extend_from_slice(&[0xd2, a, b, c, d]),
+    }
+}
+
+pub(crate) fn encode_scalar(value: &Scalar) -> Result<Vec<u8>, Error> {
+    let mut out = b"\x81\xa5Value".to_vec();
+    match value {
+        Scalar::Text(s) => write_data(&mut out, s.as_bytes(), true)?,
+        Scalar::Int(n) => write_int(&mut out, *n),
+        Scalar::Bool(b) => out.push(if *b { 0xc3 } else { 0xc2 }),
+    }
+    Ok(out)
+}
+
+struct Reader<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Reader<'a> {
+    fn new(bytes: &'a [u8]) -> Result<Self, Error> {
+        if bytes.len() > MAX_BYTES {
+            return Err(Error::Limit);
+        }
+        Ok(Self { rest: bytes })
+    }
+
+    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
+        let data = self.rest.get(..len)?;
+        self.rest = self.rest.get(len..)?;
+        Some(data)
+    }
+
+    fn read<const N: usize>(&mut self) -> Option<[u8; N]> {
+        self.take(N)?.try_into().ok()
+    }
+
+    fn byte(&mut self) -> Option<u8> {
+        let (&byte, rest) = self.rest.split_first()?;
+        self.rest = rest;
+        Some(byte)
+    }
+
+    fn len16(&mut self) -> Option<usize> {
+        Some(usize::from(u16::from_be_bytes(self.read()?)))
+    }
+
+    fn len32(&mut self) -> Option<usize> {
+        usize::try_from(u32::from_be_bytes(self.read()?)).ok()
+    }
+
+    fn array_len(&mut self) -> Option<usize> {
+        match self.byte()? {
+            tag @ 0x90..=0x9f => Some(usize::from(tag & 0x0f)),
+            0xdc => self.len16(),
+            0xdd => self.len32(),
+            _ => None,
+        }
+    }
+
+    fn map_len(&mut self) -> Option<usize> {
+        match self.byte()? {
+            tag @ 0x80..=0x8f => Some(usize::from(tag & 0x0f)),
+            0xde => self.len16(),
+            0xdf => self.len32(),
+            _ => None,
+        }
+    }
+
+    fn text(&mut self) -> Option<&'a str> {
+        let len = match self.byte()? {
+            tag @ 0xa0..=0xbf => usize::from(tag & 0x1f),
+            0xd9 => usize::from(self.byte()?),
+            0xda => self.len16()?,
+            0xdb => self.len32()?,
+            _ => return None,
+        };
+        std::str::from_utf8(self.take(len)?).ok()
+    }
+
+    fn binary(&mut self) -> Option<&'a [u8]> {
+        let len = match self.byte()? {
+            0xc4 => usize::from(self.byte()?),
+            0xc5 => self.len16()?,
+            0xc6 => self.len32()?,
+            _ => return None,
+        };
+        self.take(len)
+    }
+
+    // Accept wider MessagePack integer representations only when they fit Int32.
+    fn int(&mut self) -> Option<i32> {
+        match self.byte()? {
+            tag @ 0x00..=0x7f => Some(i32::from(tag)),
+            tag @ 0xe0..=0xff => Some(i32::from(tag as i8)),
+            0xcc => Some(i32::from(self.byte()?)),
+            0xcd => Some(i32::from(u16::from_be_bytes(self.read()?))),
+            0xce => i32::try_from(u32::from_be_bytes(self.read()?)).ok(),
+            0xcf => i32::try_from(u64::from_be_bytes(self.read()?)).ok(),
+            0xd0 => Some(i32::from(i8::from_be_bytes(self.read()?))),
+            0xd1 => Some(i32::from(i16::from_be_bytes(self.read()?))),
+            0xd2 => Some(i32::from_be_bytes(self.read()?)),
+            0xd3 => i32::try_from(i64::from_be_bytes(self.read()?)).ok(),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn decode(bytes: &[u8]) -> Result<Vec<Entry>, Error> {
+    let mut reader = Reader::new(bytes)?;
+    let count = reader.array_len().ok_or(Error::Malformed)?;
+    if count > reader.rest.len() / MIN_ENTRY_BYTES {
+        return Err(Error::Malformed);
+    }
+    let mut entries = Vec::new();
+    for _ in 0..count {
+        if reader.array_len() != Some(4) {
+            return Err(Error::Malformed);
+        }
+        let key = reader.text().ok_or(Error::Malformed)?;
+        if reader.int().ok_or(Error::Malformed)? != 1 {
+            return Err(Error::Version);
+        }
+        let alias = reader.text().ok_or(Error::Malformed)?;
+        let payload = reader.binary().ok_or(Error::Malformed)?;
+        entries.push(Entry {
+            key: key.to_string(),
+            alias: alias.to_string(),
+            bytes: payload.to_vec(),
+        });
+    }
+    if !reader.rest.is_empty() {
+        return Err(Error::Malformed);
+    }
+    Ok(entries)
+}
+
+pub(crate) fn decode_scalar(kind: Kind, bytes: &[u8]) -> Result<Scalar, Error> {
+    let mut reader = Reader::new(bytes)?;
+    if reader.map_len() != Some(1) || reader.text() != Some("Value") {
+        return Err(Error::Payload);
+    }
+    let value = match kind {
+        Kind::Text => Scalar::Text(reader.text().ok_or(Error::Payload)?.to_string()),
+        Kind::Int => Scalar::Int(reader.int().ok_or(Error::Payload)?),
+        Kind::Bool => match reader.byte() {
+            Some(0xc2) => Scalar::Bool(false),
+            Some(0xc3) => Scalar::Bool(true),
+            _ => return Err(Error::Payload),
+        },
+    };
+    if !reader.rest.is_empty() {
+        return Err(Error::Payload);
+    }
+    Ok(value)
+}

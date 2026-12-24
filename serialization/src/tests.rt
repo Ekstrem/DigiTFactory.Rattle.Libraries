@@ -1,0 +1,239 @@
+use crate::{Codec, Entry, Error, Format, Kind, Payload, Registry, Scalar, ScalarCodec, Serializer};
+use crate::{base64, json, msgpack, protobuf};
+use crate::json::{Json, JsonError};
+use dtf_seedworks::Values;
+
+fn serializer(format: Format) -> Serializer<ScalarCodec> {
+    Serializer::new(ScalarCodec, ScalarCodec::registry().unwrap(), format)
+}
+
+fn mixed() -> Values<Scalar> {
+    let mut values = Values::new();
+    values.insert("Name".to_string(), Some(Scalar::Text("hello".to_string())));
+    values.insert("Count".to_string(), Some(Scalar::Int(7)));
+    values.insert("Flag".to_string(), Some(Scalar::Bool(true)));
+    values
+}
+
+fn round_trip(format: Format, source: &Values<Scalar>) {
+    let codec = serializer(format);
+    let wire = codec.serialize(source).unwrap();
+    let result = codec.deserialize(&wire).unwrap();
+    assert_eq!(&result, source);
+}
+
+#[test]
+fn json_when_multiple_vos_should_preserve_types() {
+    round_trip(Format::JsonEnvelope, &mixed());
+}
+
+#[test]
+fn protobuf_when_multiple_vos_should_preserve_types() {
+    round_trip(Format::Protobuf, &mixed());
+}
+
+#[test]
+fn messagepack_when_multiple_vos_should_preserve_types() {
+    round_trip(Format::MessagePack, &mixed());
+}
+
+fn empty(format: Format, expected: &str) {
+    let codec = serializer(format);
+    assert_eq!(codec.serialize(&Values::new()).unwrap(), expected);
+    assert!(codec.deserialize(expected).unwrap().is_empty());
+}
+
+#[test]
+fn json_when_empty_should_preserve_empty() {
+    empty(Format::JsonEnvelope, "[]");
+}
+
+#[test]
+fn protobuf_when_empty_should_preserve_empty() {
+    empty(Format::Protobuf, "");
+}
+
+#[test]
+fn messagepack_when_empty_should_preserve_empty() {
+    empty(Format::MessagePack, "kA==");
+}
+
+#[test]
+fn create_default_should_return_json_envelope() {
+    let codec = Serializer::create_default(ScalarCodec, ScalarCodec::registry().unwrap());
+    assert_eq!(codec.format(), Format::JsonEnvelope);
+    let mut values = Values::new();
+    values.insert("Name".to_string(), Some(Scalar::Text("hello".to_string())));
+    let wire = codec.serialize(&values).unwrap();
+    assert_eq!(json::parse(&wire), json::parse(r#"[{"key":"Name","type":"str","payload":{"value":"hello"}}]"#));
+    assert_eq!(codec.deserialize(&wire).unwrap(), values);
+}
+
+#[test]
+fn registry_when_unknown_should_reject_type() {
+    let mut registry = Registry::new();
+    assert_eq!(registry.resolve("No.Such.Type"), Err(Error::UnknownType));
+    assert_eq!(registry.register(" ", Kind::Int), Err(Error::UnknownType));
+    registry.register("Int", Kind::Int).unwrap();
+    assert_eq!(registry.resolve("int"), Err(Error::UnknownType));
+    assert_eq!(registry.register("Int", Kind::Bool), Err(Error::DuplicateType));
+    assert_eq!(registry.register("another", Kind::Int), Err(Error::DuplicateType));
+    assert_eq!(registry.alias(Kind::Int), Ok("Int"));
+    assert_eq!(registry.resolve("Int"), Ok(Kind::Int));
+    let codec = Serializer::create_default(ScalarCodec, registry);
+    assert_eq!(codec.serialize(&mixed()), Err(Error::UnknownType));
+}
+
+#[test]
+fn envelope_when_null_or_unknown_should_not_erase_delta() {
+    let mut values = mixed();
+    values.insert("Cleared".to_string(), None);
+    for format in [Format::JsonEnvelope, Format::Protobuf, Format::MessagePack] {
+        let codec = serializer(format);
+        assert_eq!(codec.serialize(&values), Err(Error::NullValue));
+        let wire = codec.serialize(&mixed()).unwrap();
+        let unknown = Serializer::new(ScalarCodec, Registry::new(), format);
+        assert_eq!(unknown.deserialize(&wire), Err(Error::UnknownType));
+    }
+}
+
+#[test]
+fn json_when_payload_invalid_should_not_invent_vo() {
+    let codec = serializer(Format::JsonEnvelope);
+    for payload in ["{}", r#"{"Value":1}"#, r#"{"value":true}"#, r#"{"value":1.0}"#,
+        r#"{"value":2147483648}"#, r#"{"value":-2147483649}"#, r#"{"value":"1"}"#] {
+        let wire = format!(r#"[{{"key":"Count","type":"int","payload":{}}}]"#, payload);
+        assert_eq!(codec.deserialize(&wire), Err(Error::Payload));
+    }
+    let null = r#"[{"key":"Count","type":"int","payload":null}]"#;
+    assert_eq!(codec.deserialize(null), Err(Error::NullValue));
+    for bad in ["null", "{}", "[null]", r#"[{"type":"str"}]"#, r#"[{"key":"a","type":"int"}]"#] {
+        assert_eq!(codec.deserialize(bad), Err(Error::Malformed));
+    }
+}
+
+#[test]
+fn json_when_escaped_should_decode_unicode_and_control_characters() {
+    let encoded = r#"["\uD83E\uDD80\n\u0000\/\\\"\b\f\r\t",-0.123e+7,null,true,false,{"α":[]}]"#;
+    let tree = json::parse(encoded).unwrap();
+    let raw = json::stringify(&tree).unwrap();
+    assert!(raw.contains("🦀"));
+    assert!(raw.contains("-0.123e+7"));
+    assert_eq!(json::parse(&raw).unwrap(), tree);
+    for bad in [r#""\uD800""#, r#""\uD800\u0041""#, r#""\uD83z""#, r#""\uDD80""#,
+        "\"\n\"", "true false", "[1,]", "[", "{", "[1 2]", "{}!", r#"{"x":0,}"#] {
+        assert_eq!(json::parse(bad), Err(JsonError::Syntax));
+    }
+    for bad in ["1e", "-", "01", "1.", "+1", "NaN", "0x10", "1e+-1"] {
+        assert_eq!(json::parse(bad), Err(JsonError::Syntax));
+        assert_eq!(json::stringify(&Json::Number(bad.to_string())), Err(JsonError::Syntax));
+    }
+}
+
+#[test]
+fn json_when_nested_should_limit_both_directions() {
+    let depth = json::MAX_DEPTH;
+    let wire = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+    let value = json::parse(&wire).unwrap();
+    assert_eq!(json::stringify(&value).unwrap(), wire);
+    assert_eq!(json::parse(&format!("[{}]", wire)), Err(JsonError::DepthLimit));
+    assert_eq!(json::stringify(&Json::Array(vec![value])), Err(JsonError::DepthLimit));
+}
+
+#[test]
+fn duplicate_members_and_vo_keys_should_fail() {
+    let codec = serializer(Format::JsonEnvelope);
+    let fields = r#"[{"key":"A","\u006bey":"B","type":"int","payload":{"value":42}}]"#;
+    assert_eq!(codec.deserialize(fields), Err(Error::Json(JsonError::DuplicateKey)));
+    let row = r#"{"key":"A","type":"int","payload":{"value":42}}"#;
+    assert_eq!(codec.deserialize(&format!("[{},{}]", row, row)), Err(Error::DuplicateKey));
+    for format in [Format::Protobuf, Format::MessagePack] {
+        let mut entries = Vec::new();
+        for n in [42, 43] {
+            let bytes = if format == Format::Protobuf { protobuf::encode_scalar(&Scalar::Int(n)) }
+                else { msgpack::encode_scalar(&Scalar::Int(n)) };
+            entries.push(Entry { key: "A".to_string(), alias: "int".to_string(), bytes: bytes.unwrap() });
+        }
+        let bytes = if format == Format::Protobuf { protobuf::encode(&entries) } else { msgpack::encode(&entries) };
+        let wire = base64::encode(&bytes.unwrap()).unwrap();
+        assert_eq!(serializer(format).deserialize(&wire), Err(Error::DuplicateKey));
+    }
+}
+
+#[test]
+fn numbers_and_lengths_should_cross_encoding_boundaries() {
+    let mut values = Values::new();
+    for n in [i32::MIN, -32769, -32768, -129, -128, -33, -32, -1, 0, 1, 127, 128, 255,
+        256, 32767, 65535, 65536, i32::MAX] {
+        values.insert(n.to_string(), Some(Scalar::Int(n)));
+    }
+    for size in [0, 31, 32, 127, 128, 255, 256, 65535, 65536] {
+        values.insert(format!("s{}", size), Some(Scalar::Text("z".repeat(size))));
+    }
+    for format in [Format::JsonEnvelope, Format::Protobuf, Format::MessagePack] {
+        round_trip(format, &values);
+    }
+}
+
+#[test]
+fn binary_when_version_unknown_or_truncated_should_fail() {
+    let mut values = Values::new();
+    values.insert("K".to_string(), Some(Scalar::Bool(false)));
+    for format in [Format::Protobuf, Format::MessagePack] {
+        let codec = serializer(format);
+        let mut raw = base64::decode(&codec.serialize(&values).unwrap()).unwrap();
+        for len in 1..raw.len() {
+            assert!(codec.deserialize(&base64::encode(&raw[..len]).unwrap()).is_err());
+        }
+        let version = if format == Format::Protobuf { 6 } else { 4 };
+        assert_eq!(raw[version], 1);
+        raw[version] = 2;
+        assert_eq!(codec.deserialize(&base64::encode(&raw).unwrap()), Err(Error::Version));
+    }
+}
+
+#[test]
+fn binary_when_length_type_or_varint_invalid_should_fail() {
+    assert!(msgpack::decode(&[0xdd, 255, 255, 255, 255]).is_err());
+    assert!(msgpack::decode(&[0x90, 0]).is_err());
+    assert!(protobuf::decode(&[0x0a, 0xff, 0xff, 0xff, 0x7f]).is_err());
+    assert!(protobuf::decode(&[0x0a, 4, 0x10, 1, 0x10, 1]).is_err());
+    assert_eq!(protobuf::decode_scalar(Kind::Int, &[8, 0x80, 0]), Err(Error::Payload));
+    assert_eq!(protobuf::decode_scalar(Kind::Bool, &[8, 2]), Err(Error::Payload));
+    assert_eq!(protobuf::decode_scalar(Kind::Text, &[10, 1, 0xff]), Err(Error::Payload));
+    let overflow = [8, 255, 255, 255, 255, 255, 255, 255, 255, 255, 2];
+    assert_eq!(protobuf::decode_scalar(Kind::Int, &overflow), Err(Error::Payload));
+    assert_eq!(msgpack::decode_scalar(Kind::Text, b"\x81\xa5Value\xa1\xff"), Err(Error::Payload));
+    assert_eq!(msgpack::decode_scalar(Kind::Int, b"\x81\xa5Value\xce\xff\xff\xff\xff"), Err(Error::Payload));
+    assert_eq!(msgpack::decode_scalar(Kind::Bool, b"\x81\xa5value\xc3"), Err(Error::Payload));
+}
+
+#[test]
+fn base64_when_padding_invalid_should_fail() {
+    for bad in ["abc", "A===", "a$==", "AB==", "AAA=AAAA", "AA==AA==", "AAB=", "AA=A"] {
+        assert_eq!(base64::decode(bad), Err(Error::Base64));
+    }
+    assert_eq!(base64::encode(&[251, 255]).unwrap(), "+/8=");
+    assert_eq!(base64::decode("+/8=").unwrap(), vec![251, 255]);
+}
+
+// Deliberately broken context adapter: emits {} and decodes int as bool.
+struct Broken;
+
+impl Codec for Broken {
+    type Value = Scalar;
+    type Kind = Kind;
+    fn kind(&self, value: &Scalar) -> Kind { ScalarCodec.kind(value) }
+    fn encode(&self, _: &Scalar, _: Format) -> Result<Payload, Error> {
+        Ok(Payload::Json(Json::Object(std::collections::BTreeMap::new())))
+    }
+    fn decode(&self, _: Kind, _: Payload) -> Result<Scalar, Error> { Ok(Scalar::Bool(false)) }
+}
+
+#[test]
+fn registry_when_codec_loses_type_should_reject_result() {
+    let codec = Serializer::create_default(Broken, ScalarCodec::registry().unwrap());
+    assert_eq!(codec.serialize(&mixed()), Err(Error::Payload));
+    let wire = r#"[{"key":"K","type":"int","payload":{"value":1}}]"#;
+    assert_eq!(codec.deserialize(wire), Err(Error::WrongType));
+}

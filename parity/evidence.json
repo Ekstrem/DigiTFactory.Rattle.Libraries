@@ -17,7 +17,15 @@
     "VerifyRebuildEquivalence_WhenEqual_DoesNotThrow": "testing::rebuild_when_equal_should_pass",
     "VerifyRebuildEquivalence_WhenDiffer_Throws": "testing::rebuild_when_different_should_report_mismatch",
     "VerifyIdempotency_WhenStable_DoesNotThrow": "testing::redelivery_when_stable_should_pass",
-    "VerifyIdempotency_WhenChanged_Throws": "testing::redelivery_when_changed_should_report_mismatch"
+    "VerifyIdempotency_WhenChanged_Throws": "testing::redelivery_when_changed_should_report_mismatch",
+    "RoundTrip_WhenMultipleVos_ShouldPreserveValues[JsonEnvelope]": "serialization::json_when_multiple_vos_should_preserve_types",
+    "RoundTrip_WhenMultipleVos_ShouldPreserveValues[Protobuf]": "serialization::protobuf_when_multiple_vos_should_preserve_types",
+    "RoundTrip_WhenMultipleVos_ShouldPreserveValues[MessagePack]": "serialization::messagepack_when_multiple_vos_should_preserve_types",
+    "RoundTrip_WhenEmptyDictionary_ShouldReturnEmpty[JsonEnvelope]": "serialization::json_when_empty_should_preserve_empty",
+    "RoundTrip_WhenEmptyDictionary_ShouldReturnEmpty[Protobuf]": "serialization::protobuf_when_empty_should_preserve_empty",
+    "RoundTrip_WhenEmptyDictionary_ShouldReturnEmpty[MessagePack]": "serialization::messagepack_when_empty_should_preserve_empty",
+    "CreateDefault_ShouldReturnJsonEnvelope": "serialization::create_default_should_return_json_envelope",
+    "Registry_WhenUnknownType_ShouldThrow": "serialization::registry_when_unknown_should_reject_type"
   },
   "partial_gates": {
     "017": ["Явные стадии и пропуск; нет диагностики грамматики или области действия", "seedworks::input_only_rule_is_not_an_event_field", "seedworks::all_validators_run_once_and_block_state"],
@@ -27,6 +35,8 @@
     "112": ["Публикация через Option; нет анализа обходов в вызывающем коде", "testing::history_and_clean_rebuild_match_live_delivery", "testing::rejection_and_conflicts_do_not_mutate_either_store"],
     "305": ["Повторы и устаревшие дельты в памяти; нет проверки постоянного хранилища", "testing::history_and_clean_rebuild_match_live_delivery", "testing::redelivery_when_changed_should_report_mismatch"],
     "307": ["Чистый и повторный Rebuild в памяти, не PostgreSQL", "testing::history_and_clean_rebuild_match_live_delivery", "testing::rebuild_when_different_should_report_mismatch"],
+    "309": ["Три типа VO в трёх форматах; отказ при {} и потере типа. Не проверены реальные хранилища и чужие адаптеры", "serialization::create_default_should_return_json_envelope", "serialization::registry_when_codec_loses_type_should_reject_result"],
+    "311": ["Типизированный Serializer, явная регистрация и отказ при неизвестном типе; нет статической проверки обхода порта", "serialization::json_when_multiple_vos_should_preserve_types", "serialization::envelope_when_null_or_unknown_should_not_erase_delta"],
     "312": ["Раздельные версии и конфликт; нет проверки внешней БД", "seedworks::distinct_versions_and_command_source", "testing::rejection_and_conflicts_do_not_mutate_either_store"],
     "707": ["ProjectionCheck и стенд; нет анализа обязательных тестов владельца и его реальной БД", "testing::rebuild_when_equal_should_pass", "testing::rebuild_when_different_should_report_mismatch", "testing::redelivery_when_stable_should_pass", "testing::redelivery_when_changed_should_report_mismatch"]
   }

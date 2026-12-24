@@ -1,0 +1,190 @@
+#![dialect(Rust)]
+
+//! SeedWorks value-object envelopes. Transport events use a different contract.
+use dtf_seedworks::{ValueObject, Values};
+use std::collections::BTreeMap;
+
+mod base64;
+pub mod json;
+mod msgpack;
+mod protobuf;
+mod scalar;
+
+use json::Json;
+pub use scalar::{Kind, Scalar, ScalarCodec};
+
+/// Maximum decoded binary envelope size, before Base64.
+pub const MAX_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format { JsonEnvelope, Protobuf, MessagePack }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    UnknownType, DuplicateType, DuplicateKey, NullValue, WrongType,
+    Malformed, Payload, Version, Limit, Base64, Json(json::JsonError),
+}
+
+/// A storage adapter owns both directions. No CLR lookup or fallback to an empty VO.
+pub struct Registry<K: Ord> {
+    kinds: BTreeMap<String, K>,
+    aliases: BTreeMap<K, String>,
+}
+
+impl<K: Ord + Copy> Registry<K> {
+    pub fn new() -> Self {
+        Self { kinds: BTreeMap::new(), aliases: BTreeMap::new() }
+    }
+
+    pub fn register(&mut self, alias: &str, kind: K) -> Result<(), Error> {
+        if alias.trim().is_empty() { return Err(Error::UnknownType); }
+        if self.kinds.contains_key(alias) || self.aliases.contains_key(&kind) {
+            return Err(Error::DuplicateType);
+        }
+        self.kinds.insert(alias.to_string(), kind);
+        self.aliases.insert(kind, alias.to_string());
+        Ok(())
+    }
+
+    pub fn resolve(&self, alias: &str) -> Result<K, Error> {
+        self.kinds.get(alias).copied().ok_or(Error::UnknownType)
+    }
+
+    pub fn alias(&self, kind: K) -> Result<&str, Error> {
+        Ok(self.aliases.get(&kind).ok_or(Error::UnknownType)?.as_str())
+    }
+}
+
+pub enum Payload {
+    Json(Json),
+    Protobuf(Vec<u8>),
+    MessagePack(Vec<u8>),
+}
+
+/// Implement outside Domain. The codec maps concrete variants, not dictionary keys.
+pub trait Codec {
+    type Value: ValueObject;
+    type Kind: Ord + Copy;
+    fn kind(&self, value: &Self::Value) -> Self::Kind;
+    fn encode(&self, value: &Self::Value, format: Format) -> Result<Payload, Error>;
+    fn decode(&self, kind: Self::Kind, payload: Payload) -> Result<Self::Value, Error>;
+}
+
+pub struct Serializer<C: Codec> {
+    codec: C,
+    registry: Registry<C::Kind>,
+    format: Format,
+}
+
+struct Entry {
+    key: String,
+    alias: String,
+    bytes: Vec<u8>,
+}
+
+fn check_payload(value: &Json) -> Result<(), Error> {
+    match value {
+        Json::Null => Err(Error::NullValue),
+        Json::Object(fields) if fields.is_empty() => Err(Error::Payload),
+        _ => Ok(()),
+    }
+}
+
+fn take_string(fields: &mut BTreeMap<String, Json>, name: &str) -> Result<String, Error> {
+    match fields.remove(name) {
+        Some(Json::String(value)) => Ok(value),
+        _ => Err(Error::Malformed),
+    }
+}
+
+impl<C: Codec> Serializer<C> {
+    pub fn new(codec: C, registry: Registry<C::Kind>, format: Format) -> Self {
+        Self { codec, registry, format }
+    }
+
+    pub fn create_default(codec: C, registry: Registry<C::Kind>) -> Self {
+        Self::new(codec, registry, Format::JsonEnvelope)
+    }
+
+    pub fn format(&self) -> Format { self.format }
+
+    pub fn serialize(&self, values: &Values<C::Value>) -> Result<String, Error> {
+        let mut items = Vec::new();
+        let mut binary = Vec::new();
+        let mut remaining = MAX_BYTES;
+        for (key, slot) in values {
+            let value = slot.as_ref().ok_or(Error::NullValue)?;
+            let alias = self.registry.alias(self.codec.kind(value))?;
+            let payload = self.codec.encode(value, self.format)?;
+            let bytes = match (self.format, payload) {
+                (Format::JsonEnvelope, Payload::Json(data)) => {
+                    check_payload(&data)?;
+                    let mut fields = BTreeMap::new();
+                    fields.insert("key".to_string(), Json::String(key.clone()));
+                    fields.insert("type".to_string(), Json::String(alias.to_string()));
+                    fields.insert("payload".to_string(), data);
+                    items.push(Json::Object(fields));
+                    continue;
+                }
+                (Format::MessagePack, Payload::MessagePack(bytes)) => bytes,
+                (Format::Protobuf, Payload::Protobuf(bytes)) => bytes,
+                _ => return Err(Error::Payload),
+            };
+            remaining = remaining.checked_sub(key.len()).ok_or(Error::Limit)?;
+            remaining = remaining.checked_sub(alias.len()).ok_or(Error::Limit)?;
+            remaining = remaining.checked_sub(bytes.len()).ok_or(Error::Limit)?;
+            binary.push(Entry { key: key.clone(), alias: alias.to_string(), bytes });
+        }
+        match self.format {
+            Format::JsonEnvelope => json::stringify(&Json::Array(items)).map_err(Error::Json),
+            Format::Protobuf => base64::encode(&protobuf::encode(&binary)?),
+            Format::MessagePack => base64::encode(&msgpack::encode(&binary)?),
+        }
+    }
+
+    fn insert(&self, values: &mut Values<C::Value>, key: String, alias: &str, data: Payload)
+        -> Result<(), Error>
+    {
+        if values.contains_key(&key) { return Err(Error::DuplicateKey); }
+        let kind = self.registry.resolve(alias)?;
+        let value = self.codec.decode(kind, data)?;
+        if self.codec.kind(&value) != kind { return Err(Error::WrongType); }
+        values.insert(key, Some(value));
+        Ok(())
+    }
+
+    pub fn deserialize(&self, text: &str) -> Result<Values<C::Value>, Error> {
+        let mut result = Values::new();
+        if self.format == Format::JsonEnvelope {
+            let rows = match json::parse(text).map_err(Error::Json)? {
+                Json::Array(rows) => rows,
+                _ => return Err(Error::Malformed),
+            };
+            for row in rows {
+                let mut fields = match row {
+                    Json::Object(fields) => fields,
+                    _ => return Err(Error::Malformed),
+                };
+                let key = take_string(&mut fields, "key")?;
+                let alias = take_string(&mut fields, "type")?;
+                let data = fields.remove("payload").ok_or(Error::Malformed)?;
+                if !fields.is_empty() { return Err(Error::Malformed); }
+                check_payload(&data)?;
+                self.insert(&mut result, key, &alias, Payload::Json(data))?;
+            }
+        } else {
+            let bytes = base64::decode(text)?;
+            let proto = self.format == Format::Protobuf;
+            let entries = if proto { protobuf::decode(&bytes)? } else { msgpack::decode(&bytes)? };
+            for entry in entries {
+                let data = if proto { Payload::Protobuf(entry.bytes) }
+                    else { Payload::MessagePack(entry.bytes) };
+                self.insert(&mut result, entry.key, &entry.alias, data)?;
+            }
+        }
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests;

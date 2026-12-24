@@ -1,0 +1,304 @@
+//! Strict JSON for VO payloads. Numbers are validated lexemes, not floats.
+//! The same limits apply when reading and writing: 8 MiB of UTF-8 on the wire,
+//! 64 nested containers, 65,536 values (containers included, member names excluded).
+
+use std::collections::BTreeMap;
+
+pub const MAX_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_DEPTH: usize = 64;
+pub const MAX_NODES: usize = 65_536;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Json {
+    Null,
+    Bool(bool),
+    Number(String),
+    String(String),
+    Array(Vec<Json>),
+    Object(BTreeMap<String, Json>),
+}
+
+/// No keys or fragments of the input are included in diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JsonError {
+    Syntax,
+    DuplicateKey,
+    DepthLimit,
+    SizeLimit,
+    NodeLimit,
+}
+
+pub fn parse(text: &str) -> Result<Json, JsonError> {
+    if text.len() > MAX_BYTES { return Err(JsonError::SizeLimit); }
+    let mut reader = Reader::new(text);
+    let value = reader.value(0)?;
+    reader.whitespace();
+    if reader.pos != text.len() { return Err(JsonError::Syntax); }
+    Ok(value)
+}
+
+pub fn stringify(value: &Json) -> Result<String, JsonError> {
+    let mut writer = Writer { out: String::new(), nodes: 0 };
+    writer.value(value, 0)?;
+    Ok(writer.out)
+}
+
+struct Reader<'a> {
+    text: &'a str,
+    pos: usize,
+    nodes: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(text: &'a str) -> Self {
+        Self { text, pos: 0, nodes: 0 }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.text.as_bytes().get(self.pos).copied()
+    }
+
+    fn next_byte(&mut self) -> Result<u8, JsonError> {
+        let byte = self.peek().ok_or(JsonError::Syntax)?;
+        self.pos += 1;
+        Ok(byte)
+    }
+
+    fn consume(&mut self, byte: u8) -> bool {
+        if self.peek() != Some(byte) { return false; }
+        self.pos += 1;
+        true
+    }
+
+    fn expect(&mut self, byte: u8) -> Result<(), JsonError> {
+        if self.consume(byte) { Ok(()) } else { Err(JsonError::Syntax) }
+    }
+
+    fn whitespace(&mut self) {
+        while let Some(byte) = self.peek() {
+            if byte != b' ' && byte != b'\n' && byte != b'\r' && byte != b'\t' { break; }
+            self.pos += 1;
+        }
+    }
+
+    fn literal(&mut self, token: &str, value: Json) -> Result<Json, JsonError> {
+        for &byte in token.as_bytes() { self.expect(byte)?; }
+        Ok(value)
+    }
+
+    fn digits(&mut self) -> Result<(), JsonError> {
+        let start = self.pos;
+        while let Some(byte) = self.peek() {
+            if byte < b'0' || byte > b'9' { break; }
+            self.pos += 1;
+        }
+        if start == self.pos { return Err(JsonError::Syntax); }
+        Ok(())
+    }
+
+    // Both callers require a delimiter or EOF immediately after this token.
+    fn number(&mut self) -> Result<(), JsonError> {
+        self.consume(b'-');
+        if !self.consume(b'0') { self.digits()?; }
+        if self.consume(b'.') { self.digits()?; }
+        if self.consume(b'e') || self.consume(b'E') {
+            if !self.consume(b'+') { self.consume(b'-'); }
+            self.digits()?;
+        }
+        Ok(())
+    }
+
+    fn hex_unit(&mut self) -> Result<u32, JsonError> {
+        let mut unit = 0;
+        for _ in 0..4 {
+            let byte = self.next_byte()?;
+            let digit = (byte as char).to_digit(16).ok_or(JsonError::Syntax)?;
+            unit = unit * 16 + digit;
+        }
+        Ok(unit)
+    }
+
+    fn unicode_escape(&mut self) -> Result<char, JsonError> {
+        let high = self.hex_unit()?;
+        let scalar = if high >= 0xd800 && high <= 0xdbff {
+            self.expect(b'\\')?;
+            self.expect(b'u')?;
+            let low = self.hex_unit()?;
+            if low < 0xdc00 || low > 0xdfff { return Err(JsonError::Syntax); }
+            0x10000 + (high - 0xd800) * 1024 + (low - 0xdc00)
+        } else {
+            high
+        };
+        // A low surrogate without a preceding high surrogate is not a scalar.
+        char::from_u32(scalar).ok_or(JsonError::Syntax)
+    }
+
+    fn string(&mut self) -> Result<String, JsonError> {
+        self.expect(b'"')?;
+        let mut out = String::new();
+        loop {
+            // Only ASCII can interrupt a run, so both offsets are UTF-8 boundaries.
+            let start = self.pos;
+            while let Some(byte) = self.peek() {
+                if byte < 0x20 || byte == b'"' || byte == b'\\' { break; }
+                self.pos += 1;
+            }
+            out.push_str(&self.text[start..self.pos]);
+            match self.next_byte()? {
+                b'"' => return Ok(out),
+                b'\\' => (),
+                _ => return Err(JsonError::Syntax),
+            }
+            let escaped = match self.next_byte()? {
+                b'"' => '"',
+                b'\\' => '\\',
+                b'/' => '/',
+                b'b' => '\x08',
+                b'f' => '\x0c',
+                b'n' => '\n',
+                b'r' => '\r',
+                b't' => '\t',
+                b'u' => self.unicode_escape()?,
+                _ => return Err(JsonError::Syntax),
+            };
+            out.push(escaped);
+        }
+    }
+
+    fn value(&mut self, depth: usize) -> Result<Json, JsonError> {
+        if self.nodes >= MAX_NODES { return Err(JsonError::NodeLimit); }
+        self.nodes += 1;
+        self.whitespace();
+        match self.peek() {
+            Some(b'n') => self.literal("null", Json::Null),
+            Some(b't') => self.literal("true", Json::Bool(true)),
+            Some(b'f') => self.literal("false", Json::Bool(false)),
+            Some(b'"') => Ok(Json::String(self.string()?)),
+            Some(byte) if byte == b'-' || (byte >= b'0' && byte <= b'9') => {
+                let start = self.pos;
+                self.number()?;
+                Ok(Json::Number(self.text[start..self.pos].to_string()))
+            }
+            Some(b'[') => {
+                if depth >= MAX_DEPTH { return Err(JsonError::DepthLimit); }
+                self.pos += 1;
+                self.whitespace();
+                let mut values = Vec::new();
+                if !self.consume(b']') {
+                    loop {
+                        values.push(self.value(depth + 1)?);
+                        self.whitespace();
+                        if self.consume(b']') { break; }
+                        self.expect(b',')?;
+                    }
+                }
+                Ok(Json::Array(values))
+            }
+            Some(b'{') => {
+                if depth >= MAX_DEPTH { return Err(JsonError::DepthLimit); }
+                self.pos += 1;
+                self.whitespace();
+                let mut fields = BTreeMap::new();
+                if !self.consume(b'}') {
+                    loop {
+                        self.whitespace();
+                        let key = self.string()?;
+                        self.whitespace();
+                        self.expect(b':')?;
+                        let value = self.value(depth + 1)?;
+                        if fields.insert(key, value).is_some() { return Err(JsonError::DuplicateKey); }
+                        self.whitespace();
+                        if self.consume(b'}') { break; }
+                        self.expect(b',')?;
+                    }
+                }
+                Ok(Json::Object(fields))
+            }
+            _ => Err(JsonError::Syntax),
+        }
+    }
+}
+
+struct Writer {
+    out: String,
+    nodes: usize,
+}
+
+impl Writer {
+    fn append(&mut self, text: &str) -> Result<(), JsonError> {
+        if text.len() > MAX_BYTES - self.out.len() { return Err(JsonError::SizeLimit); }
+        self.out.push_str(text);
+        Ok(())
+    }
+
+    fn push(&mut self, ch: char) -> Result<(), JsonError> {
+        if ch.len_utf8() > MAX_BYTES - self.out.len() { return Err(JsonError::SizeLimit); }
+        self.out.push(ch);
+        Ok(())
+    }
+
+    fn string(&mut self, text: &str) -> Result<(), JsonError> {
+        const HEX: &[u8] = b"0123456789abcdef";
+        self.push('"')?;
+        for ch in text.chars() {
+            match ch {
+                '"' => self.append("\\\"")?,
+                '\\' => self.append("\\\\")?,
+                '\x08' => self.append("\\b")?,
+                '\x0c' => self.append("\\f")?,
+                '\n' => self.append("\\n")?,
+                '\r' => self.append("\\r")?,
+                '\t' => self.append("\\t")?,
+                c if c < ' ' => {
+                    self.append("\\u00")?;
+                    let code = c as usize;
+                    self.push(HEX[code / 16] as char)?;
+                    self.push(HEX[code % 16] as char)?;
+                }
+                c => self.push(c)?,
+            }
+        }
+        self.push('"')
+    }
+
+    fn value(&mut self, value: &Json, depth: usize) -> Result<(), JsonError> {
+        if self.nodes >= MAX_NODES { return Err(JsonError::NodeLimit); }
+        self.nodes += 1;
+        match value {
+            Json::Null => self.append("null"),
+            Json::Bool(v) => self.append(if *v { "true" } else { "false" }),
+            Json::Number(text) => {
+                if text.len() > MAX_BYTES - self.out.len() { return Err(JsonError::SizeLimit); }
+                let mut number = Reader::new(text);
+                number.number()?;
+                if number.pos != text.len() { return Err(JsonError::Syntax); }
+                self.append(text)
+            }
+            Json::String(text) => self.string(text),
+            Json::Array(values) => {
+                if depth >= MAX_DEPTH { return Err(JsonError::DepthLimit); }
+                self.push('[')?;
+                let mut first = true;
+                for item in values {
+                    if !first { self.push(',')?; }
+                    first = false;
+                    self.value(item, depth + 1)?;
+                }
+                self.push(']')
+            }
+            Json::Object(fields) => {
+                if depth >= MAX_DEPTH { return Err(JsonError::DepthLimit); }
+                self.push('{')?;
+                let mut first = true;
+                for (key, item) in fields {
+                    if !first { self.push(',')?; }
+                    first = false;
+                    self.string(key)?;
+                    self.push(':')?;
+                    self.value(item, depth + 1)?;
+                }
+                self.push('}')
+            }
+        }
+    }
+}

@@ -1,0 +1,76 @@
+//! A small, reusable adapter matching the three one-field records in the .NET tests.
+use crate::{Codec, Error, Format, Payload, Registry, json::Json, msgpack, protobuf};
+use dtf_seedworks::{Context, ValueObject};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Kind { Text, Int, Bool }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Scalar { Text(String), Int(i32), Bool(bool) }
+
+impl ValueObject for Scalar {
+    fn context() -> Context {
+        Context { name: "Scalar", microservice_version: 1 }
+    }
+}
+
+pub struct ScalarCodec;
+
+impl ScalarCodec {
+    pub fn registry() -> Result<Registry<Kind>, Error> {
+        let mut registry = Registry::new();
+        registry.register("str", Kind::Text)?;
+        registry.register("int", Kind::Int)?;
+        registry.register("bool", Kind::Bool)?;
+        Ok(registry)
+    }
+}
+
+impl Codec for ScalarCodec {
+    type Value = Scalar;
+    type Kind = Kind;
+
+    fn kind(&self, value: &Scalar) -> Kind {
+        match value {
+            Scalar::Text(_) => Kind::Text,
+            Scalar::Int(_) => Kind::Int,
+            Scalar::Bool(_) => Kind::Bool,
+        }
+    }
+
+    fn encode(&self, value: &Scalar, format: Format) -> Result<Payload, Error> {
+        match format {
+            Format::JsonEnvelope => {
+                let field = match value {
+                    Scalar::Text(text) => Json::String(text.clone()),
+                    Scalar::Int(n) => Json::Number(n.to_string()),
+                    Scalar::Bool(b) => Json::Bool(*b),
+                };
+                let mut fields = BTreeMap::new();
+                fields.insert("value".to_string(), field);
+                Ok(Payload::Json(Json::Object(fields)))
+            }
+            Format::Protobuf => Ok(Payload::Protobuf(protobuf::encode_scalar(value)?)),
+            Format::MessagePack => Ok(Payload::MessagePack(msgpack::encode_scalar(value)?)),
+        }
+    }
+
+    fn decode(&self, kind: Kind, payload: Payload) -> Result<Scalar, Error> {
+        match payload {
+            Payload::Json(Json::Object(mut fields)) if fields.len() == 1 => {
+                match (kind, fields.remove("value")) {
+                    (Kind::Text, Some(Json::String(s))) => Ok(Scalar::Text(s)),
+                    (Kind::Bool, Some(Json::Bool(b))) => Ok(Scalar::Bool(b)),
+                    (Kind::Int, Some(Json::Number(n))) => {
+                        Ok(Scalar::Int(n.parse::<i32>().map_err(|_| Error::Payload)?))
+                    }
+                    _ => Err(Error::Payload),
+                }
+            }
+            Payload::Json(_) => Err(Error::Payload),
+            Payload::Protobuf(bytes) => protobuf::decode_scalar(kind, &bytes),
+            Payload::MessagePack(bytes) => msgpack::decode_scalar(kind, &bytes),
+        }
+    }
+}

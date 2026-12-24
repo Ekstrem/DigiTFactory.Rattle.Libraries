@@ -1,0 +1,14 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "dtf_serialization",
+    deps = ["@rattle//library/std", "//seedworks:dtf_seedworks"],
+    visibility = ["//visibility:public"],
+)
+
+rattle_test(
+    name = "serialization_test",
+    crate = ":dtf_serialization",
+    proved = False,
+    size = "small",
+)

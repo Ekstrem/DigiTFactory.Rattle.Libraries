@@ -1,0 +1,55 @@
+//! Standard RFC 4648 alphabet. Require canonical padding and zero trailing bits.
+use crate::{Error, MAX_BYTES};
+
+const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub(crate) fn encode(data: &[u8]) -> Result<String, Error> {
+    if data.len() > MAX_BYTES { return Err(Error::Limit); }
+    let mut out = String::new();
+    for block in data.chunks(3) {
+        let a = block[0] as usize;
+        let b = block.get(1).copied().unwrap_or(0) as usize;
+        let c = block.get(2).copied().unwrap_or(0) as usize;
+        out.push(TABLE[a >> 2] as char);
+        out.push(TABLE[(a & 3) << 4 | b >> 4] as char);
+        out.push(if block.len() > 1 { TABLE[(b & 15) << 2 | c >> 6] as char } else { '=' });
+        out.push(if block.len() > 2 { TABLE[c & 63] as char } else { '=' });
+    }
+    Ok(out)
+}
+
+fn digit(byte: u8) -> Result<u8, Error> {
+    match byte {
+        b'A'..=b'Z' => Ok(byte - b'A'),
+        b'a'..=b'z' => Ok(byte - b'a' + 26),
+        b'0'..=b'9' => Ok(byte - b'0' + 52),
+        b'+' => Ok(62),
+        b'/' => Ok(63),
+        _ => Err(Error::Base64),
+    }
+}
+
+pub(crate) fn decode(text: &str) -> Result<Vec<u8>, Error> {
+    if text.len() > ((MAX_BYTES + 2) / 3) * 4 { return Err(Error::Limit); }
+    if text.len() % 4 != 0 { return Err(Error::Base64); }
+    let mut out = Vec::new();
+    for (i, block) in text.as_bytes().chunks(4).enumerate() {
+        let last = (i + 1) * 4 == text.len();
+        let a = digit(block[0])?;
+        let b = digit(block[1])?;
+        out.push((a << 2) | (b >> 4));
+        if block[2] == b'=' {
+            if !last || block[3] != b'=' || b & 15 != 0 { return Err(Error::Base64); }
+        } else {
+            let c = digit(block[2])?;
+            out.push((b << 4) | (c >> 2));
+            if block[3] == b'=' {
+                if !last || c & 3 != 0 { return Err(Error::Base64); }
+            } else {
+                out.push((c << 6) | digit(block[3])?);
+            }
+        }
+    }
+    if out.len() > MAX_BYTES { return Err(Error::Limit); }
+    Ok(out)
+}

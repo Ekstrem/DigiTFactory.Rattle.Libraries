@@ -29,25 +29,31 @@ let result = commit(&old, &next, Rules::one(&can_change), Rules::one(&valid_stat
 
 Для поведенческой части QG-707 используй `ProjectionCheck::Rebuild.verify` и `ProjectionCheck::Redelivery.verify`: две функции последовательно возвращают снимки через `Result`. Различие даёт `ProjectionFailure::Mismatch`, ошибка чтения — `ProjectionFailure::Capture`. `verify_by` принимает собственную функцию сравнения. Проверяй полное содержимое MV, а не только число строк. [Пример и отрицательные контроли](testing/src/tests.rt) не подменяют проверки реального сервиса.
 
-## Эталон сериализации .NET
+## Сериализация VO и совместимость с .NET
 
-`compat/dotnet` — только тестовый инструмент: он использует опубликованный [SeedWorks 1.0.0](https://www.nuget.org/packages/DigiTFactory.Libraries.SeedWorks/1.0.0) через `netstandard2.1` на .NET 8. Это не зависимость библиотеки Rattle. Генератор, в отличие от пробника сигнатур, вызывает реальный сериализатор и проверяет восстановленные типы и значения. [Эталоны](compat/dotnet-vectors.json) покрывают пустой словарь, три разных VO и Unicode с отрицательным числом и `false` для JSON-envelope, MessagePack и Protobuf.
+В адаптере хранения подключи [dtf_serialization](serialization/src/lib.rt). Реализуй `Codec` для закрытого набора VO контекста и задай взаимно однозначный `Registry` стабильных алиасов. `Serializer::create_default(codec, registry)` пишет JSON-массив `{key,type,payload}`. `Serializer::new` также принимает `Format::Protobuf` или `Format::MessagePack` (бинарная версия 1, наружу Base64). Форму **самого payload** задаёт контекст. Не путай этот контракт с сообщением внешнего брокера или «голым» словарём VO.
+
+[ScalarCodec](serialization/src/scalar.rt) реализует три тестовых типа `str`, `int` (Int32), `bool`, не произвольные классы .NET. Пример [использования](serialization/src/tests.rt). Ключи и алиасы чувствительны к регистру. Для очистки через `None` нужен отдельный контракт: сериализатор отклоняет её, а не теряет изменение. Более строгие требования, чем у источника: только зарегистрированные типы без поиска сборок, без повторных ключей, некорректных/неполных записей, неизвестных версий, null и пустого объекта вместо VO. Для JSON пределы 8 МиБ UTF-8, 64 контейнера в глубину, 65 536 значений; для бинарных конвертов 4 МиБ до Base64. Порядок полей и запись Unicode могут отличаться от .NET.
+
+`compat/dotnet` — только тестовый инструмент: он использует опубликованный [SeedWorks 1.0.0](https://www.nuget.org/packages/DigiTFactory.Libraries.SeedWorks/1.0.0) через `netstandard2.1` на .NET 8. Это не зависимость библиотеки Rattle. [Эталоны](compat/dotnet-vectors.json) — четыре случая × три формата: пустой словарь, разнотипные VO, Unicode с отрицательным числом и `false`, границы Int32 с нулём, пустой и длинной строками и ключами разного регистра.
 
 ```sh
 dotnet build -c Release compat/dotnet/Reference.csproj
 dotnet compat/dotnet/bin/Release/net8.0/Reference.dll
 dotnet compat/dotnet/bin/Release/net8.0/Reference.dll compat/dotnet-vectors.json
+bazel build //compat/rattle:vectors
+python3 compat/interop.py compat/dotnet/bin/Release/net8.0/Reference.dll bazel-bin/compat/rattle/vectors
 ```
 
-Без аргументов программа выводит словарь эталонов. С путём к такому словарю проверяет семантику каждой записи через .NET, независимо от порядка ключей. Для обратной проверки нужно передать результат **кодека Rattle**, а не эталонный файл. Пока этот шаг не выполнен, проверен только источник формата.
+Последняя команда вызывает обе программы: [Rattle](compat/rattle/src/main.rt) читает свежий вывод .NET и проверяет каждый конкретный тип и значение, затем самостоятельно сериализует заново построенные словари. [.NET](compat/dotnet/Program.cs) читает результат и сверяет семантику. Шесть отрицательных контролей подставляют корректный конверт с неверными значениями и требуют отказа **с указанием подменённого случая** в обоих направлениях.
 
 ## Сборка
 
 Нужны Linux x86-64 с AVX2, Bazelisk как `bazel` и соседняя копия upstream `../rattle` на `3237c1496bb7566637d2bacf51c67d8c984d4e56`. Собери компилятор [по инструкции upstream](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/README.md#building-from-source). Ожидаемый путь: `../rattle/rattle/build/rattle`. Из корня этой библиотеки:
 
 ```sh
-bazel build --output_groups=code //seedworks:dtf_seedworks //eventbus:dtf_eventbus //testing:dtf_testing
-bazel test --test_output=all //seedworks:seedworks_test //eventbus:eventbus_test //testing:testing_test
+bazel build --output_groups=code //seedworks:dtf_seedworks //eventbus:dtf_eventbus //testing:dtf_testing //serialization:dtf_serialization
+bazel test --test_output=all //seedworks:seedworks_test //eventbus:eventbus_test //testing:testing_test //serialization:serialization_test
 ```
 
 Обе команды **без доказательств**. Тесты запускай в одноразовой изолированной среде. Для отдельной попытки проверки доказательств библиотеки убери `--output_groups=code`. Стандартная проверка безопасности сама по себе не доказывает бизнес-правила.

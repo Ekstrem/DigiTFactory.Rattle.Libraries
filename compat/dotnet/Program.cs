@@ -15,6 +15,12 @@ var cases = new Dictionary<string, Dictionary<string, IValueObject>>
     ["unicode"] = new()
     {
         ["Name"] = new StringVo("Привет \"α\"\n🦀"), ["Count"] = new IntVo(-42), ["Flag"] = new BoolVo(false)
+    },
+    ["limits"] = new()
+    {
+        ["Min"] = new IntVo(int.MinValue), ["Max"] = new IntVo(int.MaxValue), ["Zero"] = new IntVo(0),
+        ["empty"] = new StringVo(""), ["ключ/🦀"] = new StringVo(new string('x', 256)),
+        ["flag"] = new BoolVo(false), ["Flag"] = new BoolVo(true)
     }
 };
 
