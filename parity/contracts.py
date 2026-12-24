@@ -14,7 +14,7 @@ EVENT = r'expected .*DomainEvent.*, found .*Option'
 REJECT = {
     'missing_command': ('017', ARITY),
     'missing_state': ('017', ARITY),
-    'direct_result': ('023', r'(?=.*decision).*(?:private|not public|not visible|inaccessible)'),
+    'direct_result': ('023', r'^`AggregateResult<Scalar>` has no visible field `decision`$'),
     'unchecked_publish': ('112', EVENT),
     'unchecked_local': ('112', EVENT),
     'unchecked_durable': ('112', EVENT),

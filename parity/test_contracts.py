@@ -21,6 +21,14 @@ class CompilerControls(unittest.TestCase):
         self.assertFalse(correct_failure('missing_state', 1, 'ERROR: target is missing'))
         self.assertFalse(correct_failure('direct_result', 1, 'error: private field `decision`'))
 
+    def test_only_the_hidden_decision_of_the_real_result_counts(self):
+        name = 'direct_result'
+        log = ('error: `AggregateResult<Scalar>` has no visible field `decision`\n'
+               f' --> parity/compile/src/{name}.rt:{location(name)}:23\n')
+        self.assertTrue(correct_failure(name, 1, log))
+        self.assertFalse(correct_failure(name, 1, log.replace('decision', 'outcome')))
+        self.assertFalse(correct_failure(name, 1, log.replace('AggregateResult', 'OtherResult')))
+
     def test_each_gate_has_both_controls(self):
         controls = inventory()
         for gate in ('017', '023', '112', '311'):
