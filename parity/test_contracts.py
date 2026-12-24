@@ -35,6 +35,23 @@ class CompilerControls(unittest.TestCase):
             self.assertEqual({kind for gates, kind, _ in controls.values() if gate in gates},
                              {'допуск', 'отказ'})
 
+    def test_custom_result_requires_the_actual_trait_position_and_source(self):
+        log = ('error: expected a trait\n --> parity/compile/src/custom_result.rt:6:6\n  |\n'
+               '6 | impl AggregateResult<Scalar> for CustomAggregateResult {} // reject\n'
+               '  |      ^^^^^^^^^^^^^^^^^^^^^^^\n')
+        self.assertTrue(correct_failure('custom_result', 1, log))
+        self.assertTrue(correct_failure('custom_result', 1, log + log))
+        for bad in (log.replace('a trait', 'a type'), log.replace('6:6', '6:34'),
+                    log.replace('impl AggregateResult', 'impl Other'), log.split('6 |')[0]):
+            self.assertFalse(correct_failure('custom_result', 1, bad))
+
+    def test_discard_requires_both_the_correct_stage_and_the_forbidden_method(self):
+        log = ('error: no method `without_validation` for `CommandChecks<Scalar>`\n'
+               ' --> parity/compile/src/discard_command.rt:8:66\n')
+        self.assertTrue(correct_failure('discard_command', 1, log))
+        for bad in (log.replace('without_validation', 'finish'), log.replace('CommandChecks', 'StateChecks')):
+            self.assertFalse(correct_failure('discard_command', 1, bad))
+
     def test_qg018_requires_specific_type_mismatch_and_help_section(self):
         name = 'success_for_rejection'
         log = (f'error: expected `Check`, found `Outcome`\n'

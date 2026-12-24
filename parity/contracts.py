@@ -29,7 +29,7 @@ REJECT = {
     'discard_state': ('017', unavailable('StateChecks', 'without_state_assertions')),
     'direct_result': ('023', HIDDEN),
     'legacy_success': ('023', HIDDEN), 'legacy_exception': ('023', HIDDEN), 'legacy_warning': ('023', HIDDEN),
-    'custom_result': ('023', r'(?=.*\bAggregateResult\b)(?=.*\btrait\b).*(?:expected|not a trait)'),
+    'custom_result': ('023', r'^expected a trait$'),
     'notifier_constructor': ('023', HIDDEN), 'aggregate_constructor': ('023', HIDDEN),
     'unchecked_publish': ('112', EVENT),
     'unchecked_local': ('112', EVENT),
@@ -74,13 +74,22 @@ def inventory():
 def correct_failure(name, code, output):
     # Bazel's own ERROR lines, crashes, missing imports and unrelated type errors
     # do not count. A diagnostic may repeat across compiler actions.
-    diagnostics = re.findall(r'^error: (.+)\n[ \t]*--> (\S+\.rt):(\d+):\d+', output, re.M)
+    diagnostics = re.findall(r'^error: (.+)\n[ \t]*--> (\S+\.rt):(\d+):(\d+)$', output, re.M)
     expected = f'parity/compile/src/{name}.rt'
+    if name == 'custom_result':
+        # Rattle emits the type only in the source excerpt, not the reason.
+        # Require the exact implementation and its type span, once per error.
+        line = location(name)
+        excerpt = 'impl AggregateResult<Scalar> for CustomAggregateResult {} // reject'
+        if ((SRC / 'custom_result.rt').read_text(encoding='utf-8').splitlines()[line - 1] != excerpt
+                or any(column != '6' for _, _, _, column in diagnostics)
+                or output.splitlines().count(f'{line} | {excerpt}') != len(diagnostics)):
+            return False
     return (code == 1 and bool(diagnostics)
             and len(diagnostics) == len(re.findall(r'^error:', output, re.M))
             and all(path == expected and int(line) == location(name)
                     and re.search(REJECT[name][1], reason)
-                    for reason, path, line in diagnostics))
+                     for reason, path, line, _ in diagnostics))
 
 
 def help_link(gate):
