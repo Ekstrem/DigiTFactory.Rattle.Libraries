@@ -24,6 +24,31 @@ var cases = new Dictionary<string, Dictionary<string, IValueObject>>
     }
 };
 
+// Only generate historical data here: CLR type resolution is confined to our own records.
+// The peer migrates these to the current aliases, not back to assembly-qualified names.
+if (args is ["--history"])
+{
+    var history = new SortedDictionary<string, string>();
+    var options = new JsonSerializerOptions();
+    options.Converters.Add(new LegacyValueObjectJsonConverter());
+    var qualified = ValueObjectSerializerFactory.CreateDefault();
+    var current = ValueObjectSerializerFactory.CreateDefault(registry);
+    foreach (var (name, values) in cases)
+    {
+        foreach (var shape in new[] { "Legacy", "Qualified" })
+        {
+            var wire = shape == "Legacy" ? JsonSerializer.Serialize(values, options) : qualified.Serialize(values);
+            var round = current.DeserializeWithLegacy(wire);
+            if (round.Count != values.Count || values.Any(pair =>
+                !round.TryGetValue(pair.Key, out var value) || !Equals(pair.Value, value)))
+                throw new InvalidDataException($"Mismatch in {shape}/{name}");
+            history.Add($"{shape}/{name}", wire);
+        }
+    }
+    Console.WriteLine(JsonSerializer.Serialize(history));
+    return;
+}
+
 // With no arguments emit the source-platform vectors. With a path verify the peer's vectors.
 var received = args.Length switch
 {

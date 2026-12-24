@@ -33,7 +33,7 @@
 ## Следующая контрольная точка
 
 1. [QG-018 и статический анализ QG-024/025](https://github.com/Ekstrem/DigiTFactory.Rattle.Libraries/actions/runs/51654022105), [модели и ключи](https://github.com/Ekstrem/DigiTFactory.Rattle.Libraries/actions/runs/51655419906) прошли нативные проверки. Продолжить анализ области действия, пропущенного ожидания Completion и непрямых вызовов. Не считать локальное разрешение имён семантическим анализом всего проекта.
-2. Различать массив `{key,type,payload}`, устаревшие словари `$type` и [сообщение шины](compat/transport.py). Тестовый адаптер вложенных VO не задаёт схему чужого контекста. Очистка через `None` допустима внутри домена, но исходный C#-сериализатор запрашивает runtime-тип и не кодирует null-VO.
+2. Различать массив `{key,type,payload}`, [импорт словарей `$type`](serialization/src/lib.rt) и [сообщение шины](https://github.com/Ekstrem/DigiTFactory.Rattle.Libraries/actions/runs/51657443918). Тестовый адаптер вложенных VO не задаёт схему чужого контекста. Очистка через `None` допустима внутри домена, но исходный C#-сериализатор запрашивает runtime-тип и не кодирует null-VO.
 3. В [Full Event Sourcing](https://github.com/Ekstrem/DigiTFactory.Libraries/blob/86813b39ba50c00189b926cfbf6f0d57c764bc05/CommandRepository.Postgres/Repositories/FullEventSourcingRepository.cs) хранится готовый `jsonb`; восстановление задаёт контекст. Сохранять `command.version`, не старую версию. PK `(Id, Version)` сам по себе не проверяет ожидаемую версию и не гарантирует уникальность токена. Отдельно от `dtf_testing` проверить конкуренцию, откат и восстановление проекций после отказа либо переполнения очереди, без повторной публикации.
 
 ## Правила учёта

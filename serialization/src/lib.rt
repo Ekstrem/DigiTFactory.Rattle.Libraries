@@ -47,6 +47,17 @@ impl<K: Ord + Copy> Registry<K> {
         Ok(())
     }
 
+    /// Accept an exact historical discriminator on read only. The canonical
+    /// name must already be registered; re-serialization never uses this name.
+    pub fn register_read_alias(&mut self, alias: &str, kind: K) -> Result<(), Error> {
+        if alias.trim().is_empty() || !self.aliases.contains_key(&kind) {
+            return Err(Error::UnknownType);
+        }
+        if self.kinds.contains_key(alias) { return Err(Error::DuplicateType); }
+        self.kinds.insert(alias.to_string(), kind);
+        Ok(())
+    }
+
     pub fn resolve(&self, alias: &str) -> Result<K, Error> {
         self.kinds.get(alias).copied().ok_or(Error::UnknownType)
     }
@@ -69,6 +80,12 @@ pub trait Codec {
     fn kind(&self, value: &Self::Value) -> Self::Kind;
     fn encode(&self, value: &Self::Value, format: Format) -> Result<Payload, Error>;
     fn decode(&self, kind: Self::Kind, payload: Payload) -> Result<Self::Value, Error>;
+
+    /// Legacy JSON uses the context's original property names and converters.
+    /// Do not guess by lowercasing keys, which would also change user dictionaries.
+    fn decode_legacy(&self, _kind: Self::Kind, _value: Json) -> Result<Self::Value, Error> {
+        Err(Error::Payload)
+    }
 }
 
 pub struct Serializer<C: Codec> {
@@ -152,6 +169,33 @@ impl<C: Codec> Serializer<C> {
         if self.codec.kind(&value) != kind { return Err(Error::WrongType); }
         values.insert(key, Some(value));
         Ok(())
+    }
+
+    /// Optional historical import. The outer `{` is unambiguous: neither a
+    /// canonical JSON array nor a Base64-encoded binary envelope starts with it.
+    /// Never retry corrupted modern data with a different codec.
+    pub fn deserialize_with_legacy(&self, text: &str) -> Result<Values<C::Value>, Error> {
+        if !text.trim_start().starts_with('{') { return self.deserialize(text); }
+        let rows = match json::parse(text).map_err(Error::Json)? {
+            Json::Object(rows) => rows,
+            _ => return Err(Error::Malformed),
+        };
+        let mut result = Values::new();
+        for (key, row) in rows {
+            let mut fields = match row {
+                Json::Object(fields) => fields,
+                _ => return Err(Error::Malformed),
+            };
+            let alias = take_string(&mut fields, "$type")?;
+            let data = fields.remove("value").ok_or(Error::Malformed)?;
+            if !fields.is_empty() { return Err(Error::Malformed); }
+            check_payload(&data)?;
+            let kind = self.registry.resolve(&alias)?;
+            let value = self.codec.decode_legacy(kind, data)?;
+            if self.codec.kind(&value) != kind { return Err(Error::WrongType); }
+            result.insert(key, Some(value));
+        }
+        Ok(result)
     }
 
     pub fn deserialize(&self, text: &str) -> Result<Values<C::Value>, Error> {

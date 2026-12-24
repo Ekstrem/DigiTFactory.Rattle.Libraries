@@ -258,3 +258,64 @@ fn guid_rejects_broken_delimiters_and_non_ascii_digits() {
         assert_eq!(crate::guid::parse(bad), None);
     }
 }
+
+#[test]
+fn historical_aliases_do_not_replace_canonical_names_or_shadow_another_kind() {
+    let mut registry = Registry::new();
+    assert_eq!(registry.register_read_alias("old", Kind::Int), Err(Error::UnknownType));
+    registry.register("int", Kind::Int).unwrap();
+    registry.register_read_alias("old", Kind::Int).unwrap();
+    registry.register_read_alias("old.v2", Kind::Int).unwrap();
+    assert_eq!(registry.register("old", Kind::Bool), Err(Error::DuplicateType));
+    assert_eq!(registry.register_read_alias("old", Kind::Int), Err(Error::DuplicateType));
+    assert_eq!(registry.register_read_alias("int", Kind::Int), Err(Error::DuplicateType));
+    assert_eq!(registry.register_read_alias(" ", Kind::Int), Err(Error::UnknownType));
+    assert_eq!(registry.alias(Kind::Int), Ok("int"));
+    assert_eq!(registry.resolve("OLD"), Err(Error::UnknownType));
+    let codec = Serializer::create_default(ScalarCodec, registry);
+    let wire = r#"[{"key":"K","type":"old.v2","payload":{"value":7}}]"#;
+    let values = codec.deserialize(wire).unwrap();
+    let canonical = r#"[{"key":"K","type":"int","payload":{"value":7}}]"#;
+    assert_eq!(json::parse(&codec.serialize(&values).unwrap()), json::parse(canonical));
+}
+
+#[test]
+fn legacy_dictionary_requires_explicit_import_and_converts_to_each_current_format() {
+    let wire = r#"  {"Name":{"$type":"Text.V1","value":{"Value":"hello"}},
+        "Count":{"value":{"Value":7},"$type":"Number.V1"},
+        "Flag":{"$type":"Flag.V1","value":{"Value":true}}}"#;
+    for format in [Format::JsonEnvelope, Format::Protobuf, Format::MessagePack] {
+        let mut registry = ScalarCodec::registry().unwrap();
+        registry.register_read_alias("Text.V1", Kind::Text).unwrap();
+        registry.register_read_alias("Number.V1", Kind::Int).unwrap();
+        registry.register_read_alias("Flag.V1", Kind::Bool).unwrap();
+        let codec = Serializer::new(ScalarCodec, registry, format);
+        assert!(codec.deserialize(wire).is_err());
+        assert!(codec.deserialize_with_legacy("{}").unwrap().is_empty());
+        let values = codec.deserialize_with_legacy(wire).unwrap();
+        assert_eq!(values, mixed());
+        let current = codec.serialize(&values).unwrap();
+        assert_eq!(codec.deserialize_with_legacy(&current), Ok(mixed()));
+        assert_eq!(serializer(format).deserialize(&current), Ok(mixed()));
+    }
+}
+
+#[test]
+fn legacy_import_never_guesses_types_or_returns_a_partial_dictionary() {
+    let codec = serializer(Format::JsonEnvelope);
+    let missing = r#"{"Good":{"$type":"int","value":{"Value":1}},"Bad":{"$type":"IntVo, Foreign","value":{"Value":2}}}"#;
+    assert_eq!(codec.deserialize_with_legacy(missing), Err(Error::UnknownType));
+    let duplicate = r#"{"K":{"$type":"int","value":{"Value":1}},"K":{"$type":"int","value":{"Value":2}}}"#;
+    assert_eq!(codec.deserialize_with_legacy(duplicate), Err(Error::Json(JsonError::DuplicateKey)));
+    for bad in ["null", r#"{"x":{}}"#, r#"{"x":null}"#, r#"{"x":{"value":{"Value":1}}}"#,
+        r#"{"x":{"$type":"int"}}"#, r#"{"x":{"$type":"int","value":null}}"#,
+        r#"{"x":{"$type":"int","value":{}}}"#, r#"{"x":{"$type":"int","value":{"value":7}}}"#,
+        r#"{"x":{"$type":"int","value":{"Value":true}}}"#,
+        r#"{"x":{"$type":"int","value":{"Value":7},"extra":42}}"#,
+        r#"[{"key":"k","type":"int","payload":{"Value":1}}]"#] {
+        assert!(codec.deserialize_with_legacy(bad).is_err());
+    }
+    let no_import = Serializer::create_default(Broken, ScalarCodec::registry().unwrap());
+    let valid = r#"{"x":{"$type":"int","value":{"Value":1}}}"#;
+    assert_eq!(no_import.deserialize_with_legacy(valid), Err(Error::Payload));
+}

@@ -56,6 +56,16 @@ impl Codec for ScalarCodec {
         }
     }
 
+    fn decode_legacy(&self, kind: Kind, data: Json) -> Result<Scalar, Error> {
+        let mut fields = match data {
+            Json::Object(fields) if fields.len() == 1 => fields,
+            _ => return Err(Error::Payload),
+        };
+        let field = fields.remove("Value").ok_or(Error::Payload)?;
+        fields.insert("value".to_string(), field);
+        self.decode(kind, Payload::Json(Json::Object(fields)))
+    }
+
     fn decode(&self, kind: Kind, payload: Payload) -> Result<Scalar, Error> {
         match payload {
             Payload::Json(Json::Object(mut fields)) if fields.len() == 1 => {

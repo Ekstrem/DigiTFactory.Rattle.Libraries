@@ -3,7 +3,7 @@
 //! Interop probe, not a byte copier. Check each concrete VO independently of
 //! the source file, then serialize a newly constructed dictionary for .NET.
 use dtf_seedworks::Values;
-use dtf_serialization::{Format, Scalar, ScalarCodec, Serializer};
+use dtf_serialization::{Format, Kind, Scalar, ScalarCodec, Serializer};
 use dtf_serialization::json::{self, Json};
 use std::collections::BTreeMap;
 
@@ -32,6 +32,31 @@ fn expected(case: &str) -> Values<Scalar> {
     values
 }
 
+fn migrate(mut source: BTreeMap<String, Json>) {
+    // Test assembly names are pinned here, never discovered in untrusted input.
+    let mut registry = ScalarCodec::registry().unwrap();
+    for (record, kind) in [("StringVo", Kind::Text), ("IntVo", Kind::Int), ("BoolVo", Kind::Bool)] {
+        let name = format!("{}, Reference, Version=1.0.0.0, Culture=neutral, PublicKeyToken=null", record);
+        registry.register_read_alias(&name, kind).unwrap();
+    }
+    let codec = Serializer::create_default(ScalarCodec, registry);
+    let mut migrated = BTreeMap::new();
+    for shape in ["Legacy", "Qualified"] {
+        for case in ["empty", "mixed", "unicode", "limits"] {
+            let key = format!("{}/{}", shape, case);
+            let wire = match source.remove(&key) {
+                Some(Json::String(text)) => text,
+                _ => panic!("missing historical vector"),
+            };
+            let values = codec.deserialize_with_legacy(&wire).unwrap();
+            if values != expected(case) { panic!("Mismatch in {}", key); }
+            migrated.insert(key, Json::String(codec.serialize(&values).unwrap()));
+        }
+    }
+    assert!(source.is_empty());
+    println!("{}", json::stringify(&Json::Object(migrated)).unwrap());
+}
+
 fn main() {
     let file = std::env::args().nth(1).expect("expected .NET vector path");
     let input = std::fs::read_to_string(file.as_str()).unwrap();
@@ -39,6 +64,10 @@ fn main() {
         Json::Object(dict) => dict,
         _ => panic!("expected dictionary"),
     };
+    if let Some(mode) = std::env::args().nth(2) {
+        assert_eq!(mode, "--history");
+        return migrate(source);
+    }
     let mut result = BTreeMap::new();
     for (name, format) in [("JsonEnvelope", Format::JsonEnvelope),
         ("MessagePack", Format::MessagePack), ("Protobuf", Format::Protobuf)] {
