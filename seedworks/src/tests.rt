@@ -1,0 +1,133 @@
+use crate::{Check, Command, ComplexKey, Context, Model, Outcome, Rules, ValueObject, Values, commit};
+use std::cell::Cell;
+
+#[derive(Clone, Debug, PartialEq)]
+enum Field {
+    Number(i32),
+    Enabled(bool),
+}
+
+impl ValueObject for Field {
+    fn context() -> Context {
+        Context { name: "ITest", microservice_version: 3 }
+    }
+}
+
+fn command(version: i64) -> Command {
+    Command {
+        correlation_token: [7; 16],
+        version,
+        name: "Change".to_string(),
+        subject: "service".to_string(),
+    }
+}
+
+fn pair() -> (Model<Field>, Model<Field>) {
+    let old = Model::new([1; 16], command(42), Values::new());
+    let next = old.candidate(command(50)).with("n", Some(Field::Number(12)));
+    (old, next)
+}
+
+#[test]
+fn distinct_versions_and_command_source() {
+    let (old, _) = pair();
+    let mut metadata = command(50);
+    metadata.correlation_token = [9; 16];
+    metadata.subject = "caller".to_string();
+    metadata.name = "Replace".to_string();
+    // The operation itself does not validate candidate identity or compute a version.
+    let next = Model::new([2; 16], metadata.clone(), Values::new());
+    let result = commit(&old, &next, Rules::skip(), Rules::skip());
+    let event = result.event().unwrap();
+    assert_eq!(result.outcome().code(), 0);
+    assert!(result.reasons().is_empty());
+    assert_eq!(event.reason(), "");
+    assert_eq!(event.id(), [1; 16]);
+    assert_eq!(event.version(), 42);
+    assert_eq!(event.command(), &metadata);
+    assert_eq!(event.command().version, 50);
+    assert_eq!(event.context(), Field::context());
+    assert_eq!(ComplexKey::from_correlation(&metadata).id, [9; 16]);
+}
+
+#[test]
+fn delta_distinguishes_null_from_removed_and_unchanged() {
+    let (before, after) = pair();
+    let old = before.with("same", Some(Field::Number(1)))
+        .with("removed", Some(Field::Number(2)))
+        .with("cleared", Some(Field::Enabled(true)))
+        .with("changed", None);
+    let next = after.with("same", Some(Field::Number(1)))
+        .with("cleared", None).with("missing", None)
+        .with("changed", Some(Field::Enabled(false)));
+    let result = commit(&old, &next, Rules::skip(), Rules::skip());
+    let mut expected = Values::new();
+    expected.insert("n".to_string(), Some(Field::Number(12)));
+    expected.insert("cleared".to_string(), None);
+    expected.insert("changed".to_string(), Some(Field::Enabled(false)));
+    assert_eq!(result.event().unwrap().changes(), &expected);
+    assert_eq!(old.values().len(), 4);
+}
+
+#[test]
+fn all_validators_run_once_and_block_state() {
+    let (old, next) = pair();
+    let calls = Cell::new(0);
+    let check = |_: &Model<Field>, _: &Model<Field>| {
+        calls.set(calls.get() + 1);
+        Check::Block("first".to_string())
+    };
+    let validators = Rules::one(&check)
+        .and(&|_, _| Check::Warn("ignored".to_string()))
+        .and(&|_, _| Check::Block("last".to_string()));
+    assert_eq!(calls.get(), 0);
+    let result = commit(&old, &next, validators, Rules::one(&|_, _| panic!("state must not run")));
+    assert_eq!(result.outcome().code(), 2);
+    assert!(result.event().is_none());
+    assert_eq!(result.reasons(), &["first".to_string(), "last".to_string()]);
+    assert_eq!(result.changes().len(), 1);
+    assert_eq!(calls.get(), 1);
+}
+
+#[test]
+fn warnings_preserve_order_and_publish_first_reason() {
+    let (old, next) = pair();
+    let result = commit(&old, &next,
+        Rules::one(&|_, _| Check::Warn("command".to_string())),
+        Rules::one(&|_, _| Check::Pass).and(&|_, _| Check::Warn("state".to_string())));
+    assert_eq!(result.outcome(), Outcome::WithWarnings);
+    assert_eq!(result.reasons(), &["command".to_string(), "state".to_string()]);
+    let event = result.event().unwrap();
+    assert_eq!(event.outcome().code(), 1);
+    assert_eq!(event.reason(), "command");
+}
+
+#[test]
+fn state_errors_dominate_warnings_without_short_circuit() {
+    let (old, next) = pair();
+    let result = commit(&old, &next,
+        Rules::one(&|_, _| Check::Warn("command".to_string())),
+        Rules::one(&|_, _| Check::Block("a".to_string()))
+            .and(&|_, _| Check::Warn("ignored".to_string()))
+            .and(&|_, _| Check::Block("b".to_string())));
+    assert_eq!(result.outcome(), Outcome::Exception);
+    assert!(result.event().is_none());
+    assert_eq!(result.reasons(), &["a".to_string(), "b".to_string()]);
+}
+
+#[test]
+fn input_only_rule_is_not_an_event_field() {
+    let (old, next) = pair();
+    let input = Field::Number(12);
+    let result = commit(&old, &next, Rules::one(&|before, after| {
+        assert!(before.values().is_empty());
+        if after.values().get(&"n".to_string()) == Some(&Some(input.clone())) {
+            Check::Pass
+        } else {
+            Check::Block("input mismatch".to_string())
+        }
+    }), Rules::skip());
+    assert_eq!(result.event().unwrap().changes(), next.values());
+    let state_only = commit(&old, &next, Rules::skip(), Rules::one(&|_, _| Check::Pass));
+    assert_eq!(state_only.outcome(), Outcome::Success);
+}

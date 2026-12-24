@@ -1,0 +1,150 @@
+use crate::model::{Command, Context, Guid, Model, ValueObject, Values, changes};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Success,
+    WithWarnings,
+    Exception,
+}
+
+impl Outcome {
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Success => 0,
+            Self::WithWarnings => 1,
+            Self::Exception => 2,
+        }
+    }
+}
+
+/// A failed rule cannot declare Success (QG-018).
+pub enum Check {
+    Pass,
+    Warn(String),
+    Block(String),
+}
+
+/// Register pure predicates; an input-only VO can be borrowed by a closure.
+pub struct Rules<'a, V> {
+    checks: Vec<&'a dyn Fn(&Model<V>, &Model<V>) -> Check>,
+}
+
+impl<'a, V> Rules<'a, V> {
+    pub fn skip() -> Self {
+        Self { checks: Vec::new() }
+    }
+
+    pub fn one(check: &'a dyn Fn(&Model<V>, &Model<V>) -> Check) -> Self {
+        Self::skip().and(check)
+    }
+
+    pub fn and(mut self, check: &'a dyn Fn(&Model<V>, &Model<V>) -> Check) -> Self {
+        self.checks.push(check);
+        self
+    }
+
+    fn evaluate(&self, old: &Model<V>, next: &Model<V>, warnings: &mut Vec<String>, errors: &mut Vec<String>) {
+        for check in &self.checks {
+            match check(old, next) {
+                Check::Pass => (),
+                Check::Warn(reason) => warnings.push(reason),
+                Check::Block(reason) => errors.push(reason),
+            }
+        }
+    }
+}
+
+/// Only this module can create an event. In particular a rejection has no event.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DomainEvent<V> {
+    id: Guid,
+    version: i64,
+    command: Command,
+    context: Context,
+    changes: Values<V>,
+    warnings: Vec<String>,
+}
+
+impl<V> DomainEvent<V> {
+    pub fn id(&self) -> Guid { self.id }
+    pub fn version(&self) -> i64 { self.version }
+    pub fn command(&self) -> &Command { &self.command }
+    pub fn context(&self) -> Context { self.context }
+    pub fn changes(&self) -> &Values<V> { &self.changes }
+
+    pub fn outcome(&self) -> Outcome {
+        if self.warnings.is_empty() { Outcome::Success } else { Outcome::WithWarnings }
+    }
+
+    pub fn reason(&self) -> &str {
+        match self.warnings.first() {
+            Some(reason) => reason.as_str(),
+            None => "",
+        }
+    }
+}
+
+enum Decision<V> {
+    Accepted(DomainEvent<V>),
+    Rejected(Values<V>, Vec<String>),
+}
+
+pub struct AggregateResult<V> {
+    decision: Decision<V>,
+}
+
+impl<V> AggregateResult<V> {
+    pub fn outcome(&self) -> Outcome {
+        match &self.decision {
+            Decision::Accepted(event) => event.outcome(),
+            Decision::Rejected(_, _) => Outcome::Exception,
+        }
+    }
+
+    pub fn reasons(&self) -> &[String] {
+        match &self.decision {
+            Decision::Accepted(event) => event.warnings.as_slice(),
+            Decision::Rejected(_, reasons) => reasons.as_slice(),
+        }
+    }
+
+    pub fn changes(&self) -> &Values<V> {
+        match &self.decision {
+            Decision::Accepted(event) => event.changes(),
+            Decision::Rejected(delta, _) => delta,
+        }
+    }
+
+    pub fn event(&self) -> Option<&DomainEvent<V>> {
+        match &self.decision {
+            Decision::Accepted(event) => Some(event),
+            Decision::Rejected(_, _) => None,
+        }
+    }
+}
+
+/// Evaluate each registered rule once. Commit neither persists nor advances a clock.
+pub fn commit<V: ValueObject>(
+    old: &Model<V>, next: &Model<V>, command: Rules<'_, V>, state: Rules<'_, V>,
+) -> AggregateResult<V> {
+    let mut warnings = Vec::new();
+    let mut errors = Vec::new();
+    command.evaluate(old, next, &mut warnings, &mut errors);
+    if errors.is_empty() {
+        state.evaluate(old, next, &mut warnings, &mut errors);
+    }
+    let delta = changes(old, next);
+    let decision = if errors.is_empty() {
+        Decision::Accepted(DomainEvent {
+            id: old.key().id,
+            version: old.key().version,
+            command: next.command().clone(),
+            context: V::context(),
+            changes: delta,
+            warnings,
+        })
+    } else {
+        Decision::Rejected(delta, errors)
+    };
+    AggregateResult { decision }
+}

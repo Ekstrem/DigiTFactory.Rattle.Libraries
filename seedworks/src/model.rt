@@ -1,0 +1,103 @@
+use std::collections::BTreeMap;
+
+/// Opaque identifier. A wire adapter, not the domain, chooses the byte order.
+pub type Guid = [u8; 16];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Context {
+    pub name: &'static str,
+    pub microservice_version: i32,
+}
+
+/// Use a closed enum of typed values per context, not a stringified payload.
+pub trait ValueObject: Clone + PartialEq {
+    fn context() -> Context;
+}
+
+/// A present null differs from an omitted key when replacing a non-null VO.
+pub type Values<V> = BTreeMap<String, Option<V>>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Command {
+    pub correlation_token: Guid,
+    pub name: String,
+    pub subject: String,
+    pub version: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ComplexKey {
+    pub id: Guid,
+    pub version: i64,
+    pub correlation_token: Guid,
+}
+
+impl ComplexKey {
+    pub fn from_command(id: Guid, command: &Command) -> Self {
+        Self { id, version: command.version, correlation_token: command.correlation_token }
+    }
+
+    pub fn from_correlation(command: &Command) -> Self {
+        Self::from_command(command.correlation_token, command)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Model<V> {
+    id: Guid,
+    command: Command,
+    values: Values<V>,
+}
+
+impl<V> Model<V> {
+    pub fn new(id: Guid, command: Command, values: Values<V>) -> Self {
+        Self { id, command, values }
+    }
+
+    pub fn empty(id: Guid) -> Self {
+        Self::new(id, Command {
+            correlation_token: [0; 16],
+            name: String::new(),
+            subject: String::new(),
+            version: 0,
+        }, Values::new())
+    }
+
+    pub fn key(&self) -> ComplexKey {
+        ComplexKey::from_command(self.id, &self.command)
+    }
+
+    pub fn command(&self) -> &Command {
+        &self.command
+    }
+
+    pub fn values(&self) -> &Values<V> {
+        &self.values
+    }
+
+    pub fn with(mut self, key: &str, value: Option<V>) -> Self {
+        self.values.insert(key.to_string(), value);
+        self
+    }
+}
+
+impl<V: Clone> Model<V> {
+    pub fn candidate(&self, command: Command) -> Self {
+        Self::new(self.id, command, self.values.clone())
+    }
+}
+
+// BusinessOperationData.GetValueObjects: only keys in the candidate can appear.
+pub(crate) fn changes<V: ValueObject>(old: &Model<V>, next: &Model<V>) -> Values<V> {
+    let mut delta = Values::new();
+    for (key, value) in next.values() {
+        let changed = match old.values().get(key) {
+            Some(previous) => previous != value,
+            None => value.is_some(),
+        };
+        if changed {
+            delta.insert(key.clone(), value.clone());
+        }
+    }
+    delta
+}

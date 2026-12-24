@@ -1,0 +1,27 @@
+# DigiTFactory.Rattle.Libraries
+
+Экспериментальный перенос [DigiTFactory.Libraries](https://github.com/Ekstrem/DigiTFactory.Libraries) на [Rattle](https://github.com/anthropics/rattle). Направление переноса и разрывы паритета — в [PORTING.md](PORTING.md). Не для production.
+
+## SeedWorks
+
+В `dtf_seedworks` контекст задаёт закрытый тип `V: ValueObject`, например enum со строго типизированными вариантами. Создай модель `Model<V>` и передай в `commit` исходную модель, кандидата, правила команды и правила состояния. Примеры — [тесты](seedworks/src/tests.rt).
+
+```rattle
+let next = old.candidate(command).with("n", Some(Field::Number(12)));
+let result = commit(&old, &next, Rules::one(&can_change), Rules::one(&valid_state));
+```
+
+`Rules::skip()` явно пропускает стадию. Предикат возвращает `Check::Pass`, `Warn` или `Block`. Ошибки команды блокируют стадию состояния. При отказе `event()` возвращает `None`; диагностика доступна через `reasons()` и `changes()`. Если ошибок нет, событие содержит ID и версию исходной модели, команду кандидата с новой версией и дельту VO. Это не запись в БД. Версии передаются явно в Unix-мс, не вычисляются в домене.
+
+## Сборка
+
+Нужны Linux x86-64 с AVX2, Bazelisk как `bazel` и соседняя копия upstream `../rattle` на `3237c1496bb7566637d2bacf51c67d8c984d4e56`. Собери компилятор [по инструкции upstream](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/README.md#building-from-source). Ожидаемый путь: `../rattle/rattle/build/rattle`. Из корня этой библиотеки:
+
+```sh
+bazel build --output_groups=code //seedworks:dtf_seedworks
+bazel test --test_output=all //seedworks:seedworks_test
+```
+
+Обе команды **без доказательств**. Тесты запускай в одноразовой изолированной среде. Для отдельной попытки проверки доказательств библиотеки убери `--output_groups=code`. Стандартная проверка безопасности сама по себе не доказывает бизнес-правила.
+
+[Actions](.github/workflows/rattle.yml) запускается только при push в `main` и вручную. Вместо многочасового bootstrap на одноразовый runner загружается [неофициальный бинарник](https://github.com/mquan1192/rattle-toolchain/releases/tag/rattle-3237c1496), с проверкой SHA-256 по [независимой сборке](https://github.com/oh-meh/rattle-unofficial-build#release-3237c14-1). Это допущение о доверии, не подпись разработчиков Rattle. Исходники стандартной библиотеки берутся из закреплённого upstream. Режим `proofs` — отдельная экспериментальная проверка.
