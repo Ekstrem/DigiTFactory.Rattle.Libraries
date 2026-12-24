@@ -1,0 +1,8 @@
+#![dialect(Rust)]
+use dtf_seedworks::{AggregateResult, Model, Rules, commit};
+use dtf_serialization::Scalar;
+
+pub fn missing_state(old: &Model<Scalar>, next: &Model<Scalar>) -> AggregateResult<Scalar> {
+    let command = Rules::<Scalar>::skip();
+    commit(old, next, command) // reject
+}

@@ -1,0 +1,8 @@
+#![dialect(Rust)]
+use dtf_seedworks::{AggregateResult, EventBusProducer};
+use dtf_serialization::Scalar;
+
+pub fn unchecked_local(bus: &mut dyn EventBusProducer<Scalar, ()>, result: &AggregateResult<Scalar>) {
+    let event = result.event();
+    let _ = bus.publish(event); // reject
+}

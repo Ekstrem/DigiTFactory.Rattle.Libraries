@@ -1,0 +1,7 @@
+#![dialect(Rust)]
+use dtf_seedworks::{AggregateResult, EventBusProducer};
+use dtf_serialization::Scalar;
+
+pub fn unchecked_durable(bus: &mut dyn EventBusProducer<Scalar, ()>, result: &AggregateResult<Scalar>) {
+    let _ = bus.publish_durable(result.event()); // reject
+}

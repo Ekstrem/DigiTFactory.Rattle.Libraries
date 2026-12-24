@@ -1,0 +1,52 @@
+#![dialect(Rust)]
+
+//! External consumers: a canonical result, a checked event and a typed VO serializer.
+use dtf_seedworks::{AggregateResult, Check, DomainEvent, EventBusProducer, Model, Rules, commit};
+use dtf_serialization::{Scalar, ScalarCodec, Serializer, Error};
+
+fn rule(_: &Model<Scalar>, _: &Model<Scalar>) -> Check { Check::Pass }
+
+pub fn both_stages(old: &Model<Scalar>, next: &Model<Scalar>) -> AggregateResult<Scalar> {
+    commit(old, next, Rules::one(&rule), Rules::one(&rule))
+}
+
+pub fn state_only(old: &Model<Scalar>, next: &Model<Scalar>) -> AggregateResult<Scalar> {
+    commit(old, next, Rules::skip(), Rules::one(&rule))
+}
+
+pub fn command_only(old: &Model<Scalar>, next: &Model<Scalar>) -> AggregateResult<Scalar> {
+    commit(old, next, Rules::one(&rule), Rules::skip())
+}
+
+pub fn explicit_skip(old: &Model<Scalar>, next: &Model<Scalar>) -> AggregateResult<Scalar> {
+    commit(old, next, Rules::skip(), Rules::skip())
+}
+
+pub fn captured_input(old: &Model<Scalar>, next: &Model<Scalar>, allowed: bool) -> AggregateResult<Scalar> {
+    let check = |_: &Model<Scalar>, _: &Model<Scalar>| {
+        if allowed { Check::Pass } else { Check::Block("denied".to_string()) }
+    };
+    commit(old, next, Rules::one(&check), Rules::skip())
+}
+
+pub mod unrelated {
+    pub struct AggregateResult { pub decision: bool }
+}
+
+pub fn other_constructor() -> unrelated::AggregateResult {
+    unrelated::AggregateResult { decision: true }
+}
+
+pub fn checked_publish(bus: &mut dyn EventBusProducer<Scalar, ()>, result: &AggregateResult<Scalar>) {
+    if let Some(event) = result.event() {
+        let _ = bus.publish(event);
+    }
+}
+
+pub fn typed_publish(bus: &mut dyn EventBusProducer<Scalar, ()>, event: &DomainEvent<Scalar>) {
+    let _ = bus.publish(event);
+}
+
+pub fn typed_storage(codec: &Serializer<ScalarCodec>, event: &DomainEvent<Scalar>) -> Result<String, Error> {
+    codec.serialize(event.changes())
+}

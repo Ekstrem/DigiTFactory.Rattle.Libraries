@@ -1,0 +1,87 @@
+"""Compile external clients of the real Rattle libraries, including invalid clients."""
+
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+from native import ROOT
+
+
+SRC = Path(__file__).resolve().parent / 'compile/src'
+ARITY = r'(?=.*\b4\b)(?=.*\b3\b).*argument'
+EVENT = r'expected .*DomainEvent.*, found .*Option'
+REJECT = {
+    'missing_command': ('017', ARITY),
+    'missing_state': ('017', ARITY),
+    'direct_result': ('023', r'(?=.*decision).*(?:private|not public|not visible|inaccessible)'),
+    'unchecked_publish': ('112', EVENT),
+    'unchecked_local': ('112', EVENT),
+    'unchecked_durable': ('112', EVENT),
+    'raw_changes': ('311', r'expected .*Json.*, found .*(?:BTreeMap|Values)'),
+}
+ACCEPT = {
+    'both_stages': ('017', '023'), 'state_only': ('017', '023'),
+    'command_only': ('017', '023'), 'explicit_skip': ('017', '023'),
+    'captured_input': ('017',), 'other_constructor': ('023',),
+    'typed_publish': ('112',), 'checked_publish': ('112',), 'typed_storage': ('311',),
+}
+
+
+def location(name):
+    lines = (SRC / f'{name}.rt').read_text(encoding='utf-8').splitlines()
+    marked = [n for n, line in enumerate(lines, 1) if line.endswith('// reject')]
+    if len(marked) != 1:
+        raise ValueError(f'Expected exactly one marked diagnostic line: {name}')
+    return marked[0]
+
+
+def inventory():
+    if {p.stem for p in SRC.glob('*.rt')} != set(REJECT) | {'accepted'}:
+        raise ValueError('Untracked or missing compiler probe')
+    text = (SRC / 'accepted.rt').read_text(encoding='utf-8')
+    functions = list(re.finditer(r'^pub fn (\w+)\(', text, re.M))
+    if len(functions) != len(ACCEPT) or {m[1] for m in functions} != set(ACCEPT):
+        raise ValueError('Untracked or missing positive compiler probe')
+    probes = {}
+    for m in functions:
+        line = text.count('\n', 0, m.start()) + 1
+        probes[m[1]] = (ACCEPT[m[1]], 'допуск', f'compile/src/accepted.rt#L{line}')
+    for name, (gate, _) in REJECT.items():
+        probes[name] = ((gate,), 'отказ', f'compile/src/{name}.rt#L{location(name)}')
+    return probes
+
+
+def correct_failure(name, code, output):
+    # Bazel's own ERROR lines, crashes, missing imports and unrelated type errors
+    # do not count. A diagnostic may repeat across compiler actions.
+    diagnostics = re.findall(r'^error: (.+)\n[ \t]*--> (\S+\.rt):(\d+):\d+', output, re.M)
+    expected = f'parity/compile/src/{name}.rt'
+    return (code == 1 and bool(diagnostics)
+            and len(diagnostics) == len(re.findall(r'^error:', output, re.M))
+            and all(path == expected and int(line) == location(name)
+                    and re.search(REJECT[name][1], reason)
+                    for reason, path, line in diagnostics))
+
+
+def run(bazel):
+    inventory()
+    args = [bazel, 'build', '--output_groups=code', '--color=no', '--curses=no', '--noshow_progress']
+    subprocess.run([*args, '//parity/compile:accepted'], cwd=ROOT, check=True)
+    print(f'Accepted {len(ACCEPT)} Rattle client functions', flush=True)
+    failed = []
+    for name, (gate, _) in REJECT.items():
+        build = subprocess.run([*args, f'//parity/compile:{name}'], cwd=ROOT, text=True,
+                               stderr=subprocess.STDOUT, stdout=subprocess.PIPE)
+        if not correct_failure(name, build.returncode, build.stdout):
+            print(f'Unexpected result for {name} (exit {build.returncode}):\n{build.stdout}', flush=True)
+            failed.append(name)
+        else:
+            print(f'QG-{gate}: rejected {name} at line {location(name)} as expected', flush=True)
+    if failed:
+        raise SystemExit(f'Compiler controls failed: {failed}')
+    print(f'Compiler controls OK: {len(ACCEPT)} accepted, {len(REJECT)} rejected')
+
+
+if __name__ == '__main__':
+    run(sys.argv[1] if len(sys.argv) > 1 else 'bazel')

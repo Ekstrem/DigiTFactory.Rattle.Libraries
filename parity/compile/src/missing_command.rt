@@ -1,0 +1,9 @@
+#![dialect(Rust)]
+use dtf_seedworks::{AggregateResult, Check, Model, Rules, commit};
+use dtf_serialization::Scalar;
+
+pub fn missing_command(old: &Model<Scalar>, next: &Model<Scalar>) -> AggregateResult<Scalar> {
+    let rule = |_: &Model<Scalar>, _: &Model<Scalar>| Check::Pass;
+    let state = Rules::one(&rule);
+    commit(old, next, state) // reject
+}

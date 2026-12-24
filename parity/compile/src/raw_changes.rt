@@ -1,0 +1,7 @@
+#![dialect(Rust)]
+use dtf_seedworks::DomainEvent;
+use dtf_serialization::{Scalar, json};
+
+pub fn raw_changes(event: &DomainEvent<Scalar>) {
+    let _ = json::stringify(event.changes()); // reject
+}

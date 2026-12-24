@@ -9,6 +9,7 @@ import zipfile
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from contracts import inventory as compiler_probes
 from native import ROOT, native_tests
 
 
@@ -82,10 +83,17 @@ def report(cases, gates, diagnostics):
     evidence = json.loads((HERE / 'evidence.json').read_text(encoding='utf-8'))
     mapped, partial = evidence['tests'], evidence['partial_gates']
     native = native_tests()
+    probes = compiler_probes()
     require(set(mapped) <= set(cases), f'Unknown scenarios: {set(mapped) - set(cases)}')
     require(set(partial) <= set(gates), 'Unknown QG')
 
-    def link(name):
+    def link(name, gate=None):
+        if name.startswith('compile::'):
+            key = name.split('::', 1)[1]
+            require(key in probes, f'Missing compiler probe: {name}')
+            numbers, kind, path = probes[key]
+            require(gate in numbers, f'Wrong gate for {name}: {gate}')
+            return f'[{kind} `{key}`]({path})'
         require(name in native, f'Missing Rattle test: {name}')
         return f'[`{name}`]({native[name]})'
 
@@ -101,6 +109,10 @@ def report(cases, gates, diagnostics):
         'а не тождество API. Несколько проверок могут находиться в одном тесте. '
         'Для InMemory проверяется только синхронный порядок; асинхронное завершение ещё открыто. '
         'Ошибки выражены через Result/Option вместо исключений. Проверки .NET-эталонов не засчитаны.', '',
+        f'Отдельно [компиляционные проверки](contracts.py): {len(probes)} примеров клиента. '
+        'В строках анализаторов «допуск» означает компиляцию корректного API, «отказ» — ожидаемую причину '
+        'в отмеченной строке. Это проверка конкретных ограничений типов, не перенос Roslyn один к одному. '
+        'При пропуске стадии компилятор проверяет число аргументов, но не имя пропущенной стадии.', '',
         '| Проект .NET | Случаев | Есть связь | Нет связи |', '|---|---:|---:|---:|',
     ]
     for project, total in sorted(projects.items()):
@@ -119,17 +131,27 @@ def report(cases, gates, diagnostics):
         if number in partial:
             note, *names = partial[number]
             require(len(set(names)) >= 2 and note, f'Need controls: QG-{number}')
-            status = 'Частично: ' + note + '. ' + ', '.join(map(link, names))
+            status = 'Частично: ' + note + '. ' + ', '.join(link(name, number) for name in names)
         elif number in ('604', '701'):
             what = 'сборка и наличие каждого теста в логе' if number == '604' else 'предупреждение для имён с менее чем двумя `_`'
             status = f'Частично: {what}, только для текущих библиотек. [CI](native.py), [контроли](test_native.py)'
         lines.append(f'| [QG-{number}]({UPSTREAM}/{path}#qg-{number}) {severity} | {rule} | {codes or "—"} | {status} |')
     lines.extend(['', '## Сценарии .NET → Rattle'])
     for project in sorted(projects):
-        lines.extend(['', f'### {project}', '', '| Сценарий .NET | Нативная проверка |', '|---|---|'])
+        header = 'Проверка компилятора' if project == 'Analyzers.Tests' else 'Нативная проверка'
+        lines.extend(['', f'### {project}', '', f'| Сценарий .NET | {header} |', '|---|---|'])
         for key, (owner, origin) in cases.items():
             if owner == project:
-                target = link(mapped[key]) if key in mapped else 'Открыто'
+                target = 'Открыто'
+                if key in mapped:
+                    name = mapped[key]
+                    if project == 'Analyzers.Tests':
+                        require(name.startswith('compile::'), f'Expected compiler evidence: {key}')
+                        target = link(name, key[2:5])
+                        allowed = probes[name.split('::', 1)[1]][1] == 'допуск'
+                        require(('HasNoDiagnostic' in key) == allowed, key)
+                    else:
+                        target = link(name)
                 lines.append(f'| [`{key}`]({UPSTREAM}/{origin}) | {target} |')
     return '\n'.join(lines) + '\n'
 

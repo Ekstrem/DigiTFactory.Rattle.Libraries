@@ -1,0 +1,18 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# Each negative example must fail independently, never as part of the production graph.
+[
+    rattle_library(
+        name = path[4:-3],
+        root = path,
+        srcs = [path],
+        deps = [
+            "@rattle//library/std",
+            "//seedworks:dtf_seedworks",
+            "//serialization:dtf_serialization",
+        ],
+        tags = ["manual"],
+        testonly = True,
+    )
+    for path in glob(["src/*.rt"])
+]

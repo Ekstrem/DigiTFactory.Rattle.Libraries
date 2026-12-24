@@ -1,5 +1,22 @@
 {
   "tests": {
+    "QG017_WhenCanonicalChain_HasNoDiagnostic[inline:48]": "compile::both_stages",
+    "QG017_WhenCanonicalChain_HasNoDiagnostic[inline:49]": "compile::state_only",
+    "QG017_WhenCanonicalChain_HasNoDiagnostic[inline:50]": "compile::command_only",
+    "QG017_WhenCanonicalChain_HasNoDiagnostic[inline:51]": "compile::explicit_skip",
+    "QG017_WhenInputAwareValidatorIsInstance_HasNoDiagnostic": "compile::captured_input",
+    "QG017_WhenStageGrammarIsInvalid_ReportsSpecificError[inline:62]": "compile::missing_command",
+    "QG017_WhenStageGrammarIsInvalid_ReportsSpecificError[inline:64]": "compile::missing_state",
+    "QG023_WhenCanonicalBuilderCreatesResult_HasNoDiagnostic[inline:179]": "compile::both_stages",
+    "QG023_WhenCanonicalBuilderCreatesResult_HasNoDiagnostic[inline:180]": "compile::state_only",
+    "QG023_WhenCanonicalBuilderCreatesResult_HasNoDiagnostic[inline:181]": "compile::command_only",
+    "QG023_WhenCanonicalBuilderCreatesResult_HasNoDiagnostic[inline:182]": "compile::explicit_skip",
+    "QG023_WhenSameNamedClassIsNotSeedWorksResult_HasNoDiagnostic": "compile::other_constructor",
+    "QG112_WhenStaticTypeIsPublishable_HasNoDiagnostic[inline:15]": "compile::typed_publish",
+    "QG112_WhenBaseResultIsMatchedToPublishable_HasNoDiagnostic": "compile::checked_publish",
+    "QG112_WhenNonPublishableResultEventIsPublished_ReportsDiagnostic[inline:45]": "compile::unchecked_publish",
+    "QG112_WhenBaseResultEventFlowsThroughLocal_ReportsDiagnostic": "compile::unchecked_local",
+    "QG112_WhenPublishAsyncUsesBaseResultEvent_ReportsDiagnostic": "compile::unchecked_durable",
     "AggregateOperation_WhenCommandWarningAndStateValid_ShouldReturnPublishableWarnings": "seedworks::command_warning_when_state_valid_should_be_publishable",
     "AggregateOperation_WhenCommandBlocked_ShouldSkipStateAndForbidEvent": "seedworks::all_validators_run_once_and_block_state",
     "AggregateOperation_WhenStateHasException_ShouldDominateCommandWarning": "seedworks::state_errors_dominate_warnings_without_short_circuit",
@@ -28,15 +45,16 @@
     "Registry_WhenUnknownType_ShouldThrow": "serialization::registry_when_unknown_should_reject_type"
   },
   "partial_gates": {
-    "017": ["Явные стадии и пропуск; нет диагностики грамматики или области действия", "seedworks::input_only_rule_is_not_an_event_field", "seedworks::all_validators_run_once_and_block_state"],
+    "017": ["Явные стадии и пропуск. Контроль арности, не перестановок, helper или области действия", "compile::both_stages", "compile::missing_command", "compile::missing_state", "seedworks::input_only_rule_is_not_an_event_field"],
     "018": ["Check не сочетает отказ с Success; нет анализа деклараций", "seedworks::command_warning_when_state_valid_should_be_publishable", "seedworks::state_errors_dominate_warnings_without_short_circuit"],
     "021": ["Одно событие в принятом решении, ни одного при отказе; не проверяет все сервисы", "seedworks::warnings_preserve_order_and_publish_first_reason", "seedworks::all_validators_run_once_and_block_state"],
+    "023": ["Закрытое поле решения защищает конструктор результата; не анализирует передачу через helper", "compile::command_only", "compile::other_constructor", "compile::direct_result"],
     "111": ["Синхронный порядок и отказ; нет async completion", "eventbus::durable_first_and_dual_handler_once", "eventbus::durable_failure_stops_remaining_handlers_and_projections"],
-    "112": ["Публикация через Option; нет анализа обходов в вызывающем коде", "testing::history_and_clean_rebuild_match_live_delivery", "testing::rejection_and_conflicts_do_not_mutate_either_store"],
+    "112": ["Для publish и синхронного publish_durable нужен извлечённый DomainEvent, не Option. Нет контроля unwrap и всех обходов", "compile::checked_publish", "compile::unchecked_publish", "compile::unchecked_local", "compile::unchecked_durable", "testing::rejection_and_conflicts_do_not_mutate_either_store"],
     "305": ["Повторы и устаревшие дельты в памяти; нет проверки постоянного хранилища", "testing::history_and_clean_rebuild_match_live_delivery", "testing::redelivery_when_changed_should_report_mismatch"],
     "307": ["Чистый и повторный Rebuild в памяти, не PostgreSQL", "testing::history_and_clean_rebuild_match_live_delivery", "testing::rebuild_when_different_should_report_mismatch"],
     "309": ["Три типа VO в трёх форматах; отказ при {} и потере типа. Не проверены реальные хранилища и чужие адаптеры", "serialization::create_default_should_return_json_envelope", "serialization::registry_when_codec_loses_type_should_reject_result"],
-    "311": ["Типизированный Serializer, явная регистрация и отказ при неизвестном типе; нет статической проверки обхода порта", "serialization::json_when_multiple_vos_should_preserve_types", "serialization::envelope_when_null_or_unknown_should_not_erase_delta"],
+    "311": ["Нельзя передать changes напрямую в json::stringify. Не контролирует ручную конвертацию и сторонние сериализаторы", "compile::typed_storage", "compile::raw_changes", "serialization::envelope_when_null_or_unknown_should_not_erase_delta"],
     "312": ["Раздельные версии и конфликт; нет проверки внешней БД", "seedworks::distinct_versions_and_command_source", "testing::rejection_and_conflicts_do_not_mutate_either_store"],
     "707": ["ProjectionCheck и стенд; нет анализа обязательных тестов владельца и его реальной БД", "testing::rebuild_when_equal_should_pass", "testing::rebuild_when_different_should_report_mismatch", "testing::redelivery_when_stable_should_pass", "testing::redelivery_when_changed_should_report_mismatch"]
   }

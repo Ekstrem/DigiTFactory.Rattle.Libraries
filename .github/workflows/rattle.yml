@@ -52,6 +52,7 @@ jobs:
         run: |
           python3 parity/check.py ../source-dotnet
           python3 parity/test_native.py -v
+          python3 parity/test_contracts.py -v
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: anthropics/rattle
@@ -89,6 +90,9 @@ jobs:
           ../bazel build //compat/rattle:vectors
           dotnet build -c Release compat/dotnet/Reference.csproj
           python3 compat/interop.py compat/dotnet/bin/Release/net8.0/Reference.dll bazel-bin/compat/rattle/vectors
+      - name: Check compile-pass and compile-fail clients against real Rattle diagnostics
+        working-directory: dtf
+        run: python3 parity/contracts.py ../bazel
       - name: Check proofs separately
         if: inputs.proofs
         working-directory: dtf
