@@ -1,0 +1,33 @@
+{
+  "tests": {
+    "AggregateOperation_WhenCommandWarningAndStateValid_ShouldReturnPublishableWarnings": "seedworks::command_warning_when_state_valid_should_be_publishable",
+    "AggregateOperation_WhenCommandBlocked_ShouldSkipStateAndForbidEvent": "seedworks::all_validators_run_once_and_block_state",
+    "AggregateOperation_WhenStateHasException_ShouldDominateCommandWarning": "seedworks::state_errors_dominate_warnings_without_short_circuit",
+    "AggregateOperation_WhenWithoutCommandValidation_ShouldAllowStateAssertion": "seedworks::input_only_rule_is_not_an_event_field",
+    "AggregateOperation_WhenWithoutStateAssertions_ShouldCompleteAfterCommandValidation": "seedworks::input_only_rule_is_not_an_event_field",
+    "AggregateOperation_WhenWithoutValidation_ShouldReturnExplicitPublishableSuccess": "seedworks::distinct_versions_and_command_source",
+    "AggregateOperation_WhenBuilt_ShouldEvaluateEachSpecificationOnce": "seedworks::commit_when_accepted_should_run_both_specifications_once",
+    "AggregateOperation_WhenValidatorHasImmutableInput_ShouldNotEventInput": "seedworks::commit_when_input_rejected_should_not_capture_input_or_emit",
+    "Commit_returns_all_changed_value_objects": "seedworks::commit_when_all_changed_should_include_every_key",
+    "Commit_returns_only_changed_subset": "seedworks::commit_when_subset_changed_should_omit_equal_values",
+    "Commit_returns_empty_when_nothing_changed": "seedworks::commit_when_nothing_changed_should_return_empty_delta",
+    "PublishAsync_WaitsForDurableHandler_ThenDispatchesProjection": "eventbus::durable_first_and_dual_handler_once",
+    "PublishAsync_DurableFailure_PropagatesAndSkipsProjection": "eventbus::durable_failure_stops_remaining_handlers_and_projections",
+    "PublishAsync_DurableHandlerWithObserver_DeliversOnlyOnce": "eventbus::durable_first_and_dual_handler_once",
+    "VerifyRebuildEquivalence_WhenEqual_DoesNotThrow": "testing::rebuild_when_equal_should_pass",
+    "VerifyRebuildEquivalence_WhenDiffer_Throws": "testing::rebuild_when_different_should_report_mismatch",
+    "VerifyIdempotency_WhenStable_DoesNotThrow": "testing::redelivery_when_stable_should_pass",
+    "VerifyIdempotency_WhenChanged_Throws": "testing::redelivery_when_changed_should_report_mismatch"
+  },
+  "partial_gates": {
+    "017": ["Явные стадии и пропуск; нет диагностики грамматики или области действия", "seedworks::input_only_rule_is_not_an_event_field", "seedworks::all_validators_run_once_and_block_state"],
+    "018": ["Check не сочетает отказ с Success; нет анализа деклараций", "seedworks::command_warning_when_state_valid_should_be_publishable", "seedworks::state_errors_dominate_warnings_without_short_circuit"],
+    "021": ["Одно событие в принятом решении, ни одного при отказе; не проверяет все сервисы", "seedworks::warnings_preserve_order_and_publish_first_reason", "seedworks::all_validators_run_once_and_block_state"],
+    "111": ["Синхронный порядок и отказ; нет async completion", "eventbus::durable_first_and_dual_handler_once", "eventbus::durable_failure_stops_remaining_handlers_and_projections"],
+    "112": ["Публикация через Option; нет анализа обходов в вызывающем коде", "testing::history_and_clean_rebuild_match_live_delivery", "testing::rejection_and_conflicts_do_not_mutate_either_store"],
+    "305": ["Повторы и устаревшие дельты в памяти; нет проверки постоянного хранилища", "testing::history_and_clean_rebuild_match_live_delivery", "testing::redelivery_when_changed_should_report_mismatch"],
+    "307": ["Чистый и повторный Rebuild в памяти, не PostgreSQL", "testing::history_and_clean_rebuild_match_live_delivery", "testing::rebuild_when_different_should_report_mismatch"],
+    "312": ["Раздельные версии и конфликт; нет проверки внешней БД", "seedworks::distinct_versions_and_command_source", "testing::rejection_and_conflicts_do_not_mutate_either_store"],
+    "707": ["ProjectionCheck и стенд; нет анализа обязательных тестов владельца и его реальной БД", "testing::rebuild_when_equal_should_pass", "testing::rebuild_when_different_should_report_mismatch", "testing::redelivery_when_stable_should_pass", "testing::redelivery_when_changed_should_report_mismatch"]
+  }
+}

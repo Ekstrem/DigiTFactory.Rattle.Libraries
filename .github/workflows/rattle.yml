@@ -43,6 +43,17 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          repository: Ekstrem/DigiTFactory.Libraries
+          ref: 86813b39ba50c00189b926cfbf6f0d57c764bc05
+          path: source-dotnet
+          persist-credentials: false
+      - name: Verify the source inventory and test the CI controls
+        working-directory: dtf
+        run: |
+          python3 parity/check.py ../source-dotnet
+          python3 parity/test_native.py -v
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
           repository: anthropics/rattle
           ref: 3237c1496bb7566637d2bacf51c67d8c984d4e56
           path: rattle
@@ -63,7 +74,11 @@ jobs:
         run: ../bazel build --output_groups=code $LIBRARIES
       - name: Run native Rattle tests without proofs
         working-directory: dtf
-        run: ../bazel test --keep_going --test_output=all //seedworks:seedworks_test //eventbus:eventbus_test //testing:testing_test
+        shell: bash
+        run: |
+          set -euo pipefail
+          ../bazel test --color=no --curses=no --keep_going --test_output=all //seedworks:seedworks_test //eventbus:eventbus_test //testing:testing_test 2>&1 | tee "$RUNNER_TEMP/native.log"
+          python3 parity/native.py "$RUNNER_TEMP/native.log"
       - name: Check proofs separately
         if: inputs.proofs
         working-directory: dtf

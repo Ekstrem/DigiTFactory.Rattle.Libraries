@@ -1,0 +1,147 @@
+"""Generate and verify traceability against immutable .NET sources (not test discovery)."""
+
+import argparse
+import io
+import json
+import re
+import subprocess
+import zipfile
+from collections import Counter, defaultdict
+from pathlib import Path
+
+from native import ROOT, native_tests
+
+
+REV = '86813b39ba50c00189b926cfbf6f0d57c764bc05'
+UPSTREAM = f'https://github.com/Ekstrem/DigiTFactory.Libraries/blob/{REV}'
+HERE = Path(__file__).resolve().parent
+METHOD = re.compile(r'^[ \t]*\[(Fact|Theory)\]((?:\s*\[(?:MemberData|InlineData).*\])*)'
+                    r'\s*public (?:async )?(?:void|Task) (\w+)\(', re.M)
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def inventory(repo):
+    # Never consult uncommitted changes, generated sources or stale .NET binaries.
+    data = subprocess.check_output(['git', '-C', repo, 'archive', '--format=zip', REV,
+                                    'Examples', 'Docs/qg', 'Analyzers.*'])
+    archive = zipfile.ZipFile(io.BytesIO(data))
+    cases, gates, diagnostics = {}, {}, defaultdict(list)
+    methods = Counter()
+    for path in sorted(archive.namelist()):
+        if not path.endswith(('.md', '.cs')):
+            continue
+        text = archive.read(path).decode('utf-8-sig').replace('\r\n', '\n')
+        if path.startswith('Examples/') and path.endswith('.cs'):
+            project = path.split('/')[1]
+            found = list(METHOD.finditer(text))
+            require(len(found) == len(re.findall(r'^\s*\[(?:Fact|Theory)\b', text, re.M)), path)
+            for match in found:
+                kind, rows, method = match.groups()
+                methods[kind] += 1
+                line = text.count('\n', 0, match.start(3)) + 1
+                # Inline cases have a stable source line at the pinned revision.
+                first = text.count('\n', 0, match.start(2)) + 1
+                params = [('', line)] if kind == 'Fact' else [
+                    (f'inline:{n}', n) for n, row in enumerate(rows.splitlines(), first)
+                    if row.strip().startswith('[InlineData(')]
+                if '[MemberData' in rows:
+                    require('MemberData(nameof(Formats))' in rows and not params, path)
+                    params = [(name, line) for name in re.findall(
+                        r'new object\[\] \{ ValueObjectSerializationFormat\.(\w+) \}', text)]
+                require(params, f'Unsupported theory: {method}')
+                for param, origin in params:
+                    key = f'{method}[{param}]' if param else method
+                    require(key not in cases, f'Duplicate scenario: {key}')
+                    cases[key] = (project, f'{path}#L{origin}')
+        elif path.startswith('Docs/qg/0') and path.endswith('.md'):
+            for row in text.splitlines():
+                if not row.startswith('| <a id="qg-'):
+                    continue
+                _, anchor, rule, _, severity, _, _, _ = re.split(r'(?<!\\)\|', row)
+                number = re.fullmatch(r'<a id="qg-(\d{3})"></a>QG-\1', anchor.strip())[1]
+                require(number not in gates, f'Duplicate QG-{number}')
+                gates[number] = (path, rule.strip(), severity.strip())
+        elif path.startswith('Analyzers.') and '[DiagnosticAnalyzer(' in text:
+            ids = re.findall(r'const string DiagnosticId\w* = "(QG\d{3}\w*)";', text)
+            require(ids and len(ids) == text.count('RuleDescriptor.Create('), path)
+            for code in ids:
+                diagnostics[code[2:5]].append((code, path))
+
+    require(methods == {'Fact': 103, 'Theory': 14} and len(cases) == 152, methods)
+    require(Counter(p for p, _ in cases.values())['Analyzers.Tests'] == 105, 'Analyzer cases')
+    require(len(gates) == 102 and set(diagnostics) <= set(gates), 'QG baseline mismatch')
+    require(len(diagnostics) == 58 and sum(map(len, diagnostics.values())) == 59, 'Diagnostic IDs')
+    return cases, gates, diagnostics
+
+
+def report(cases, gates, diagnostics):
+    evidence = json.loads((HERE / 'evidence.json').read_text(encoding='utf-8'))
+    mapped, partial = evidence['tests'], evidence['partial_gates']
+    native = native_tests()
+    require(set(mapped) <= set(cases), f'Unknown scenarios: {set(mapped) - set(cases)}')
+    require(set(partial) <= set(gates), 'Unknown QG')
+
+    def link(name):
+        require(name in native, f'Missing Rattle test: {name}')
+        return f'[`{name}`]({native[name]})'
+
+    projects = Counter(p for p, _ in cases.values())
+    links = Counter(cases[key][0] for key in mapped)
+    lines = [
+        '# Покрытие исходных сценариев и Quality Gates', '',
+        f'Срез [DigiTFactory.Libraries]({UPSTREAM}/Docs/qg/README.md) `{REV[:7]}`. '
+        'Счёт по исходникам, не отчёт о запуске .NET. 103 Fact и 14 Theory '
+        '(43 InlineData и 2 × 3 Formats). Для InlineData указан номер исходной строки.', '',
+        f'**{len(mapped)} из {len(cases)} сценариев имеют связь с Rattle.** '
+        f'Нативных тестов в библиотеке: {len(native)}. Связь фиксирует проверяемое поведение, '
+        'а не тождество API. Несколько проверок могут находиться в одном тесте. '
+        'Для InMemory проверяется только синхронный порядок; асинхронное завершение ещё открыто. '
+        'Ошибки выражены через Result/Option вместо исключений. Проверки .NET-эталонов не засчитаны.', '',
+        '| Проект .NET | Случаев | Есть связь | Нет связи |', '|---|---:|---:|---:|',
+    ]
+    for project, total in sorted(projects.items()):
+        lines.append(f'| {project} | {total} | {links[project]} | {total - links[project]} |')
+    lines.extend(['', '## Quality Gates', '',
+        '102 правила из таблиц, не диапазонов номеров. 58 правил имеют 59 диагностик Roslyn, '
+        'включая QG210W. Прочерк в колонке Roslyn не исключает других проверок .NET. '
+        'В таблице сохранены требования исходной платформы, а не указания применять C# или старые маршруты к Rattle. '
+        'Для новых HTTP-контрактов учитывать ADR-008.', '',
+        'Для каждой строки нужны область действия, исполняемая проверка и контроль её отказа. '
+        'Частичное покрытие не заменяет анализатора. «Открыто» означает, что соответствие ещё не подтверждено.', '',
+        '| ID | Требование .NET | Roslyn | Rattle |', '|---|---|---|---|'])
+    for number, (path, rule, severity) in sorted(gates.items()):
+        codes = ' / '.join(f'[{code}]({UPSTREAM}/{source})' for code, source in diagnostics.get(number, []))
+        status = 'Открыто'
+        if number in partial:
+            note, *names = partial[number]
+            require(len(set(names)) >= 2 and note, f'Need controls: QG-{number}')
+            status = 'Частично: ' + note + '. ' + ', '.join(map(link, names))
+        elif number in ('604', '701'):
+            what = 'сборка и наличие каждого теста в логе' if number == '604' else 'предупреждение для имён с менее чем двумя `_`'
+            status = f'Частично: {what}, только для текущих библиотек. [CI](native.py), [контроли](test_native.py)'
+        lines.append(f'| [QG-{number}]({UPSTREAM}/{path}#qg-{number}) {severity} | {rule} | {codes or "—"} | {status} |')
+    lines.extend(['', '## Сценарии .NET → Rattle'])
+    for project in sorted(projects):
+        lines.extend(['', f'### {project}', '', '| Сценарий .NET | Нативная проверка |', '|---|---|'])
+        for key, (owner, origin) in cases.items():
+            if owner == project:
+                target = link(mapped[key]) if key in mapped else 'Открыто'
+                lines.append(f'| [`{key}`]({UPSTREAM}/{origin}) | {target} |')
+    return '\n'.join(lines) + '\n'
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('source', type=Path, nargs='?', default=ROOT.parent / 'DigiTFactory.Libraries')
+    parser.add_argument('--write', action='store_true', help='Regenerate the reviewed Markdown snapshot')
+    args = parser.parse_args()
+    output = HERE / 'README.md'
+    content = report(*inventory(args.source))
+    if args.write:
+        output.write_bytes(content.encode('utf-8'))
+    require(output.read_text(encoding='utf-8') == content, 'Stale parity matrix; review and run --write')
+    print('Inventory OK: 152 cases / 102 QGs / 59 diagnostic IDs. This is not a parity verdict.')
