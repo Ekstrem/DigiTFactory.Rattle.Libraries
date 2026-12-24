@@ -1,0 +1,11 @@
+{
+  "JsonEnvelope/empty": "[]",
+  "JsonEnvelope/mixed": "[{\u0022key\u0022:\u0022Name\u0022,\u0022type\u0022:\u0022str\u0022,\u0022payload\u0022:{\u0022value\u0022:\u0022hello\u0022}},{\u0022key\u0022:\u0022Count\u0022,\u0022type\u0022:\u0022int\u0022,\u0022payload\u0022:{\u0022value\u0022:7}},{\u0022key\u0022:\u0022Flag\u0022,\u0022type\u0022:\u0022bool\u0022,\u0022payload\u0022:{\u0022value\u0022:true}}]",
+  "JsonEnvelope/unicode": "[{\u0022key\u0022:\u0022Name\u0022,\u0022type\u0022:\u0022str\u0022,\u0022payload\u0022:{\u0022value\u0022:\u0022\\u041F\\u0440\\u0438\\u0432\\u0435\\u0442 \\u0022\\u03B1\\u0022\\n\\uD83E\\uDD80\u0022}},{\u0022key\u0022:\u0022Count\u0022,\u0022type\u0022:\u0022int\u0022,\u0022payload\u0022:{\u0022value\u0022:-42}},{\u0022key\u0022:\u0022Flag\u0022,\u0022type\u0022:\u0022bool\u0022,\u0022payload\u0022:{\u0022value\u0022:false}}]",
+  "MessagePack/empty": "kA==",
+  "MessagePack/mixed": "k5SkTmFtZQGjc3RyxA2BpVZhbHVlpWhlbGxvlKVDb3VudAGjaW50xAiBpVZhbHVlB5SkRmxhZwGkYm9vbMQIgaVWYWx1ZcM=",
+  "MessagePack/unicode": "k5SkTmFtZQGjc3RyxB6BpVZhbHVlttCf0YDQuNCy0LXRgiAizrEiCvCfpoCUpUNvdW50AaNpbnTECYGlVmFsdWXQ1pSkRmxhZwGkYm9vbMQIgaVWYWx1ZcI=",
+  "Protobuf/empty": "",
+  "Protobuf/mixed": "ChYKBE5hbWUQARoDc3RyIgcKBWhlbGxvChIKBUNvdW50EAEaA2ludCICCAcKEgoERmxhZxABGgRib29sIgIIAQ==",
+  "Protobuf/unicode": "CicKBE5hbWUQARoDc3RyIhgKFtCf0YDQuNCy0LXRgiAizrEiCvCfpoAKGwoFQ291bnQQARoDaW50IgsI1v//////////AQoSCgRGbGFnEAEaBGJvb2wiAggA"
+}

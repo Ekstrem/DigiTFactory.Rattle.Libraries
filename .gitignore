@@ -1,3 +1,5 @@
 /bazel-*
 /.tools/
+/compat/dotnet/bin/
+/compat/dotnet/obj/
 __pycache__/

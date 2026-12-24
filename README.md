@@ -25,6 +25,18 @@ let result = commit(&old, &next, Rules::one(&can_change), Rules::one(&valid_stat
 
 Журнал требует начальную версию 0 и строго возрастающие отметки внутри ID. `at` включает указанную версию. `View` пропускает повторы и устаревшие дельты; если не хватает предшественника, возвращает `ProjectionGap`, а не применяет неполное состояние. Для чистого Rebuild создай новый `View` с тем же проектором. Тестовый журнал теряется при завершении процесса.
 
+## Эталон сериализации .NET
+
+`compat/dotnet` — только тестовый инструмент: он использует опубликованный [SeedWorks 1.0.0](https://www.nuget.org/packages/DigiTFactory.Libraries.SeedWorks/1.0.0) через `netstandard2.1` на .NET 8. Это не зависимость библиотеки Rattle. Генератор, в отличие от пробника сигнатур, вызывает реальный сериализатор и проверяет восстановленные типы и значения. [Эталоны](compat/dotnet-vectors.json) покрывают пустой словарь, три разных VO и Unicode с отрицательным числом и `false` для JSON-envelope, MessagePack и Protobuf.
+
+```sh
+dotnet build -c Release compat/dotnet/Reference.csproj
+dotnet compat/dotnet/bin/Release/net8.0/Reference.dll
+dotnet compat/dotnet/bin/Release/net8.0/Reference.dll compat/dotnet-vectors.json
+```
+
+Без аргументов программа выводит словарь эталонов. С путём к такому словарю проверяет семантику каждой записи через .NET, независимо от порядка ключей. Для обратной проверки нужно передать результат **кодека Rattle**, а не эталонный файл. Пока этот шаг не выполнен, проверен только источник формата.
+
 ## Сборка
 
 Нужны Linux x86-64 с AVX2, Bazelisk как `bazel` и соседняя копия upstream `../rattle` на `3237c1496bb7566637d2bacf51c67d8c984d4e56`. Собери компилятор [по инструкции upstream](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/README.md#building-from-source). Ожидаемый путь: `../rattle/rattle/build/rattle`. Из корня этой библиотеки:
