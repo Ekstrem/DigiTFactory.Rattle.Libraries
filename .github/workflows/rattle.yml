@@ -134,7 +134,7 @@ jobs:
         run: |
           echo '::warning::CrossCutting uses direct Fact invocation. Standard VSTest timeout callback failed at line 53 (runs 51669493082 and 51670114739).'
           python3 compat/crosscutting/verify.py ../source-dotnet
-      - name: Verify the original Roslyn code-shape tests and all six InlineData variants
+      - name: Verify all 105 original Roslyn cases including each InlineData variant
         working-directory: dtf
         run: python3 compat/analyzers/verify.py ../source-dotnet
       - name: Check proofs separately

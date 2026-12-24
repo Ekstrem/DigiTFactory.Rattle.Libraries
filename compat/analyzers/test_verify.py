@@ -22,10 +22,28 @@ def trx(names=verify.TESTS):
 
 
 def verify_run(run):
-    verify.check_trx(BytesIO(ET.tostring(run)))
+    verify.check_trx(BytesIO(ET.tostring(run)), verify.TESTS)
 
 
 class AnalyzerControls(unittest.TestCase):
+    def test_display_format_is_exact_for_long_text_and_bools(self):
+        self.assertEqual(verify.display('a' * 50), '"' + 'a' * 50 + '"')
+        self.assertEqual(verify.display('a' * 49 + '"'), '"' + 'a' * 49 + '\\"···')
+        self.assertEqual(verify.display('x.GetProperty("Event")'), '"x.GetProperty(\\"Event\\")"')
+        for value in (1, None, 'a\nb', '🦀'):
+            with self.assertRaises(ValueError):
+                verify.display(value)
+        code = '[InlineData("тест, строка", false)]\npublic async Task Run(\n string text, bool flag) {}'
+        self.assertEqual(verify.arguments(code, 1, 'Run'), '(text: "тест, строка", flag: False)')
+        for source in (code.replace('false', '1'), code.replace('false', '"true"'),
+                       code.replace(', false', ''), code.replace('Run(', 'Other(')):
+            with self.assertRaises(ValueError):
+                verify.arguments(source, 1, 'Run')
+
+    def test_valid_twenty_cases_are_not_a_full_run(self):
+        with self.assertRaisesRegex(ValueError, 'Missing'):
+            verify.check_trx(BytesIO(ET.tostring(trx())), verify.TESTS + ('another.Test',))
+
     def test_exact_inventory_in_any_order(self):
         self.assertEqual(len(set(verify.TESTS)), 20)
         self.assertEqual(len(verify.FACTS), 14)
@@ -101,7 +119,8 @@ class AnalyzerControls(unittest.TestCase):
                 verify.main(Path('source-dotnet'))
             command.assert_not_called()
 
-    def test_build_and_test_failures_or_timeouts_are_never_retried(self):
+    @patch.object(verify, 'all_cases', return_value=verify.TESTS)
+    def test_build_and_test_failures_or_timeouts_are_never_retried(self, _inventory):
         for phase in ('build', 'test'):
             for failure in (subprocess.TimeoutExpired('dotnet', 180), subprocess.CalledProcessError(1, 'dotnet')):
                 calls = [failure] if phase == 'build' else [None, failure]
@@ -113,7 +132,8 @@ class AnalyzerControls(unittest.TestCase):
                     self.assertEqual(run.call_count, len(calls))
                     output.assert_not_called()
 
-    def test_only_the_requested_class_and_a_fresh_complete_report_can_pass(self):
+    @patch.object(verify, 'all_cases', return_value=verify.TESTS)
+    def test_unfiltered_project_requires_a_fresh_complete_report(self, _inventory):
         def execute(args, check, timeout):
             self.assertTrue(check)
             self.assertGreater(timeout, 0)
@@ -121,7 +141,7 @@ class AnalyzerControls(unittest.TestCase):
                 self.assertIn('-p:WarningsAsErrors=NU1603', args)
                 return
             self.assertEqual(args[:2], ['dotnet', 'test'])
-            self.assertEqual(args[args.index('--filter') + 1], f'FullyQualifiedName~{verify.SUITE}.')
+            self.assertNotIn('--filter', args)
             output = Path(args[args.index('--results-directory') + 1]) / 'original.trx'
             self.assertFalse(output.exists())
             if mode != 'absent':

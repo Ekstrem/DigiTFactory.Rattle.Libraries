@@ -38,11 +38,19 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def inventory(repo):
+def source_archive(repo):
     # Never consult uncommitted changes, generated sources or stale .NET binaries.
     data = subprocess.check_output(['git', '-C', repo, 'archive', '--format=zip', REV,
-                                    'Examples', 'Docs/qg', 'Analyzers.*'])
-    archive = zipfile.ZipFile(io.BytesIO(data))
+                                    'Examples', 'Docs/qg', 'Analyzers.*'], timeout=60)
+    return zipfile.ZipFile(io.BytesIO(data))
+
+
+def inventory(repo):
+    with source_archive(repo) as archive:
+        return archived_inventory(archive)
+
+
+def archived_inventory(archive):
     cases, gates, diagnostics = {}, {}, defaultdict(list)
     methods = Counter()
     for path in sorted(archive.namelist()):
@@ -165,7 +173,8 @@ def report(cases, gates, diagnostics):
         'WithoutValidation после регистрации спецификаций в исходном API не имеет прямого аналога и не засчитана.', '',
         '[CodeShape](shape/__init__.py): 11 случаев QG-615 и 9 случаев QG-616. Сопоставляются '
         'форма типа и файла, а не семантика class/record в CLR. Вместо partial проверяется отдельный файл impl, '
-        'вместо прямого ToList — collect в Vec. [Оригинальные xUnit](../compat/analyzers/verify.py) запускаются отдельно. '
+        'вместо прямого ToList — collect в Vec. [Все 105 исходных случаев анализаторов](../compat/analyzers/verify.py) '
+        'запускаются отдельно. Сверка TRX не считается переносом на Rattle. '
         'Ещё семь клиентов QG-602/603 не увеличивают число перенесённых xUnit.', '',
         '| Проект .NET | Случаев | Есть связь | Нет связи |', '|---|---:|---:|---:|',
     ]
