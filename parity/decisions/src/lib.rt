@@ -1,0 +1,172 @@
+#![dialect(Rust)]
+
+use dtf_seedworks::{AggregateOperation, AggregateResult, Check, DecisionRef, DomainEvent,
+    EventBusProducer, Model, ResultNotifier, ResultObservers, StateChecks};
+use dtf_serialization::Scalar;
+
+fn command(_: &Model<Scalar>, _: &Model<Scalar>) -> Check { Check::Pass }
+fn state(_: &Model<Scalar>, _: &Model<Scalar>) -> Check { Check::Block("invalid".to_string()) }
+
+pub fn staged_both(old: &Model<Scalar>, next: &Model<Scalar>) -> AggregateResult<Scalar> {
+    AggregateOperation::commit(old, next)
+        .validate_command(&command)
+        .validate_state(&state)
+        .finish()
+}
+
+pub fn staged_command(old: &Model<Scalar>, next: &Model<Scalar>) -> AggregateResult<Scalar> {
+    AggregateOperation::commit(old, next).validate_command(&command).without_state_assertions()
+}
+
+pub fn staged_state(old: &Model<Scalar>, next: &Model<Scalar>) -> AggregateResult<Scalar> {
+    AggregateOperation::commit(old, next).without_command_validation().validate_state(&state).finish()
+}
+
+pub fn staged_skip(old: &Model<Scalar>, next: &Model<Scalar>) -> AggregateResult<Scalar> {
+    AggregateOperation::commit(old, next).without_validation()
+}
+
+pub fn chained_duplicate(old: &Model<Scalar>, next: &Model<Scalar>) -> AggregateResult<Scalar> {
+    AggregateOperation::commit(old, next)
+        .validate_command(&command).validate_command(&command).without_state_assertions()
+}
+
+pub trait ProbeAggregate {
+    fn handle(&mut self, old: &Model<Scalar>, next: &Model<Scalar>) -> AggregateResult<Scalar>;
+}
+
+pub struct Actual;
+impl ProbeAggregate for Actual {
+    fn handle(&mut self, old: &Model<Scalar>, next: &Model<Scalar>) -> AggregateResult<Scalar> {
+        AggregateOperation::commit(old, next).validate_command(&command).validate_state(&state).finish()
+    }
+}
+
+pub struct Notifier<'a> { pub inner: Actual, pub results: ResultObservers<'a, Scalar> }
+impl<'a> ResultNotifier<'a, Scalar> for Notifier<'a> {
+    fn observers(&mut self) -> &mut ResultObservers<'a, Scalar> { &mut self.results }
+}
+impl<'a> ProbeAggregate for Notifier<'a> {
+    fn handle(&mut self, old: &Model<Scalar>, next: &Model<Scalar>) -> AggregateResult<Scalar> {
+        let result = self.inner.handle(old, next);
+        self.observers().observe(result)
+    }
+}
+
+pub mod missing_port {
+    use super::ProbeAggregate;
+    use dtf_seedworks::{AggregateOperation, AggregateResult, Model};
+    use dtf_serialization::Scalar;
+    pub struct Notifier;
+    impl ProbeAggregate for Notifier {
+        fn handle(&mut self, old: &Model<Scalar>, next: &Model<Scalar>) -> AggregateResult<Scalar> {
+            AggregateOperation::commit(old, next).without_validation()
+        }
+    }
+}
+
+pub mod missing_aggregate {
+    use dtf_seedworks::{ResultNotifier, ResultObservers};
+    use dtf_serialization::Scalar;
+    pub struct Notifier<'a>(pub ResultObservers<'a, Scalar>);
+    impl<'a> ResultNotifier<'a, Scalar> for Notifier<'a> {
+        fn observers(&mut self) -> &mut ResultObservers<'a, Scalar> { &mut self.0 }
+    }
+}
+
+fn finish_helper(builder: StateChecks<'_, Scalar>) -> AggregateResult<Scalar> {
+    builder.finish()
+}
+
+pub struct Hidden;
+impl ProbeAggregate for Hidden {
+    fn handle(&mut self, old: &Model<Scalar>, next: &Model<Scalar>) -> AggregateResult<Scalar> {
+        finish_helper(AggregateOperation::commit(old, next).validate_command(&command).validate_state(&state))
+    }
+}
+
+pub struct Existing(pub Option<AggregateResult<Scalar>>);
+impl ProbeAggregate for Existing {
+    fn handle(&mut self, _: &Model<Scalar>, _: &Model<Scalar>) -> AggregateResult<Scalar> {
+        self.0.take().expect("existing result")
+    }
+}
+
+mod fake {
+    use dtf_seedworks::{AggregateResult, Model, Rules, commit};
+    use dtf_serialization::Scalar;
+    pub struct AggregateOperation;
+    impl AggregateOperation {
+        pub fn commit(old: &Model<Scalar>, next: &Model<Scalar>) -> AggregateResult<Scalar> {
+            commit(old, next, Rules::skip(), Rules::skip())
+        }
+    }
+}
+
+pub struct Lookalike;
+impl ProbeAggregate for Lookalike {
+    fn handle(&mut self, old: &Model<Scalar>, next: &Model<Scalar>) -> AggregateResult<Scalar> {
+        fake::AggregateOperation::commit(old, next)
+    }
+}
+
+pub struct ResultHelper;
+impl ResultHelper {
+    pub fn from_existing(result: AggregateResult<Scalar>) -> AggregateResult<Scalar> {
+        result
+    }
+}
+
+pub fn publish_success(bus: &mut dyn EventBusProducer<Scalar, ()>, result: &AggregateResult<Scalar>) {
+    if let DecisionRef::Success(event) = result.decision() {
+        let _ = bus.publish(event);
+    }
+}
+
+pub fn publish_warning(bus: &mut dyn EventBusProducer<Scalar, ()>, result: &AggregateResult<Scalar>) {
+    if let DecisionRef::WithWarnings(event) = result.decision() {
+        let _ = bus.publish(event);
+    }
+}
+
+pub fn force_event(bus: &mut dyn EventBusProducer<Scalar, ()>, result: &AggregateResult<Scalar>) {
+    let _ = bus.publish(result.event().unwrap());
+}
+
+pub fn force_local(bus: &mut dyn EventBusProducer<Scalar, ()>, result: &AggregateResult<Scalar>) {
+    let publishable = result.event().expect("accepted");
+    let _ = bus.publish(publishable);
+}
+
+pub fn force_optional(bus: &mut dyn EventBusProducer<Scalar, ()>, result: &AggregateResult<Scalar>) {
+    let publishable = result.event();
+    let _ = bus.publish(publishable.unwrap());
+}
+
+pub fn indirect_type(bus: &mut dyn EventBusProducer<Scalar, ()>, result: &AggregateResult<Scalar>, name: &str) {
+    let property = match name { "Event" => AggregateResult::<Scalar>::event, _ => return };
+    let _ = bus.publish(property(result).unwrap());
+}
+
+pub fn indirect_instance(bus: &mut dyn EventBusProducer<Scalar, ()>, result: &AggregateResult<Scalar>, name: &str) {
+    let property = match name { "Event" => || result.event(), _ => return };
+    let _ = bus.publish(property().expect("accepted"));
+}
+
+pub fn force_durable(bus: &mut dyn EventBusProducer<Scalar, ()>, old: &Model<Scalar>, next: &Model<Scalar>) {
+    let result = AggregateOperation::commit(old, next).without_command_validation().validate_state(&state).finish();
+    let _ = bus.publish_durable(result.event().unwrap());
+}
+
+pub fn unrelated_event(bus: &mut dyn EventBusProducer<Scalar, ()>, source: &DomainEvent<Scalar>) {
+    let independent = source.clone();
+    let _ = bus.publish(&independent);
+}
+
+pub struct OtherBus;
+impl OtherBus {
+    pub fn publish(&self, _: Option<&DomainEvent<Scalar>>) {}
+}
+pub fn lookalike_bus(bus: &OtherBus, result: &AggregateResult<Scalar>) {
+    bus.publish(result.event());
+}

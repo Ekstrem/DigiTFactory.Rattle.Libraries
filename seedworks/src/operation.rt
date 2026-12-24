@@ -103,7 +103,23 @@ pub struct AggregateResult<V> {
     decision: Decision<V>,
 }
 
+/// A borrowed view, never an input to storage, a queue or a bus. Only the two
+/// accepted arms carry the actual event. A rejection carries reasons instead.
+pub enum DecisionRef<'a, V> {
+    Success(&'a DomainEvent<V>),
+    WithWarnings(&'a DomainEvent<V>),
+    Exception(&'a [String]),
+}
+
 impl<V> AggregateResult<V> {
+    pub fn decision(&self) -> DecisionRef<'_, V> {
+        match &self.decision {
+            Decision::Accepted(event) if event.warnings.is_empty() => DecisionRef::Success(event),
+            Decision::Accepted(event) => DecisionRef::WithWarnings(event),
+            Decision::Rejected(_, reasons) => DecisionRef::Exception(reasons.as_slice()),
+        }
+    }
+
     pub fn before(&self) -> &Model<V> { &self.before }
     /// May have been rejected. Never use as a substitute for a persisted model.
     pub fn candidate(&self) -> &Model<V> { &self.candidate }

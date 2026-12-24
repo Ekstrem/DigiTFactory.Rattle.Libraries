@@ -9,16 +9,17 @@
 ```sh
 python -m pip install --only-binary=:all: --require-hashes -r analyzers/requirements.txt
 python -m analyzers --suite domain --require-operations parity/compile/src/accepted.rt
+python -m analyzers --suite services parity/compile/src/accepted.rt
 python -m analyzers --suite crosscutting parity/shape/src/companion
 python -m analyzers.structure parity/identity/BC-Journal
 python -m analyzers --require-context --require-operations parity/identity/BC-Journal/src/Journal.Domain
 python -m analyzers --require-controller parity/identity/BC-Journal/src/Journal.Api
 python -m analyzers parity/identity/BC-Journal/src
 python -m analyzers.testing --require-owner --json parity/identity/BC-Journal/src/Journal.IntegrationTests
-python -m unittest -v analyzers.test_domain analyzers.test_crosscutting analyzers.test_materialization analyzers.test_identity analyzers.test_structure analyzers.test_testing analyzers.test_suites
+python -m unittest -v analyzers.test_domain analyzers.test_crosscutting analyzers.test_materialization analyzers.test_identity analyzers.test_structure analyzers.test_testing analyzers.test_suites analyzers.test_construction analyzers.test_publication
 ```
 
-Для сервиса передай свои файлы или каталоги. Без `--suite` (или `--suite all`) действуют `domain`, `crosscutting`, `identity`. Структура — отдельная команда. Проверяй состав домена и API по отдельности: иначе пример из тестов может заполнить пробел в продуктовом слое. Каталог обходится рекурсивно, включая тесты. В тестах самой платформы есть намеренные нарушения. Компилируй клиент независимо. `--json` сохраняет в stdout по каждому файлу списки `operations`, `diagnostics` и `gaps`, при наличии — `excluded`, `contexts`, `descriptions`, `controllers`. Строки и столбцы считаются от единицы, столбцы — в байтах UTF-8. Коды выхода:
+Для сервиса передай свои файлы или каталоги. Без `--suite` (или `--suite all`) действуют `domain`, `services`, `crosscutting`, `identity`. Структура — отдельная команда. Проверяй состав домена и API по отдельности: иначе пример из тестов может заполнить пробел в продуктовом слое. Каталог обходится рекурсивно, включая тесты. В тестах самой платформы есть намеренные нарушения. Компилируй клиент независимо. `--json` сохраняет в stdout по каждому файлу списки `operations`, `diagnostics` и `gaps`, при наличии — `excluded`, `contexts`, `descriptions`, `controllers`. Строки и столбцы считаются от единицы, столбцы — в байтах UTF-8. Коды выхода:
 
 * `0` — на распознанном подмножестве нет нарушений;
 * `1` — ошибка QG, включая идентификатор, место, причину и ссылку на норму;
@@ -47,12 +48,21 @@ python -m unittest -v analyzers.test_domain analyzers.test_crosscutting analyzer
 
 `--json` возвращает имя проекта, `owner`, `api`, `rebuild`, `redelivery` и `diagnostics` на весь проект, без фиктивной строки. Учитываются локальные импорты, `use … as …`, `dtf_testing::*`. Не учитываются помеченные как сгенерированные файлы, вызовы внутри макросов, межфайловые реэкспорты и произвольная диспетчеризация. Условная компиляция и достижимость не моделируются. Требуй отдельно `bazel test` и точное подтверждение каждого сценария в логе.
 
-## Спецификации (`--suite domain`)
+## Построение и спецификации (`--suite domain`)
 
+* **QG-017** — прямой возврат из `impl *Aggregate` или публичной свободной функции домена (`--suite domain`, проект с суффиксом `.Domain` или каталог `src/X.Domain`). [Проверяются](construction.py) явный `return`, конечное выражение, ветви `if`/`match`. В цепочке `AggregateOperation::commit` один непрерывный путь до терминатора; пропуск не отменяет проверок. Плоский `commit` допустим, но перестановка двух параметров `Rules` неразличима. Частично собранные цепочки и вынесенный в helper терминатор не допускаются даже при корректных типах.
+* **QG-023** — создание литерала `AggregateResult`, попытка реализовать этот тип как trait, возврат уже готового решения без прямой операции. Проверяются явные возвращаемые типы по значению, а не `&AggregateResult` и произвольные контейнеры. Для декоратора с `impl *Aggregate` и `impl ResultNotifier` допускается только узнаваемая передача `let result = self.inner.handle(...); self.observers().observe(result)` с тем же именем метода, а не любое действие в типе с именем `Notifier`. Не доказывает тождество аргументов и фактическую реализацию порта.
 * **QG-024** — прямое использование ввода-вывода, сетевых, инфраструктурных и разделяемых изменяемых зависимостей из [списка](domain.py), статическое состояние, захват внешних параметров и простых локальных переменных. Для command допускается неизменяемая привязка с явным типом VO, если в файле найден `impl dtf_seedworks::ValueObject` или указан библиотечный `dtf_serialization::Scalar`. Если этого свидетельства нет, вход отклоняется как неподтверждённый. Для state захваты входов запрещены. На один предикат формируется одна ошибка с отсортированными причинами. Вместо инъекции EF в тесте .NET здесь проверяется захват `ReadRepository`.
-* **QG-025** — матрица `операция → command / state / пропуски`. Сравниваются объявления, а не тексты тел и не имена из разных модулей. Для каждого дубликата в одной стадии одна ошибка на втором вхождении; тот же предикат в другой стадии разрешён. Два `Rules::skip()` отмечаются в матрице также как `WithoutValidation`. В Rattle нет терминального вызова `WithoutValidation` после добавления правил. Такой некорректный пример .NET оставлен открытым. Как и [исходный анализатор](https://github.com/Ekstrem/DigiTFactory.Libraries/blob/86813b39ba50c00189b926cfbf6f0d57c764bc05/Analyzers.Domain/AggregateOperationSpecificationAnalyzer.cs), не выдаём предупреждение о якобы неиспользуемом публичном правиле по одному файлу.
+* **QG-025** — матрица `операция → command / state / пропуски`. Сравниваются объявления, а не тексты тел и не имена из разных модулей. Для каждого дубликата в одной стадии одна ошибка на втором вхождении; тот же предикат в другой стадии разрешён. Два `Rules::skip()` отмечаются в матрице также как `WithoutValidation`. При [попытке отбросить повторённую проверку](../parity/compile/src/duplicate_and_discard.rt) сохраняются оба вхождения и `WithoutValidation`, выдаются QG017 и QG025. Компилятор отдельно отклоняет недоступный метод. Как и [исходный анализатор](https://github.com/Ekstrem/DigiTFactory.Libraries/blob/86813b39ba50c00189b926cfbf6f0d57c764bc05/Analyzers.Domain/AggregateOperationSpecificationAnalyzer.cs), не выдаём предупреждение о якобы неиспользуемом публичном правиле по одному файлу.
 
 Проверяемое подмножество: прямые пути и обычные импорты с алиасами, `Rules::one(&predicate).and(&other)` либо `Rules::skip()`, простые неизменяемые локальные привязки, именованные функции и замыкания в том же файле. Сопоставление имён локальное. Не поддерживаются общая семантика типов, произвольные реэкспорты, разделение по файлам, разворачивание макросов, все варианты затенения и деструктуризации, динамический выбор или транзитивный вызов предикатов. Допускаются пропуски и ложные срабатывания. Сверяй состав матрицы с методами агрегата, а не только код выхода. Для неиспользуемых спецификаций нужен отдельный анализ достижимости.
+
+## Уведомления и шина (`--suite services`)
+
+* **QG-103** — у `struct Notifier` в том же файле требуются реализации trait с суффиксом `Aggregate` и `dtf_seedworks::ResultNotifier`. Проверяется наличие, не состав подписчиков. Имя без одного из портов — ошибка, а сам факт наличия портов не отменяет QG-023.
+* **QG-112** — [анализатор](publication.py) отмечает аргумент `publish` или `publish_durable` у распознанного `EventBusProducer` или `InMemoryBus`, если событие принудительно извлечено через `unwrap`, `expect`, запасное значение и т. п. Учтены короткие локальные цепочки, алиасы, прямые ограничения generic, UFCS, геттер через ссылку на метод или замыкание. Для выбора по имени моделируется одна ветвь `match`, остальные немедленно возвращают управление. Не моделируются произвольная рефлексия, скрытые за вызовами связи, переменные после присваивания и весь граф типов. Непосредственную передачу `Option`, причин отказа и ручную сборку события отвергает компилятор. Используй `if let Some(event) = result.event()` или ветви `DecisionRef`. Не публикуй отказ даже при непустой дельте.
+
+В `services` заголовок сгенерированного файла действует как в `crosscutting`. [Проверка](test_construction.py) ожидает девять доменных и восемь сервисных ошибок на 24 [компилируемых клиентах](../parity/decisions/src/lib.rt) (`//parity/decisions:decision_clients`). Ещё десять примеров независимо проверяются анализатором **и** как `compile-fail`.
 
 ## Сквозные правила (`--suite crosscutting`)
 

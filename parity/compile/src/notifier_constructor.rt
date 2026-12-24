@@ -1,0 +1,13 @@
+#![dialect(Rust)]
+use dtf_seedworks::{AggregateResult, DecisionRef, DomainEvent, ResultNotifier, ResultObservers};
+use dtf_serialization::Scalar;
+
+pub struct Notifier<'a> { results: ResultObservers<'a, Scalar> }
+impl<'a> ResultNotifier<'a, Scalar> for Notifier<'a> {
+    fn observers(&mut self) -> &mut ResultObservers<'a, Scalar> { &mut self.results }
+}
+impl<'a> Notifier<'a> {
+    pub fn create(&self, event: &DomainEvent<Scalar>) -> AggregateResult<Scalar> {
+        AggregateResult { decision: DecisionRef::Success(event) } // reject
+    }
+}

@@ -1,0 +1,79 @@
+//! Consuming builders. A skip is only available before registration in its
+//! stage. Evaluation is deferred to a terminal and shared with the flat API.
+use crate::{AggregateResult, Check, Model, Rules, ValueObject, commit};
+
+pub struct AggregateOperation<'a, V> {
+    old: &'a Model<V>,
+    next: &'a Model<V>,
+}
+
+pub struct CommandChecks<'a, V> {
+    operation: AggregateOperation<'a, V>,
+    commands: Rules<'a, V>,
+}
+
+pub struct StateStart<'a, V> {
+    operation: AggregateOperation<'a, V>,
+    commands: Rules<'a, V>,
+}
+
+pub struct StateChecks<'a, V> {
+    start: StateStart<'a, V>,
+    assertions: Rules<'a, V>,
+}
+
+impl<'a, V: ValueObject> AggregateOperation<'a, V> {
+    pub fn commit(old: &'a Model<V>, next: &'a Model<V>) -> Self {
+        Self { old, next }
+    }
+
+    pub fn validate_command(self, rule: &'a dyn Fn(&Model<V>, &Model<V>) -> Check) -> CommandChecks<'a, V> {
+        CommandChecks { operation: self, commands: Rules::one(rule) }
+    }
+
+    pub fn without_command_validation(self) -> StateStart<'a, V> {
+        StateStart { operation: self, commands: Rules::skip() }
+    }
+
+    pub fn without_validation(self) -> AggregateResult<V> {
+        commit(self.old, self.next, Rules::skip(), Rules::skip())
+    }
+}
+
+impl<'a, V: ValueObject> CommandChecks<'a, V> {
+    pub fn validate_command(self, rule: &'a dyn Fn(&Model<V>, &Model<V>) -> Check) -> Self {
+        Self { operation: self.operation, commands: self.commands.and(rule) }
+    }
+
+    fn start(self) -> StateStart<'a, V> {
+        StateStart { operation: self.operation, commands: self.commands }
+    }
+
+    pub fn validate_state(self, rule: &'a dyn Fn(&Model<V>, &Model<V>) -> Check) -> StateChecks<'a, V> {
+        self.start().validate_state(rule)
+    }
+
+    pub fn without_state_assertions(self) -> AggregateResult<V> {
+        self.start().without_state_assertions()
+    }
+}
+
+impl<'a, V: ValueObject> StateStart<'a, V> {
+    pub fn validate_state(self, rule: &'a dyn Fn(&Model<V>, &Model<V>) -> Check) -> StateChecks<'a, V> {
+        StateChecks { start: self, assertions: Rules::one(rule) }
+    }
+
+    pub fn without_state_assertions(self) -> AggregateResult<V> {
+        commit(self.operation.old, self.operation.next, self.commands, Rules::skip())
+    }
+}
+
+impl<'a, V: ValueObject> StateChecks<'a, V> {
+    pub fn validate_state(self, rule: &'a dyn Fn(&Model<V>, &Model<V>) -> Check) -> Self {
+        Self { start: self.start, assertions: self.assertions.and(rule) }
+    }
+
+    pub fn finish(self) -> AggregateResult<V> {
+        commit(self.start.operation.old, self.start.operation.next, self.start.commands, self.assertions)
+    }
+}

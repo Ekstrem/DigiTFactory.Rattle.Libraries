@@ -1,0 +1,13 @@
+#![dialect(Rust)]
+use dtf_seedworks::{AggregateResult, DecisionRef, DomainEvent};
+use dtf_serialization::Scalar;
+
+pub trait ProbeAggregate {
+    fn set_pin(&self, event: &DomainEvent<Scalar>) -> AggregateResult<Scalar>;
+}
+pub struct Real;
+impl ProbeAggregate for Real {
+    fn set_pin(&self, event: &DomainEvent<Scalar>) -> AggregateResult<Scalar> {
+        AggregateResult { decision: DecisionRef::Success(event) } // reject
+    }
+}

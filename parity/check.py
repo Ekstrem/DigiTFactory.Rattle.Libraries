@@ -10,6 +10,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from contracts import inventory as compiler_probes
+import decisions
 import identity
 from live import live_tests
 from native import ROOT, native_tests
@@ -109,14 +110,31 @@ def report(cases, gates, diagnostics):
     postgres = live_tests()
     probes = compiler_probes()
     clients = analyzer_probes()
-    for group in (shape_probes(), identity.inventory(), suites.inventory()):
+    for group in (shape_probes(), identity.inventory(), suites.inventory(), decisions.inventory()):
         require(not (clients.keys() & group.keys()), 'Duplicate analyzer clients')
         clients.update(group)
     identity_gates = {}
     testing_gates = {}
+    decision_gates = {}
+    joint = {}
+    for probe, gates_for_client in decisions.JOINT.items():
+        require(probe in probes and probes[probe][1] == 'отказ' and probes[probe][0][0] in gates_for_client,
+                f'Missing independent compiler refusal: {probe}')
+        joint[probe] = (gates_for_client, *probes[probe][1:])
+    mechanisms = {'compile': probes, 'analyze': clients, 'joint': joint}
     for key, (_, origin) in cases.items():
         source, line = origin.rsplit('#L', 1)
         suite = Path(source).stem
+        decision = decisions.ORIGINS.get(suite, {}).get(int(line))
+        if decision:
+            require(mapped.get(key) == decision and list(mapped.values()).count(decision) == 1,
+                    f'Missing or substituted decision case: {key}')
+            mode, probe = decision.split('::', 1)
+            related = mechanisms[mode][probe][0]
+            if suite == decisions.DECORATOR:
+                expected = {'023'} if int(line) == 34 else {'017', '023'}
+                require(expected <= set(related), f'Wrong decorator checks: {key}')
+            decision_gates[key] = '023' if suite == decisions.DECORATOR else key[2:5]
         if suite in (identity.MASTER, identity.NAMING):
             probe = identity.ORIGINS.get((suite, int(line)))
             require(probe and mapped.get(key) == 'analyze::' + probe and
@@ -131,6 +149,7 @@ def report(cases, gates, diagnostics):
             testing_gates[key] = expected[0]
     require(len(identity_gates) == len(identity.ORIGINS) == 12, 'Identity probe count')
     require(len(testing_gates) == len(suites.ORIGINS) == 12, 'Testing probe count')
+    require(len(decision_gates) == sum(map(len, decisions.ORIGINS.values())) == 26, 'Decision probe count')
     expected_shape = {key: 'analyze::' + ORIGINS[int(origin.split('#L')[1])] for key, (_, origin) in cases.items()
                       if '/CodeShapeAnalyzerTests.cs#L' in origin}
     require(len(expected_shape) == len(ORIGINS) == 20 and all(mapped.get(k) == v for k, v in expected_shape.items()),
@@ -139,13 +158,13 @@ def report(cases, gates, diagnostics):
     require(set(partial) <= set(gates), 'Unknown QG')
 
     def link(name, gate=None):
-        if name.startswith(('compile::', 'analyze::')):
+        if name.startswith(('compile::', 'analyze::', 'joint::')):
             mode, key = name.split('::', 1)
-            index = probes if mode == 'compile' else clients
+            index = mechanisms[mode]
             require(key in index, f'Missing {mode} probe: {name}')
             numbers, kind, path = index[key]
             require(gate in numbers, f'Wrong gate for {name}: {gate}')
-            mechanism = 'компилятор' if mode == 'compile' else 'анализатор'
+            mechanism = {'compile': 'компилятор', 'analyze': 'анализатор', 'joint': 'анализатор + компилятор'}[mode]
             return f'[{mechanism}: {kind} `{key}`]({path})'
         if name.startswith('postgres::'):
             require(name in postgres, f'Missing PostgreSQL scenario: {name}')
@@ -188,10 +207,17 @@ def report(cases, gates, diagnostics):
         f'Отдельно [компиляционные проверки](contracts.py): {len(probes)} примеров клиента. '
         'В строках «компилятор» допуск означает компиляцию корректного API, отказ — ожидаемую причину '
         'в отмеченной строке. Это проверка конкретных ограничений типов, не перенос Roslyn один к одному. '
-        'При пропуске стадии компилятор проверяет число аргументов, но не имя пропущенной стадии.', '',
+        'У плоского commit проверяется число аргументов, у типизированной цепочки — доступность метода на конкретной стадии.', '',
         f'[Статический анализ](../analyzers/README.md): число примеров — {len(clients)}. Все обязаны компилироваться Rattle. '
-        'Допуск и отказ здесь проверяет анализатор по точным диагностикам и матрицам стадий. Некорректная комбинация '
-        'WithoutValidation после регистрации спецификаций в исходном API не имеет прямого аналога и не засчитана.', '',
+        'Допуск и отказ здесь проверяет анализатор по точным диагностикам и матрицам стадий. Отдельно у '
+        f'{len(joint)} отрицательных клиентов компилятора требуются [диагностики до сборки](../analyzers/test_construction.py), '
+        'в том числе два повтора с явным WithoutValidation и различие между агрегатом и декоратором.', '',
+        '[Результаты и публикация](decisions/src/lib.rt): аналоги проверяют поведение, а не идентичность API CLR. '
+        'Вместо наследования проверено, что закрытый AggregateResult нельзя реализовать как trait. Успех и предупреждение '
+        'дают событие в соответствующей ветви DecisionRef, отказ — только причины. Вместо cast — принудительное '
+        'извлечение Option. Для двух примеров reflection проверен косвенный выбор геттера по имени от типа и от экземпляра '
+        'с последующей принудительной публикацией. Это не CLR reflection: простой поиск без публикации не диагностируется. '
+        'Независимое событие копируется из настоящего DomainEvent, а не конструируется произвольно.', '',
         '[CodeShape](shape/__init__.py): 11 случаев QG-615 и 9 случаев QG-616. Сопоставляются '
         'форма типа и файла, а не семантика class/record в CLR. Вместо partial проверяется отдельный файл impl, '
         'вместо прямого ToList — collect в Vec. [Все 105 исходных случаев анализаторов](../compat/analyzers/verify.py) '
@@ -223,7 +249,7 @@ def report(cases, gates, diagnostics):
         if number in partial:
             note, *names = partial[number]
             require(len(set(names)) >= 2 and note, f'Need controls: QG-{number}')
-            if number in ('002', '003', '004', '410', '602', '603', '615', '616', '619', '706', '707'):
+            if number in ('002', '003', '004', '017', '023', '025', '103', '112', '410', '602', '603', '615', '616', '619', '706', '707'):
                 kinds = {clients[name.removeprefix('analyze::')][1] for name in names if name.startswith('analyze::')}
                 expected = {'допуск', 'отказ'}
                 if number in ('706', '707'):
@@ -253,18 +279,18 @@ def report(cases, gates, diagnostics):
                 if key in mapped:
                     name = mapped[key]
                     if project == 'Analyzers.Tests':
-                        require(name.startswith(('compile::', 'analyze::')), f'Expected analyzer evidence: {key}')
+                        require(name.startswith(('compile::', 'analyze::', 'joint::')), f'Expected analyzer evidence: {key}')
                         match = re.search(r'QG(\d{3})', key)
-                        gate = identity_gates.get(key) or testing_gates.get(key) or (match[1] if match else {
+                        gate = identity_gates.get(key) or testing_gates.get(key) or decision_gates.get(key) or (match[1] if match else {
                             'Validator_WhenWarnings_IsValidBusinessResult': '018',
                             'PureSpecification_WhenExceptionAndWithoutDependencies_HasNoDiagnostic': '024',
                             'InputAwareValidator_WhenConstructorUsesValueObject_HasNoDiagnostic': '024',
                         }.get(key))
                         target = link(name, gate)
                         mode, probe = name.split('::', 1)
-                        kind = (probes if mode == 'compile' else clients)[probe][1]
+                        kind = mechanisms[mode][probe][1]
                         positive = (key.endswith(('_IsAllowed', '_IsIgnored')) if key in identity_gates else
-                                    key in ACCEPTED or any(token in key for token in (
+                                    key in ACCEPTED or key == 'NotifierPassThrough_IsNotAnAggregateOperationCreation' or any(token in key for token in (
                                         'HasNoDiagnostic', 'DoesNotSpeculateWarning', 'IsValidBusinessResult')))
                         expected_kind = 'допуск' if positive else 'отказ'
                         if key in testing_gates and key.startswith('ConsumerPairOrE2E_'):

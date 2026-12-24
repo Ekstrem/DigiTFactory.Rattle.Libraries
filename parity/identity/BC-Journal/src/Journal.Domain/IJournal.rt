@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-use dtf_seedworks::{AggregateResult, BoundedContext, Check, Command, Model, Rules, commit};
+use dtf_seedworks::{AggregateOperation, AggregateResult, BoundedContext, Check, Command, Model};
 
 mod Amount;
 pub use Amount::Amount as Field;
@@ -16,5 +16,8 @@ fn positive(_: &Model<Field>, next: &Model<Field>) -> Check {
 
 pub fn record(old: &Model<Field>, metadata: Command, amount: i32) -> AggregateResult<Field> {
     let next = old.candidate(metadata).with("Amount", Some(Field(amount)));
-    commit(old, &next, Rules::skip(), Rules::one(&positive))
+    AggregateOperation::commit(old, &next)
+        .without_command_validation()
+        .validate_state(&positive)
+        .finish()
 }

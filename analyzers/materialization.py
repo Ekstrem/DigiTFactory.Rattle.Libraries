@@ -4,7 +4,8 @@ from collections.abc import Iterator
 
 from tree_sitter import Node
 
-from .syntax import Source, bare, binding, children, field, mutable, parents, path, text, walk
+from .syntax import Source, bare, children, field, mutable, parents, path, text, walk
+from .syntax import bounds as _bounds, constraints as _constraints, local as _local
 
 
 _STANDARD = {
@@ -59,30 +60,6 @@ def _vector(source, node):
     return False
 
 
-def _bounds(node):
-    # Descend through the bounds themselves, not Item=... or a user wrapper's type arguments.
-    if node.type in ('bounded_type', 'trait_bounds'):
-        for item in children(node):
-            yield from _bounds(item)
-    elif node.type in ('abstract_type', 'dynamic_type'):
-        yield field(node, 'trait')
-    else:
-        yield node
-
-
-def _constraints(owner, name):
-    generics = field(owner, 'type_parameters')
-    if generics:
-        for param in children(generics):
-            if path(field(param, 'name')) == name and field(param, 'bounds'):
-                yield from _bounds(field(param, 'bounds'))
-    for clause in children(owner):
-        if clause.type == 'where_clause':
-            for predicate in children(clause):
-                if path(field(predicate, 'left')) == name and field(predicate, 'bounds'):
-                    yield from _bounds(field(predicate, 'bounds'))
-
-
 def _parameter_kind(source, function, param):
     node = field(param, 'type')
     while node.type == 'reference_type':
@@ -100,50 +77,6 @@ def _parameter_kind(source, function, param):
         if any(_standard(source, trait, kind) for trait in bounds):
             return kind
     return None
-
-
-def _local(node):
-    """Use simple lexical bindings; never look through an intervening pattern binding."""
-    node = bare(node)
-    if not node or node.type != 'identifier':
-        return None
-    result = binding(node)
-    if result is None:
-        return None
-    name = path(node)
-
-    def masks(pattern):
-        return pattern and any(n.type in ('identifier', 'shorthand_field_identifier') and text(n) == name
-                               for n in walk(pattern))
-
-    for scope in parents(node):
-        if scope.type == 'block':
-            for item in reversed(children(scope)):
-                if item.type != 'let_declaration' or item.end_byte > node.start_byte:
-                    continue
-                if item == result:
-                    return result
-                if masks(field(item, 'pattern')):
-                    return None
-        elif scope.type == 'for_expression' and node.start_byte >= field(scope, 'body').start_byte:
-            if masks(field(scope, 'pattern')):
-                return None
-        elif scope.type == 'match_arm' and masks(field(scope, 'pattern')):
-            return None
-        elif scope.type in ('if_expression', 'while_expression'):
-            body = field(scope, 'consequence') or field(scope, 'body')
-            condition = field(scope, 'condition')
-            clauses = children(condition) if condition.type == 'let_chain' else [condition]
-            if node.start_byte < body.end_byte:
-                if any(c.type == 'let_condition' and c.end_byte <= node.start_byte and masks(field(c, 'pattern'))
-                       for c in clauses):
-                    return None
-        elif scope.type == 'closure_expression':
-            if any(masks(field(p, 'pattern') or p) for p in children(field(scope, 'parameters'))):
-                return None
-        elif scope.type == 'function_item':
-            break
-    return result
 
 
 def _receiver(source, call, method, trait):

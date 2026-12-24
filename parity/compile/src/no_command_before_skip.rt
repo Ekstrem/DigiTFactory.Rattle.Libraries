@@ -1,0 +1,7 @@
+#![dialect(Rust)]
+use dtf_seedworks::{AggregateOperation, AggregateResult, Model};
+use dtf_serialization::Scalar;
+
+pub fn no_command_before_skip(old: &Model<Scalar>, next: &Model<Scalar>) -> AggregateResult<Scalar> {
+    AggregateOperation::commit(old, next).without_state_assertions() // reject
+}

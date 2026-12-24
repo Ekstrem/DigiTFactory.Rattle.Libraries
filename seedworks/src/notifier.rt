@@ -1,0 +1,28 @@
+use crate::AggregateResult;
+
+/// Aggregate decorators expose the subscription port, not the result constructor.
+pub trait ResultNotifier<'a, V> {
+    fn observers(&mut self) -> &mut ResultObservers<'a, V>;
+}
+
+/// Synchronous, ordered observation of the original decision, including refusals.
+/// Not event delivery, storage, or a commit acknowledgement. Listeners are
+/// borrowed for the lifetime of the collection and must not panic.
+pub struct ResultObservers<'a, V> {
+    listeners: Vec<&'a mut dyn FnMut(&AggregateResult<V>)>,
+}
+
+impl<'a, V> ResultObservers<'a, V> {
+    pub fn new() -> Self { Self { listeners: Vec::new() } }
+
+    pub fn subscribe(&mut self, listener: &'a mut dyn FnMut(&AggregateResult<V>)) {
+        self.listeners.push(listener);
+    }
+
+    pub fn observe(&mut self, result: AggregateResult<V>) -> AggregateResult<V> {
+        for listener in &mut self.listeners {
+            listener(&result);
+        }
+        result
+    }
+}

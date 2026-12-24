@@ -1,0 +1,7 @@
+#![dialect(Rust)]
+use dtf_seedworks::{AggregateResult, DomainEvent, EventBusProducer};
+use dtf_serialization::Scalar;
+
+pub fn manual_event(bus: &mut dyn EventBusProducer<Scalar, ()>, result: &AggregateResult<Scalar>) {
+    let _ = bus.publish(&DomainEvent::<Scalar> { changes: result.changes().clone() }); // reject
+}

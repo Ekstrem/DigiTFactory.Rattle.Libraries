@@ -1,0 +1,9 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# These type-correct clients include intentional analyzer violations. Never run them.
+rattle_library(
+    name = "decision_clients",
+    deps = ["@rattle//library/std", "//seedworks:dtf_seedworks", "//serialization:dtf_serialization"],
+    testonly = True,
+    tags = ["manual"],
+)

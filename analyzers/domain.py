@@ -1,5 +1,6 @@
-"""QG-024/025 for explicit dtf_seedworks::commit calls in a single source file."""
+"""QG-017/023/024/025 for flat and staged SeedWorks operations in one file."""
 
+from . import construction
 from .syntax import (Source, bare, binding, children, field, follow, mutable, parents,
                      path, position, qualified, text, walk)
 
@@ -111,29 +112,36 @@ def analyze(data):
     return inspect_source(Source(data))
 
 
-def inspect_source(source):
-    operations, diagnostics, gaps = [], [], []
+def inspect_source(source, domain_project=False):
+    operations, gaps, hidden = [], [], set()
+    diagnostics = list(construction.diagnostics(source, domain_project, hidden))
     purity = {}
     for call in source.calls:
-        fun, _ = follow(field(call, 'function'))
-        if fun is None or source.resolve(fun) != 'dtf_seedworks::commit' or binding(fun) is not None:
+        kind = construction.root_kind(source, call)
+        if not kind:
             continue
         owner = next((p for p in parents(call) if p.type == 'function_item'), None)
         operation = qualified(owner) if owner is not None else '<module>'
         args = arguments(call)
-        if len(args) != 4:
-            gaps.append({**position(call), 'reason': 'expected four commit arguments'})
-            continue
         row = {**position(call), 'operation': operation, 'skipped': []}
+        if kind == construction.STAGED:
+            stages, row['skipped'], error = construction.stages(call)
+            if error and call not in hidden:
+                diagnostics.append(diagnostic('017', call, operation, 'AggregateOperation', 'chain', error))
+        else:
+            if len(args) != 4:
+                gaps.append({**position(call), 'reason': 'expected four commit arguments'})
+                continue
+            stages = {stage: rules(source, expr) for stage, expr in zip(('command', 'state'), args[2:])}
         duplicates = []
-        for stage, expr in zip(('command', 'state'), args[2:]):
-            entries = rules(source, expr)
+        for stage, entries in stages.items():
             if entries is None:
+                expr = args[2 if stage == 'command' else 3]
                 gaps.append({**position(expr), 'reason': f'cannot resolve {stage} chain'})
                 row[stage] = ['?']
                 continue
             row[stage] = []
-            if not entries:
+            if kind == construction.FLAT and not entries:
                 row['skipped'].append('WithoutCommandValidation' if stage == 'command' else 'WithoutStateAssertions')
             seen, reported = set(), set()
             for arg in entries:
@@ -154,7 +162,7 @@ def inspect_source(source):
                     record = purity.setdefault(key, (at, operation, name, set(), set()))
                     record[3].add(stage)
                     record[4].update(reasons)
-        if len(row['skipped']) == 2:
+        if kind == construction.FLAT and len(row['skipped']) == 2:
             row['skipped'].append('WithoutValidation')
         operations.append(row)
         for stage, name, at in duplicates:

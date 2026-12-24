@@ -1,0 +1,6 @@
+#![dialect(Rust)]
+use dtf_seedworks::AggregateResult;
+use dtf_serialization::Scalar;
+
+pub struct CustomAggregateResult;
+impl AggregateResult<Scalar> for CustomAggregateResult {} // reject

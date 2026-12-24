@@ -1,0 +1,9 @@
+#![dialect(Rust)]
+use dtf_seedworks::{AggregateOperation, AggregateResult, Check, Model};
+use dtf_serialization::Scalar;
+
+fn deny(_: &Model<Scalar>, _: &Model<Scalar>) -> Check { Check::Block("denied".to_string()) }
+
+pub fn discard_state(old: &Model<Scalar>, next: &Model<Scalar>) -> AggregateResult<Scalar> {
+    AggregateOperation::commit(old, next).without_command_validation().validate_state(&deny).without_state_assertions() // reject
+}

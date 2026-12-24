@@ -11,14 +11,31 @@ from native import ROOT
 SRC = Path(__file__).resolve().parent / 'compile/src'
 ARITY = r'(?=.*\b4\b)(?=.*\b3\b).*argument'
 EVENT = r'expected .*DomainEvent.*, found .*Option'
+HIDDEN = r'^`AggregateResult<Scalar>` has no visible field `decision`$'
+MANUAL = r'^`DomainEvent<Scalar>` has no visible field `changes`$'
+
+
+def unavailable(owner, method):
+    return rf'(?=.*\b{owner}\b)(?=.*\b{method}\b).*(?:no method|not found|no .*member|no .*method|unknown method)'
+
+
 REJECT = {
     'missing_command': ('017', ARITY),
     'missing_state': ('017', ARITY),
     'success_for_rejection': ('018', r'expected `Check`, found `Outcome`'),
-    'direct_result': ('023', r'^`AggregateResult<Scalar>` has no visible field `decision`$'),
+    'no_command_before_skip': ('017', unavailable('AggregateOperation', 'without_state_assertions')),
+    'discard_command': ('017', unavailable('CommandChecks', 'without_validation')),
+    'duplicate_and_discard': ('017', unavailable('CommandChecks', 'without_validation')),
+    'discard_state': ('017', unavailable('StateChecks', 'without_state_assertions')),
+    'direct_result': ('023', HIDDEN),
+    'legacy_success': ('023', HIDDEN), 'legacy_exception': ('023', HIDDEN), 'legacy_warning': ('023', HIDDEN),
+    'custom_result': ('023', r'(?=.*\bAggregateResult\b)(?=.*\btrait\b).*(?:expected|not a trait)'),
+    'notifier_constructor': ('023', HIDDEN), 'aggregate_constructor': ('023', HIDDEN),
     'unchecked_publish': ('112', EVENT),
     'unchecked_local': ('112', EVENT),
     'unchecked_durable': ('112', EVENT),
+    'rejected_publish': ('112', r'expected .*DomainEvent.*, found .*\[String\]'),
+    'manual_event': ('112', MANUAL), 'manual_local': ('112', MANUAL),
     'raw_changes': ('311', r'expected .*Json.*, found .*(?:BTreeMap|Values)'),
 }
 ACCEPT = {

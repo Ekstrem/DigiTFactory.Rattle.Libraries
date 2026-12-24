@@ -5,23 +5,28 @@ import json
 import sys
 from pathlib import Path
 
-from . import crosscutting, domain, identity
+from . import construction, crosscutting, domain, identity, publication
 from .syntax import Source
 
 
 def inspect_file(path, suite, project=None):
     source = Source(path.read_bytes())
-    result = (domain.inspect_source(source) if suite in ('domain', 'all') else
+    domain_project = (suite == 'domain' or (project or '').endswith('.Domain') or
+                      any(p.name.endswith('.Domain') and p.parent.name == 'src' for p in path.resolve().parents))
+    result = (domain.inspect_source(source, domain_project) if suite in ('domain', 'all') else
               {'operations': [], 'diagnostics': [], 'gaps': []})
     if suite != 'domain':
         if crosscutting.generated(source):
-            groups = ['crosscutting', 'identity'] if suite == 'all' else [suite]
+            groups = ['crosscutting', 'identity', 'services'] if suite == 'all' else [suite]
             result['excluded'] = [f'{group}: generated header' for group in groups]
         else:
             if suite in ('crosscutting', 'all'):
                 result['diagnostics'].extend(crosscutting.diagnostics(source, path.name))
             if suite in ('identity', 'all'):
                 identity.inspect(source, path.resolve(), project, result)
+            if suite in ('services', 'all'):
+                result['diagnostics'].extend(construction.notifier_diagnostics(source))
+                result['diagnostics'].extend(publication.diagnostics(source))
             result['diagnostics'].sort(key=lambda d: (d['line'], d['column'], d['id']))
     return result
 
@@ -30,7 +35,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('paths', nargs='+', type=Path)
     parser.add_argument('--json', action='store_true', help='emit the full matrix and diagnostics as JSON')
-    parser.add_argument('--suite', choices=('all', 'domain', 'crosscutting', 'identity'), default='all',
+    parser.add_argument('--suite', choices=('all', 'domain', 'crosscutting', 'identity', 'services'), default='all',
                         help='analyzer family; default: all')
     parser.add_argument('--require-operations', action='store_true', help='fail if no SeedWorks calls were found')
     parser.add_argument('--project', help='logical project, e.g. Journal.Domain; defaults to src/Context.Layer')
@@ -75,7 +80,7 @@ def main(argv=None):
             for gap in result['gaps']:
                 print(f'{path}:{gap["line"]}:{gap["column"]}: incomplete: {gap["reason"]}', file=sys.stderr)
     if args.require_operations and not any(r['operations'] for r in report.values()):
-        print('No recognized dtf_seedworks::commit calls', file=sys.stderr)
+        print('No recognized SeedWorks commit calls (flat or staged)', file=sys.stderr)
         return 2
     if args.require_controller and not any(r.get('controllers') for r in report.values()):
         print('No recognized ApiController implementations', file=sys.stderr)

@@ -121,6 +121,74 @@ def follow(node):
     return node, name
 
 
+def bounds(node):
+    # Descend through the bounds themselves, not Item=... or wrapper type arguments.
+    if node.type in ('bounded_type', 'trait_bounds'):
+        for item in children(node):
+            yield from bounds(item)
+    elif node.type in ('abstract_type', 'dynamic_type'):
+        yield field(node, 'trait')
+    else:
+        yield node
+
+
+def constraints(owner, name):
+    generics = field(owner, 'type_parameters')
+    if generics:
+        for param in children(generics):
+            if path(field(param, 'name')) == name and field(param, 'bounds'):
+                yield from bounds(field(param, 'bounds'))
+    for clause in children(owner):
+        if clause.type == 'where_clause':
+            for predicate in children(clause):
+                if path(field(predicate, 'left')) == name and field(predicate, 'bounds'):
+                    yield from bounds(field(predicate, 'bounds'))
+
+
+def local(node):
+    """Use simple lexical bindings; never look through an intervening pattern binding."""
+    node = bare(node)
+    if not node or node.type != 'identifier':
+        return None
+    result = binding(node)
+    if result is None:
+        return None
+    name = path(node)
+
+    def masks(pattern):
+        return pattern and any(n.type in ('identifier', 'shorthand_field_identifier') and text(n) == name
+                               for n in walk(pattern))
+
+    for scope in parents(node):
+        if scope.type == 'block':
+            for item in reversed(children(scope)):
+                if item.type != 'let_declaration' or item.end_byte > node.start_byte:
+                    continue
+                if item == result:
+                    return result
+                if masks(field(item, 'pattern')):
+                    return None
+        elif scope.type == 'for_expression' and node.start_byte >= field(scope, 'body').start_byte:
+            if masks(field(scope, 'pattern')):
+                return None
+        elif scope.type == 'match_arm' and masks(field(scope, 'pattern')):
+            return None
+        elif scope.type in ('if_expression', 'while_expression'):
+            body = field(scope, 'consequence') or field(scope, 'body')
+            condition = field(scope, 'condition')
+            clauses = children(condition) if condition.type == 'let_chain' else [condition]
+            if node.start_byte < body.end_byte:
+                if any(c.type == 'let_condition' and c.end_byte <= node.start_byte and masks(field(c, 'pattern'))
+                       for c in clauses):
+                    return None
+        elif scope.type == 'closure_expression':
+            if any(masks(field(p, 'pattern') or p) for p in children(field(scope, 'parameters'))):
+                return None
+        elif scope.type == 'function_item':
+            break
+    return result
+
+
 def module(node):
     return join(*(path(field(p, 'name')) for p in reversed(list(parents(node))) if p.type == 'mod_item'))
 
@@ -185,7 +253,8 @@ class Source:
                 local = join(prefix, first)
                 if local not in self.functions and local not in self.types:
                     if ('dtf_seedworks' in self.globs[scope] and first in
-                            ('commit', 'Rules', 'ValueObject', 'Aggregate', 'BoundedContext')):
+                            ('commit', 'Rules', 'ValueObject', 'Aggregate', 'BoundedContext',
+                             'AggregateOperation', 'AggregateResult', 'ResultNotifier', 'EventBusProducer')):
                         return join('dtf_seedworks', name)
                     if 'dtf_crosscutting::routing' in self.globs[scope] and first == 'ApiController':
                         return join('dtf_crosscutting::routing', name)

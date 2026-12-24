@@ -17,6 +17,19 @@ let result = commit(&old, &next, Rules::one(&can_change), Rules::one(&valid_stat
 
 `Rules::skip()` явно пропускает стадию. Предикат возвращает `Check::Pass`, `Warn` или `Block`. Ошибки команды блокируют стадию состояния. При отказе `event()` возвращает `None`; диагностика доступна через `reasons()` и `changes()`. Если ошибок нет, событие содержит ID и версию исходной модели, команду кандидата с новой версией и дельту VO. Это не запись в БД. Версии передаются явно в Unix-мс, не вычисляются в домене.
 
+Для новых бизнес-методов предпочитай [типизированную цепочку](seedworks/src/stages.rt), как в [Journal](parity/identity/BC-Journal/src/Journal.Domain/IJournal.rt). Она использует тот же вычислитель, но разные типы для разных стадий:
+
+```rattle
+AggregateOperation::commit(&old, &next)
+    .validate_command(&can_change)
+    .validate_state(&valid_state)
+    .finish()
+```
+
+Повторяй `validate_command` и `validate_state` для разных предикатов в соответствующей стадии. Пропускай их явно: `without_command_validation()` открывает стадию состояния; `without_state_assertions()` сразу возвращает результат. `without_validation()` доступен только непосредственно после `AggregateOperation::commit`. Пропуск не может отбросить уже зарегистрированные проверки. В отличие от плоского API, недопустимая последовательность не компилируется.
+
+`decision()` возвращает заимствованное представление: `DecisionRef::Success(event)`, `WithWarnings(event)` либо `Exception(reasons)`. Шина принимает `&DomainEvent`, не представление. Декоратор может передать исходное решение через [ResultObservers](seedworks/src/notifier.rt) всем зарегистрированным синхронным обработчикам в порядке подписки. Они получают также отказ и не должны паниковать. Наблюдение не заменяет сохранение, доставку и подтверждение записи.
+
 `result.before()` и `result.candidate()` дают обе модели, в том числе при отказе. `commit` клонирует их: учитывай стоимость копирования и удержания данных в очереди. Не помещай ввод для проверки секретов в модель и не логируй снимки. Для VO требуются стабильное сравнение и неизменяемость: `Clone + PartialEq` сами по себе не исключают разделяемое изменяемое состояние. В событие попадает только дельта, не эти снимки.
 
 ### Ключи и метаданные
@@ -206,6 +219,6 @@ bazel test --test_output=all //seedworks:seedworks_test //eventbus:eventbus_test
 
 Отдельно запусти `python3 parity/contracts.py bazel`. Это клиенты настоящих библиотек, а не копии их сигнатур. Сначала собирается [допустимый код](parity/compile/src/accepted.rt). Каждый отрицательный пример — отдельная цель `manual`, исключённая из обычной сборки. [Проверка](parity/contracts.py) требует отказа компилятора с ожидаемой причиной на строке `// reject`; сбой Bazel, ошибка другой строки и принятие неправильного кода не проходят. Охват ограничен: проверяется арность `commit`, тип результата правила, закрытость решения, передача `Option` вместо события и прямая передача дельты в JSON. Эти проверки не выявляют все обходные пути в произвольном коде.
 
-Для сервисов используй [статический анализатор](analyzers/README.md). По умолчанию работают `domain` (QG-024/025), `crosscutting` (QG-602/603/615/616) и `identity` (QG-410/619). Наличие маркера и описания проверяется с `--require-context` на одном домене (QG-002/003), наличие контроллеров — с `--require-controller` на API. Отдельно запусти `python -m analyzers.structure ROOT` для проверки восьми проектов QG-618 и `python -m analyzers.testing --require-owner ROOT/src/X.IntegrationTests` для QG-706/707 владельца `BC-X`. В отличие от `compile-fail`, [примеры домена](parity/specifications/src/lib.rt), [формы кода](parity/shape/src), [идентичности](parity/identity) и [тестовых проектов](parity/suites) должны пройти компиляцию. [Отдельный прогон](compat/analyzers/verify.py) сверяет все 105 исходных случаев `Analyzers.Tests` по TRX, в том числе ещё не перенесённые.
+Для сервисов используй [статический анализатор](analyzers/README.md). По умолчанию работают `domain` (QG-017/023/024/025), `services` (QG-103/112), `crosscutting` (QG-602/603/615/616) и `identity` (QG-410/619). Наличие маркера и описания проверяется с `--require-context` на одном домене (QG-002/003), наличие контроллеров — с `--require-controller` на API. Отдельно запусти `python -m analyzers.structure ROOT` для проверки восьми проектов QG-618 и `python -m analyzers.testing --require-owner ROOT/src/X.IntegrationTests` для QG-706/707 владельца `BC-X`. В отличие от `compile-fail`, [примеры домена](parity/specifications/src/lib.rt), [построения и публикации](parity/decisions/src/lib.rt), [формы кода](parity/shape/src), [идентичности](parity/identity) и [тестовых проектов](parity/suites) должны пройти компиляцию. [Отдельный прогон](compat/analyzers/verify.py) сверяет все 105 исходных случаев `Analyzers.Tests` по TRX, в том числе ещё не перенесённые.
 
 [Actions](.github/workflows/rattle.yml) запускается только при push в `main` и вручную. Вместо многочасового bootstrap на одноразовый runner загружается [неофициальный бинарник](https://github.com/mquan1192/rattle-toolchain/releases/tag/rattle-3237c1496), с проверкой SHA-256 по [независимой сборке](https://github.com/oh-meh/rattle-unofficial-build#release-3237c14-1). Это допущение о доверии, не подпись разработчиков Rattle. Исходники стандартной библиотеки берутся из закреплённого upstream. Режим `proofs` — отдельная экспериментальная проверка.

@@ -399,3 +399,127 @@ fn marker_supplies_explicit_wire_identity_to_event() {
     assert_ne!(event.context(), Field::context());
     assert_eq!(event.command().version, 42);
 }
+
+fn equivalent(left: &crate::AggregateResult<Field>, right: &crate::AggregateResult<Field>) {
+    assert_eq!(left.before(), right.before());
+    assert_eq!(left.candidate(), right.candidate());
+    assert_eq!(left.outcome(), right.outcome());
+    assert_eq!(left.reasons(), right.reasons());
+    assert_eq!(left.changes(), right.changes());
+    assert_eq!(left.event(), right.event());
+}
+
+#[test]
+fn staged_skips_and_single_stage_match_flat_commit() {
+    use crate::{AggregateOperation, DecisionRef};
+    let (old, next) = pair();
+    let clean = commit(&old, &next, Rules::skip(), Rules::skip());
+    let skipped = AggregateOperation::commit(&old, &next).without_validation();
+    equivalent(&clean, &skipped);
+    match skipped.decision() {
+        DecisionRef::Success(event) => assert_eq!(Some(event), clean.event()),
+        _ => panic!("expected success"),
+    }
+    equivalent(&clean, &AggregateOperation::commit(&old, &next)
+        .without_command_validation().without_state_assertions());
+    let deny = |_: &Model<Field>, _: &Model<Field>| Check::Block("reason".to_string());
+    let blocked = commit(&old, &next, Rules::one(&deny), Rules::skip());
+    equivalent(&blocked, &AggregateOperation::commit(&old, &next)
+        .validate_command(&deny).without_state_assertions());
+    equivalent(&blocked, &AggregateOperation::commit(&old, &next)
+        .without_command_validation().validate_state(&deny).finish());
+    match blocked.decision() {
+        DecisionRef::Exception(errors) => assert_eq!(errors, &["reason".to_string()]),
+        _ => panic!("rejection has no event"),
+    }
+}
+
+#[test]
+fn staged_predicates_run_only_at_terminal_in_order() {
+    use crate::{AggregateOperation, DecisionRef};
+    let (old, next) = pair();
+    let calls = Cell::new(0);
+    let first = |_: &Model<Field>, _: &Model<Field>| {
+        calls.set(calls.get() * 10 + 1);
+        Check::Warn("input".to_string())
+    };
+    let second = |_: &Model<Field>, _: &Model<Field>| {
+        calls.set(calls.get() * 10 + 2);
+        Check::Warn("state".to_string())
+    };
+    let pending = AggregateOperation::commit(&old, &next)
+        .validate_command(&first).validate_command(&second)
+        .validate_state(&second).validate_state(&first);
+    assert_eq!(calls.get(), 0);
+    let result = pending.finish();
+    assert_eq!(calls.get(), 1221);
+    match result.decision() {
+        DecisionRef::WithWarnings(event) => {
+            assert_eq!(event.reason(), "input");
+            assert_eq!(Some(event), result.event());
+        }
+        _ => panic!("expected a publishable warning"),
+    }
+    equivalent(&result, &commit(&old, &next,
+        Rules::one(&first).and(&second), Rules::one(&second).and(&first)));
+    assert_eq!(calls.get(), 12211221);
+}
+
+#[test]
+fn staged_command_rejection_prevents_state_checks() {
+    use crate::AggregateOperation;
+    let (old, next) = pair();
+    let deny = |_: &Model<Field>, _: &Model<Field>| Check::Block("first".to_string());
+    let later = |_: &Model<Field>, _: &Model<Field>| Check::Block("second".to_string());
+    let never = |_: &Model<Field>, _: &Model<Field>| -> Check { panic!("unexpected state check") };
+    let result = AggregateOperation::commit(&old, &next)
+        .validate_command(&deny).validate_command(&later).validate_state(&never).finish();
+    assert_eq!(result.reasons(), &["first".to_string(), "second".to_string()]);
+    assert!(result.event().is_none());
+}
+
+#[test]
+fn decorator_observes_each_decision_without_changing_it() {
+    use crate::{AggregateResult, ResultNotifier, ResultObservers};
+    trait ProbeAggregate {
+        fn change(&mut self, n: i32) -> AggregateResult<Field>;
+    }
+    struct Inner { calls: i32 }
+    impl ProbeAggregate for Inner {
+        fn change(&mut self, n: i32) -> AggregateResult<Field> {
+            self.calls += 1;
+            let (old, next) = pair();
+            let check = |_: &Model<Field>, _: &Model<Field>| {
+                if n < 0 { Check::Block("denied".to_string()) }
+                else if n == 0 { Check::Warn("warning".to_string()) }
+                else { Check::Pass }
+            };
+            commit(&old, &next, Rules::one(&check), Rules::skip())
+        }
+    }
+    struct Notifier<'a> { inner: Inner, results: ResultObservers<'a, Field> }
+    impl<'a> ResultNotifier<'a, Field> for Notifier<'a> {
+        fn observers(&mut self) -> &mut ResultObservers<'a, Field> { &mut self.results }
+    }
+    impl<'a> ProbeAggregate for Notifier<'a> {
+        fn change(&mut self, n: i32) -> AggregateResult<Field> {
+            let result = self.inner.change(n);
+            self.observers().observe(result)
+        }
+    }
+    let log = Cell::new(0);
+    let mut first = |r: &AggregateResult<Field>| log.set(log.get() * 10 + r.outcome().code() as i32 + 1);
+    let mut second = |r: &AggregateResult<Field>| {
+        assert_eq!(r.event().is_none(), r.outcome() == Outcome::Exception);
+        log.set(log.get() * 10 + 9);
+    };
+    let mut proxy = Notifier { inner: Inner { calls: 0 }, results: ResultObservers::new() };
+    proxy.observers().subscribe(&mut first);
+    proxy.observers().subscribe(&mut second);
+    let mut direct = Inner { calls: 0 };
+    for n in [1, 0, -1] {
+        equivalent(&direct.change(n), &proxy.change(n));
+    }
+    assert_eq!(proxy.inner.calls, 3);
+    assert_eq!(log.get(), 192939);
+}

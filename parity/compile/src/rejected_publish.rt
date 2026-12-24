@@ -1,0 +1,9 @@
+#![dialect(Rust)]
+use dtf_seedworks::{AggregateResult, DecisionRef, EventBusProducer};
+use dtf_serialization::Scalar;
+
+pub fn rejected_publish(bus: &mut dyn EventBusProducer<Scalar, ()>, result: &AggregateResult<Scalar>) {
+    if let DecisionRef::Exception(errors) = result.decision() {
+        let _ = bus.publish(errors); // reject
+    }
+}
