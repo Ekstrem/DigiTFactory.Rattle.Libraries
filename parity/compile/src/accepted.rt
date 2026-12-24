@@ -22,9 +22,9 @@ pub fn explicit_skip(old: &Model<Scalar>, next: &Model<Scalar>) -> AggregateResu
     commit(old, next, Rules::skip(), Rules::skip())
 }
 
-pub fn captured_input(old: &Model<Scalar>, next: &Model<Scalar>, allowed: bool) -> AggregateResult<Scalar> {
+pub fn captured_input(old: &Model<Scalar>, next: &Model<Scalar>, allowed: &Scalar) -> AggregateResult<Scalar> {
     let check = |_: &Model<Scalar>, _: &Model<Scalar>| {
-        if allowed { Check::Pass } else { Check::Block("denied".to_string()) }
+        if *allowed == Scalar::Bool(true) { Check::Pass } else { Check::Block("denied".to_string()) }
     };
     commit(old, next, Rules::one(&check), Rules::skip())
 }
@@ -49,4 +49,8 @@ pub fn typed_publish(bus: &mut dyn EventBusProducer<Scalar, ()>, event: &DomainE
 
 pub fn typed_storage(codec: &Serializer<ScalarCodec>, event: &DomainEvent<Scalar>) -> Result<String, Error> {
     codec.serialize(event.changes())
+}
+
+pub fn warning_validator(_: &Model<Scalar>, _: &Model<Scalar>) -> Check {
+    Check::Warn("review".to_string())
 }

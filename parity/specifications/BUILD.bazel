@@ -1,0 +1,9 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# Both conforming and nonconforming clients must type-check. No fixture is run.
+rattle_library(
+    name = "specification_clients",
+    deps = ["@rattle//library/std", "//seedworks:dtf_seedworks"],
+    testonly = True,
+    tags = ["manual"],
+)

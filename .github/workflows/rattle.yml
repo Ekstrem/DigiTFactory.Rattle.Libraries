@@ -73,6 +73,15 @@ jobs:
       - name: Compile Rattle libraries without proofs
         working-directory: dtf
         run: ../bazel build --output_groups=code $LIBRARIES
+      - name: Compile analyzer clients and check exact QG-024 and QG-025 diagnostics
+        working-directory: dtf
+        run: |
+          ../bazel build --output_groups=code //parity/specifications:specification_clients //parity/compile:accepted
+          /usr/bin/python3.12 -m venv "$RUNNER_TEMP/analysis"
+          py="$RUNNER_TEMP/analysis/bin/python"
+          "$py" -m pip install --only-binary=:all: --require-hashes -r analyzers/requirements.txt
+          "$py" -m analyzers --require-operations parity/compile/src/accepted.rt
+          "$py" -m unittest -v analyzers.test_domain
       - name: Run native Rattle tests without proofs
         working-directory: dtf
         shell: bash

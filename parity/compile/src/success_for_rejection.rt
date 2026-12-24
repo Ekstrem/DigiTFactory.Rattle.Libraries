@@ -1,0 +1,8 @@
+#![dialect(Rust)]
+use dtf_seedworks::{Check, Model, Outcome};
+use dtf_serialization::Scalar;
+
+// Rejection must be a Check::Block or Check::Warn, not the aggregate's success code.
+pub fn invalid_validator(_: &Model<Scalar>, _: &Model<Scalar>) -> Check {
+    Outcome::Success // reject
+}

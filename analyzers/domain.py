@@ -1,0 +1,164 @@
+"""QG-024/025 for explicit dtf_seedworks::commit calls in a single source file."""
+
+from .syntax import (Source, bare, binding, children, field, follow, mutable, parents,
+                     path, position, qualified, text, walk)
+
+
+HELP = ('https://github.com/Ekstrem/DigiTFactory.Libraries/blob/'
+        '86813b39ba50c00189b926cfbf6f0d57c764bc05/Docs/qg/01-domain.md#qg-')
+INFRASTRUCTURE = (
+    'std::fs', 'std::io', 'std::net', 'std::process', 'std::env', 'std::thread',
+    'std::sync', 'std::cell', 'core::cell', 'core::sync', 'std::time::SystemTime',
+    'dtf_eventbus', 'dtf_postgres', 'dtf_seedworks::ReadRepository',
+    'dtf_seedworks::ReadModelStore', 'dtf_seedworks::ModelRepository',
+    'dtf_seedworks::EventWriter', 'dtf_seedworks::EventBusProducer',
+)
+LAYERS = {'application', 'domain_services', 'infrastructure', 'storage', 'api'}
+
+
+def dependencies(source, node):
+    if node is None:
+        return
+    for part in walk(node):
+        if part.type not in ('scoped_identifier', 'scoped_type_identifier', 'identifier', 'type_identifier'):
+            continue
+        if part.parent.type in ('scoped_identifier', 'scoped_type_identifier'):
+            continue
+        name = source.resolve(part)
+        for prefix in INFRASTRUCTURE:
+            if name == prefix or name.startswith(prefix + '::'):
+                yield f'infrastructure {prefix}'
+        if LAYERS.intersection(name.split('::')[:-1]):
+            yield f'infrastructure {name}'
+
+
+def impurities(source, predicate, stage):
+    body = field(predicate, 'body')
+    yield from dependencies(source, body)
+    for node in walk(body):
+        if node.type == 'macro_invocation' and path(field(node, 'macro')) in (
+                'print', 'println', 'eprint', 'eprintln', 'dbg', 'env', 'include_str', 'include_bytes'):
+            yield f'infrastructure {path(field(node, "macro"))}!'
+        if node.type not in ('identifier', 'self'):
+            continue
+        decl = binding(node)
+        if decl is None:
+            if source.resolve(node) in source.globals:
+                yield f'static state {path(node)}'
+            continue
+        if decl.start_byte >= predicate.start_byte:
+            continue  # predicate parameters and locals are not captured state
+        name = path(node)
+        ty = field(decl, 'type')
+        yield from dependencies(source, ty)
+        if stage == 'state':
+            yield f'state captures {name}'
+        elif mutable(decl) or mutable(ty):
+            yield f'mutable input {name}'
+        elif source.resolve(ty) not in source.values:
+            yield f'input {name} has no verified ValueObject type'
+
+
+def arguments(call):
+    return children(field(call, 'arguments'))
+
+
+def rules(source, expr):
+    """Recover registration order, including a simple immutable local chain."""
+    items = []
+    while True:
+        current, _ = follow(expr)
+        if current is None or current.type != 'call_expression':
+            return None
+        fun = bare(field(current, 'function'))
+        args = arguments(current)
+        if fun.type == 'field_expression' and text(field(fun, 'field')) == 'and' and len(args) == 1:
+            items.append(args[0])
+            expr = field(fun, 'value')
+            continue
+        target = source.resolve(fun)
+        if target == 'dtf_seedworks::Rules::one' and len(args) == 1:
+            items.append(args[0])
+        elif target != 'dtf_seedworks::Rules::skip' or args:
+            return None
+        return list(reversed(items))
+
+
+def specification(source, arg):
+    node, alias = follow(arg)
+    if node is not None and node.type == 'closure_expression':
+        pos = position(node)
+        return alias or f'closure@{pos["line"]}:{pos["column"]}', node
+    if node is not None and path(node) and binding(node) is None:
+        name = source.resolve(node)
+        return name, source.functions.get(name)
+    return '?', None
+
+
+def matrix(row):
+    def show(items):
+        return '[' + ', '.join(items) + ']'
+    return (f'Operation = {row["operation"]}; CommandSpecs = {show(row["command"])}; '
+            f'StateSpecs = {show(row["state"])}; Skipped = {show(row["skipped"])}')
+
+
+def diagnostic(number, node, operation, rule, stage, message):
+    return {**position(node), 'id': f'QG{number}', 'severity': 'error', 'operation': operation,
+            'rule': rule, 'stage': stage, 'message': message, 'help': HELP + number}
+
+
+def analyze(data):
+    source = Source(data)
+    operations, diagnostics, gaps = [], [], []
+    purity = {}
+    for call in source.calls:
+        fun, _ = follow(field(call, 'function'))
+        if fun is None or source.resolve(fun) != 'dtf_seedworks::commit' or binding(fun) is not None:
+            continue
+        owner = next((p for p in parents(call) if p.type == 'function_item'), None)
+        operation = qualified(owner) if owner is not None else '<module>'
+        args = arguments(call)
+        if len(args) != 4:
+            gaps.append({**position(call), 'reason': 'expected four commit arguments'})
+            continue
+        row = {**position(call), 'operation': operation, 'skipped': []}
+        duplicates = []
+        for stage, expr in zip(('command', 'state'), args[2:]):
+            entries = rules(source, expr)
+            if entries is None:
+                gaps.append({**position(expr), 'reason': f'cannot resolve {stage} chain'})
+                row[stage] = ['?']
+                continue
+            row[stage] = []
+            if not entries:
+                row['skipped'].append('WithoutCommandValidation' if stage == 'command' else 'WithoutStateAssertions')
+            seen, reported = set(), set()
+            for arg in entries:
+                name, definition = specification(source, arg)
+                row[stage].append(name)
+                if definition is None:
+                    gaps.append({**position(arg), 'reason': f'cannot inspect {stage} predicate {name}'})
+                    continue
+                # Identity is the declaration, not the spelling or the closure body.
+                key = definition.start_byte
+                if key in seen and key not in reported:
+                    duplicates.append((stage, name, arg))
+                    reported.add(key)
+                seen.add(key)
+                reasons = set(impurities(source, definition, stage))
+                if reasons:
+                    at = field(definition, 'name') or definition
+                    record = purity.setdefault(key, (at, operation, name, set(), set()))
+                    record[3].add(stage)
+                    record[4].update(reasons)
+        if len(row['skipped']) == 2:
+            row['skipped'].append('WithoutValidation')
+        operations.append(row)
+        for stage, name, at in duplicates:
+            diagnostics.append(diagnostic('025', at, operation, name, stage,
+                                          f'repeated {stage} predicate {name}; {matrix(row)}'))
+    for at, operation, name, stages, reasons in purity.values():
+        diagnostics.append(diagnostic('024', at, operation, name, ','.join(sorted(stages)),
+                                      '; '.join(sorted(reasons))))
+    diagnostics.sort(key=lambda d: (d['line'], d['column'], d['id']))
+    return {'operations': operations, 'diagnostics': diagnostics, 'gaps': gaps}

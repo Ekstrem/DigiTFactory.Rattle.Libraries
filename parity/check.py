@@ -11,6 +11,7 @@ from pathlib import Path
 
 from contracts import inventory as compiler_probes
 from native import ROOT, native_tests
+from specifications import inventory as analyzer_probes
 
 
 REV = '86813b39ba50c00189b926cfbf6f0d57c764bc05'
@@ -84,16 +85,19 @@ def report(cases, gates, diagnostics):
     mapped, partial = evidence['tests'], evidence['partial_gates']
     native = native_tests()
     probes = compiler_probes()
+    clients = analyzer_probes()
     require(set(mapped) <= set(cases), f'Unknown scenarios: {set(mapped) - set(cases)}')
     require(set(partial) <= set(gates), 'Unknown QG')
 
     def link(name, gate=None):
-        if name.startswith('compile::'):
-            key = name.split('::', 1)[1]
-            require(key in probes, f'Missing compiler probe: {name}')
-            numbers, kind, path = probes[key]
+        if name.startswith(('compile::', 'analyze::')):
+            mode, key = name.split('::', 1)
+            index = probes if mode == 'compile' else clients
+            require(key in index, f'Missing {mode} probe: {name}')
+            numbers, kind, path = index[key]
             require(gate in numbers, f'Wrong gate for {name}: {gate}')
-            return f'[{kind} `{key}`]({path})'
+            mechanism = 'компилятор' if mode == 'compile' else 'анализатор'
+            return f'[{mechanism}: {kind} `{key}`]({path})'
         require(name in native, f'Missing Rattle test: {name}')
         return f'[`{name}`]({native[name]})'
 
@@ -110,9 +114,12 @@ def report(cases, gates, diagnostics):
         'У InMemory есть синхронный API и отдельный путь с фоновыми записью и проекцией; ожидание Completion блокирует вызывающий поток. '
         'Ошибки выражены через Result/Option вместо исключений. Проверки .NET-эталонов не засчитаны.', '',
         f'Отдельно [компиляционные проверки](contracts.py): {len(probes)} примеров клиента. '
-        'В строках анализаторов «допуск» означает компиляцию корректного API, «отказ» — ожидаемую причину '
+        'В строках «компилятор» допуск означает компиляцию корректного API, отказ — ожидаемую причину '
         'в отмеченной строке. Это проверка конкретных ограничений типов, не перенос Roslyn один к одному. '
         'При пропуске стадии компилятор проверяет число аргументов, но не имя пропущенной стадии.', '',
+        f'[Статический анализ](../analyzers/README.md): {len(clients)} примеров. Все обязаны компилироваться Rattle. '
+        'Допуск и отказ здесь проверяет анализатор по точным диагностикам и матрицам стадий. Некорректная комбинация '
+        'WithoutValidation после регистрации спецификаций в исходном API не имеет прямого аналога и не засчитана.', '',
         '| Проект .NET | Случаев | Есть связь | Нет связи |', '|---|---:|---:|---:|',
     ]
     for project, total in sorted(projects.items()):
@@ -138,7 +145,7 @@ def report(cases, gates, diagnostics):
         lines.append(f'| [QG-{number}]({UPSTREAM}/{path}#qg-{number}) {severity} | {rule} | {codes or "—"} | {status} |')
     lines.extend(['', '## Сценарии .NET → Rattle'])
     for project in sorted(projects):
-        header = 'Проверка компилятора' if project == 'Analyzers.Tests' else 'Нативная проверка'
+        header = 'Компилятор или статический анализ' if project == 'Analyzers.Tests' else 'Нативная проверка'
         lines.extend(['', f'### {project}', '', f'| Сценарий .NET | {header} |', '|---|---|'])
         for key, (owner, origin) in cases.items():
             if owner == project:
@@ -146,10 +153,18 @@ def report(cases, gates, diagnostics):
                 if key in mapped:
                     name = mapped[key]
                     if project == 'Analyzers.Tests':
-                        require(name.startswith('compile::'), f'Expected compiler evidence: {key}')
-                        target = link(name, key[2:5])
-                        allowed = probes[name.split('::', 1)[1]][1] == 'допуск'
-                        require(('HasNoDiagnostic' in key) == allowed, key)
+                        require(name.startswith(('compile::', 'analyze::')), f'Expected analyzer evidence: {key}')
+                        match = re.search(r'QG(\d{3})', key)
+                        gate = match[1] if match else {
+                            'Validator_WhenWarnings_IsValidBusinessResult': '018',
+                            'PureSpecification_WhenExceptionAndWithoutDependencies_HasNoDiagnostic': '024',
+                            'InputAwareValidator_WhenConstructorUsesValueObject_HasNoDiagnostic': '024',
+                        }.get(key)
+                        target = link(name, gate)
+                        mode, probe = name.split('::', 1)
+                        allowed = (probes if mode == 'compile' else clients)[probe][1] == 'допуск'
+                        require(any(token in key for token in ('HasNoDiagnostic', 'DoesNotSpeculateWarning',
+                                                              'IsValidBusinessResult')) == allowed, key)
                     else:
                         target = link(name)
                 lines.append(f'| [`{key}`]({UPSTREAM}/{origin}) | {target} |')

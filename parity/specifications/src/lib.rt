@@ -1,0 +1,100 @@
+#![dialect(Rust)]
+
+//! Compilation and analyzer probes only. Never invoke these operations.
+use dtf_seedworks::{AggregateResult, Check, Context, Model, ReadRepository, Rules, ValueObject, commit};
+use std::fs::read_to_string as load_text;
+
+#[derive(Clone, PartialEq)]
+pub struct Field(pub i32);
+
+impl ValueObject for Field {
+    fn context() -> Context { Context { name: "IProbe", microservice_version: 1 } }
+}
+
+fn first(_: &Model<Field>, _: &Model<Field>) -> Check { Check::Pass }
+fn second(_: &Model<Field>, _: &Model<Field>) -> Check { Check::Pass }
+
+fn active(_: &Model<Field>, after: &Model<Field>) -> Check {
+    if after.key().version > 0 { Check::Pass } else { Check::Block("inactive".to_string()) }
+}
+
+pub fn pure_assertion(old: &Model<Field>, next: &Model<Field>) -> AggregateResult<Field> {
+    commit(old, next, Rules::skip(), Rules::one(&active))
+}
+
+pub fn input_validator(old: &Model<Field>, next: &Model<Field>, candidate: &Field) -> AggregateResult<Field> {
+    let check = |_: &Model<Field>, _: &Model<Field>| {
+        if candidate.0 > 0 { Check::Pass } else { Check::Block("invalid".to_string()) }
+    };
+    commit(old, next, Rules::one(&check), Rules::skip())
+}
+
+pub fn input_assertion(old: &Model<Field>, next: &Model<Field>, candidate: &Field) -> AggregateResult<Field> {
+    let check = |_: &Model<Field>, _: &Model<Field>| { // state input
+        if candidate.0 > 0 { Check::Pass } else { Check::Block("invalid".to_string()) }
+    };
+    commit(old, next, Rules::skip(), Rules::one(&check))
+}
+
+pub fn configured_validator(old: &Model<Field>, next: &Model<Field>, limit: i32) -> AggregateResult<Field> {
+    let check = |_: &Model<Field>, _: &Model<Field>| { // primitive input
+        if limit > 0 { Check::Pass } else { Check::Block("invalid".to_string()) }
+    };
+    commit(old, next, Rules::one(&check), Rules::skip())
+}
+
+fn connected(_: &dyn ReadRepository<Field, ()>) -> bool { true }
+
+pub fn store_assertion(old: &Model<Field>, next: &Model<Field>, db: &dyn ReadRepository<Field, ()>)
+    -> AggregateResult<Field>
+{
+    let check = |_: &Model<Field>, _: &Model<Field>| { // injected storage
+        if connected(db) { Check::Pass } else { Check::Block("offline".to_string()) }
+    };
+    commit(old, next, Rules::skip(), Rules::one(&check))
+}
+
+fn reads_file(_: &Model<Field>, _: &Model<Field>) -> Check { // filesystem
+    if load_text("rules.txt").is_ok() { Check::Pass } else { Check::Block("missing".to_string()) }
+}
+
+pub fn file_assertion(old: &Model<Field>, next: &Model<Field>) -> AggregateResult<Field> {
+    commit(old, next, Rules::skip(), Rules::one(&reads_file))
+}
+
+pub fn duplicate_commands(old: &Model<Field>, next: &Model<Field>) -> AggregateResult<Field> {
+    commit(old, next, Rules::one(&first).and(&first), Rules::skip()) // command duplicate
+}
+
+pub fn duplicate_state(old: &Model<Field>, next: &Model<Field>) -> AggregateResult<Field> {
+    commit(old, next, Rules::skip(), Rules::one(&second).and(&second)) // state duplicate
+}
+
+pub fn distinct(old: &Model<Field>, next: &Model<Field>) -> AggregateResult<Field> {
+    let checks = Rules::one(&first).and(&second);
+    commit(old, next, checks, Rules::one(&second).and(&first))
+}
+
+pub fn dual(old: &Model<Field>, next: &Model<Field>) -> AggregateResult<Field> {
+    commit(old, next, Rules::one(&first), Rules::one(&first))
+}
+
+pub fn skip_each(old: &Model<Field>, next: &Model<Field>) -> AggregateResult<Field> {
+    let commands = Rules::skip();
+    let assertions = Rules::skip();
+    commit(old, next, commands, assertions)
+}
+
+pub fn skip_command(old: &Model<Field>, next: &Model<Field>) -> AggregateResult<Field> {
+    commit(old, next, Rules::skip(), Rules::one(&first))
+}
+
+pub fn skip_state(old: &Model<Field>, next: &Model<Field>) -> AggregateResult<Field> {
+    commit(old, next, Rules::one(&first), Rules::skip())
+}
+
+pub fn skip_all(old: &Model<Field>, next: &Model<Field>) -> AggregateResult<Field> {
+    commit(old, next, Rules::skip(), Rules::skip())
+}
+
+pub fn potentially_unused(_: &Model<Field>, _: &Model<Field>) -> Check { Check::Pass }

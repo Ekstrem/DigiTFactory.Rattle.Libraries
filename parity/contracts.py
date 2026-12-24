@@ -14,6 +14,7 @@ EVENT = r'expected .*DomainEvent.*, found .*Option'
 REJECT = {
     'missing_command': ('017', ARITY),
     'missing_state': ('017', ARITY),
+    'success_for_rejection': ('018', r'expected `Check`, found `Outcome`'),
     'direct_result': ('023', r'^`AggregateResult<Scalar>` has no visible field `decision`$'),
     'unchecked_publish': ('112', EVENT),
     'unchecked_local': ('112', EVENT),
@@ -24,6 +25,7 @@ ACCEPT = {
     'both_stages': ('017', '023'), 'state_only': ('017', '023'),
     'command_only': ('017', '023'), 'explicit_skip': ('017', '023'),
     'captured_input': ('017',), 'other_constructor': ('023',),
+    'warning_validator': ('018',),
     'typed_publish': ('112',), 'checked_publish': ('112',), 'typed_storage': ('311',),
 }
 
@@ -64,6 +66,12 @@ def correct_failure(name, code, output):
                     for reason, path, line in diagnostics))
 
 
+def help_link(gate):
+    section = {'0': '01-domain', '1': '02-domainservices', '3': '04-storage'}[gate[0]]
+    return ('https://github.com/Ekstrem/DigiTFactory.Libraries/blob/'
+            f'86813b39ba50c00189b926cfbf6f0d57c764bc05/Docs/qg/{section}.md#qg-{gate}')
+
+
 def run(bazel):
     inventory()
     args = [bazel, 'build', '--output_groups=code', '--color=no', '--curses=no', '--noshow_progress']
@@ -74,10 +82,10 @@ def run(bazel):
         build = subprocess.run([*args, f'//parity/compile:{name}'], cwd=ROOT, text=True,
                                stderr=subprocess.STDOUT, stdout=subprocess.PIPE)
         if not correct_failure(name, build.returncode, build.stdout):
-            print(f'Unexpected result for {name} (exit {build.returncode}):\n{build.stdout}', flush=True)
+            print(f'Unexpected result for {name} (exit {build.returncode}); {help_link(gate)}:\n{build.stdout}', flush=True)
             failed.append(name)
         else:
-            print(f'QG-{gate}: rejected {name} at line {location(name)} as expected', flush=True)
+            print(f'QG-{gate}: rejected {name} at line {location(name)} as expected; {help_link(gate)}', flush=True)
     if failed:
         raise SystemExit(f'Compiler controls failed: {failed}')
     print(f'Compiler controls OK: {len(ACCEPT)} accepted, {len(REJECT)} rejected')

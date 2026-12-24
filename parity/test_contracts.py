@@ -1,6 +1,6 @@
 import unittest
 
-from contracts import correct_failure, inventory, location
+from contracts import correct_failure, help_link, inventory, location
 
 
 class CompilerControls(unittest.TestCase):
@@ -31,9 +31,17 @@ class CompilerControls(unittest.TestCase):
 
     def test_each_gate_has_both_controls(self):
         controls = inventory()
-        for gate in ('017', '023', '112', '311'):
+        for gate in ('017', '018', '023', '112', '311'):
             self.assertEqual({kind for gates, kind, _ in controls.values() if gate in gates},
                              {'допуск', 'отказ'})
+
+    def test_qg018_requires_specific_type_mismatch_and_help_section(self):
+        name = 'success_for_rejection'
+        log = (f'error: expected `Check`, found `Outcome`\n'
+               f' --> parity/compile/src/{name}.rt:{location(name)}:5\n')
+        self.assertTrue(correct_failure(name, 1, log))
+        self.assertFalse(correct_failure(name, 1, log.replace('Outcome', 'bool')))
+        self.assertTrue(help_link('018').endswith('/01-domain.md#qg-018'))
 
 
 if __name__ == '__main__':
