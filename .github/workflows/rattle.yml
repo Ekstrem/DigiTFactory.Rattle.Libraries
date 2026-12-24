@@ -110,12 +110,23 @@ jobs:
       - name: Check compile-pass and compile-fail clients against real Rattle diagnostics
         working-directory: dtf
         run: python3 parity/contracts.py ../bazel
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+      - name: Build original PostgreSQL test suites and EF peer against the pinned source
+        working-directory: dtf
+        run: |
+          for side in Command Read; do
+            suite=${side}Repository.Postgres.Tests
+            dotnet build -c Release "../source-dotnet/Examples/$suite/DigiTFactory.Libraries.$suite.csproj" -p:WarningsAsErrors=NU1603
+          done
+          dotnet build -c Release compat/postgres/Reference.csproj -p:DtfSource="$GITHUB_WORKSPACE/source-dotnet" -p:WarningsAsErrors=NU1603
       - name: Exercise Rattle repositories, concurrent writes and projections on isolated PostgreSQL
         working-directory: dtf
         run: |
           ulimit -c 0
-          ../bazel build //postgres:live
-          timeout 90s bash postgres/live.sh bazel-bin/postgres/live
+          ../bazel build //postgres:live //compat/postgres:exchange
+          timeout 360s bash postgres/live.sh bazel-bin/postgres/live ../source-dotnet
       - name: Check proofs separately
         if: inputs.proofs
         working-directory: dtf

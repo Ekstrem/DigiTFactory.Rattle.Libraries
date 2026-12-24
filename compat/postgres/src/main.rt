@@ -1,0 +1,60 @@
+#![dialect(Rust)]
+
+use dtf_postgres::{Client, Error};
+use dtf_postgres::event::{EventLog, FullEventStore};
+use dtf_postgres::read::{ReadCodec, ReadStore};
+use dtf_seedworks::{Cancellation, Check, Command, EventWriter, Model, ModelRepository,
+    ReadModelStore, ReadRepository, Row, Rules, Values, commit};
+use dtf_serialization::{Scalar, ScalarCodec, Serializer, guid};
+
+struct Snapshot(Serializer<ScalarCodec>);
+
+impl ReadCodec for Snapshot {
+    type Value = Values<Scalar>;
+    fn encode(&self, values: &Values<Scalar>) -> Result<String, Error> {
+        self.0.serialize(values).map_err(Error::Serialization)
+    }
+    fn decode(&self, wire: &str) -> Result<Values<Scalar>, Error> {
+        self.0.deserialize(wire).map_err(Error::Serialization)
+    }
+}
+
+fn main() {
+    let socket = std::env::var("DTF_TEST_PG_SOCKET").unwrap();
+    let suffix = socket.strip_prefix("/tmp/dtf-pg.").unwrap();
+    assert!(suffix.len() == 8 && suffix.bytes().all(|b| b.is_ascii_alphanumeric()));
+    let dsn = format!("host={} port=5432 dbname=postgres user=dtf_ci connect_timeout=5", socket);
+    let ct = Cancellation::new();
+    let codec = || Serializer::create_default(ScalarCodec, ScalarCodec::registry().unwrap());
+    let log = EventLog::new(Client::connect(&dsn).unwrap(), "Commands").unwrap();
+    let mut repo = FullEventStore::new(log, codec());
+    let mut view = ReadStore::new(Client::connect(&dsn).unwrap(), "ReadModel", "Current", "Snapshot",
+        Snapshot(codec())).unwrap();
+    let id = guid::parse("01234567-89ab-cdef-8123-456789abcdef").unwrap();
+    let token = guid::parse("89abcdef-0123-4567-8123-000000000001").unwrap();
+    let old = repo.by_correlation(token, &ct).unwrap().unwrap();
+    let expected = Model::new(id, Command { correlation_token: token, version: 42, name: "Create".to_string(),
+        subject: "writer .NET".to_string() }, Values::new())
+        .with("name", Some(Scalar::Text("Привет O'Brien 🦀".to_string()))).with("count", Some(Scalar::Int(10)));
+    assert_eq!(old, expected);
+    assert_eq!(view.get(id, &ct), Ok(Some(Row { id, version: 42, data: expected.values().clone() })));
+    let mut seen = 0;
+    repo.log().rebuild(&ct, |e| {
+        assert_eq!(e.id, id);
+        assert_eq!(e.created_at.as_deref(), Some("2024-02-29T01:02:03.456000Z"));
+        assert_eq!(e.result.as_deref(), Some("Success"));
+        seen += 1;
+        Ok(())
+    }).unwrap();
+    assert_eq!(seen, 1);
+    let command = Command { correlation_token: guid::parse("fedcba98-7654-3210-8000-0123456789ab").unwrap(),
+        version: 93, name: "Change".to_string(), subject: "writer Rattle".to_string() };
+    let next = old.candidate(command).with("count", Some(Scalar::Int(15)));
+    let warn = |_: &Model<Scalar>, _: &Model<Scalar>| Check::Warn("review".to_string());
+    let result = commit(&old, &next, Rules::one(&warn), Rules::skip());
+    repo.save(result.event().unwrap()).unwrap();
+    let after = repo.through(id, 93, &ct).unwrap().unwrap();
+    assert_eq!(after, next);
+    assert_eq!(view.upsert_if_newer(Row { id, version: 93, data: after.values().clone() }, &ct), Ok(true));
+    println!("Rattle exchange OK");
+}

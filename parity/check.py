@@ -10,6 +10,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from contracts import inventory as compiler_probes
+from live import live_tests
 from native import ROOT, native_tests
 from specifications import inventory as analyzer_probes
 
@@ -84,6 +85,7 @@ def report(cases, gates, diagnostics):
     evidence = json.loads((HERE / 'evidence.json').read_text(encoding='utf-8'))
     mapped, partial = evidence['tests'], evidence['partial_gates']
     native = native_tests()
+    postgres = live_tests()
     probes = compiler_probes()
     clients = analyzer_probes()
     require(set(mapped) <= set(cases), f'Unknown scenarios: {set(mapped) - set(cases)}')
@@ -98,6 +100,9 @@ def report(cases, gates, diagnostics):
             require(gate in numbers, f'Wrong gate for {name}: {gate}')
             mechanism = 'компилятор' if mode == 'compile' else 'анализатор'
             return f'[{mechanism}: {kind} `{key}`]({path})'
+        if name.startswith('postgres::'):
+            require(name in postgres, f'Missing PostgreSQL scenario: {name}')
+            return f'[`{name}`]({postgres[name]})'
         require(name in native, f'Missing Rattle test: {name}')
         return f'[`{name}`]({native[name]})'
 
@@ -119,6 +124,10 @@ def report(cases, gates, diagnostics):
         'В EventBus.Serialization сравнивается [формат сообщений](../transport/src/lib.rt), а не работа '
         'брокеров. [Межъязыковой тест](../compat/transport.py) использует исходные .NET-сериализаторы Kafka '
         'и Postgres. DTO шины не заменяет запись Event Store.', '',
+        f'Отдельно [PostgreSQL](live.py): {len(postgres)} сценариев в hosted-программе, не `#[test]`. '
+        'В CI требуются [отдельный сервер](../postgres/live.sh), успешный выход и каждый маркер ровно один раз. '
+        'Вместо выбора сборки миграций EF проверяется однократная настройка функции миграции по умолчанию '
+        'или от потребителя и фактическое создание объектов БД. [Отрицательные контроли](test_live.py).', '',
         f'Отдельно [компиляционные проверки](contracts.py): {len(probes)} примеров клиента. '
         'В строках «компилятор» допуск означает компиляцию корректного API, отказ — ожидаемую причину '
         'в отмеченной строке. Это проверка конкретных ограничений типов, не перенос Roslyn один к одному. '
@@ -148,6 +157,8 @@ def report(cases, gates, diagnostics):
         elif number in ('604', '701'):
             what = 'сборка и наличие каждого теста в логе' if number == '604' else 'предупреждение для имён с менее чем двумя `_`'
             status = f'Частично: {what}, только для текущих библиотек. [CI](native.py), [контроли](test_native.py)'
+            if number == '604':
+                status += ', [PostgreSQL](live.py), [контроли live](test_live.py)'
         lines.append(f'| [QG-{number}]({UPSTREAM}/{path}#qg-{number}) {severity} | {rule} | {codes or "—"} | {status} |')
     lines.extend(['', '## Сценарии .NET → Rattle'])
     for project in sorted(projects):
@@ -172,6 +183,11 @@ def report(cases, gates, diagnostics):
                         require(any(token in key for token in ('HasNoDiagnostic', 'DoesNotSpeculateWarning',
                                                               'IsValidBusinessResult')) == allowed, key)
                     else:
+                        if project.endswith('Repository.Postgres.Tests'):
+                            require(name in postgres, f'Expected PostgreSQL live evidence: {key}')
+                            expected = 'live_read' if project.startswith('Read') else 'live_event'
+                            require(f'/{expected}.rt#' in postgres[name], f'Wrong PostgreSQL suite: {key}')
+                            require(list(mapped.values()).count(name) == 1, f'Shared PostgreSQL case: {key}')
                         target = link(name)
                 lines.append(f'| [`{key}`]({UPSTREAM}/{origin}) | {target} |')
     return '\n'.join(lines) + '\n'

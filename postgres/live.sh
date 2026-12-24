@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # CI only. No network listener, no access to existing databases, no credentials.
 set -euo pipefail
-if [[ $# != 1 || ! -x "$1" ]]; then echo 'Expected a hosted Rattle binary' >&2; exit 2; fi
+if [[ $# -lt 1 || $# -gt 2 || ! -x "$1" ]]; then echo 'Expected a hosted Rattle binary [reference checkout]' >&2; exit 2; fi
 bin=$(pg_config --bindir)
 # The distribution's client development package may be newer than its server.
 if [[ ! -x "$bin/initdb" || ! -x "$bin/pg_ctl" ]]; then
@@ -20,3 +20,6 @@ trap '"$bin/pg_ctl" -D "$data" -m fast -w stop' EXIT
 "$bin/pg_ctl" -D "$data" -o "-h '' -k $work -p 5432" -l "$work/server.log" -w start
 env -i DTF_TEST_PG_SOCKET="$work" "$1" | tee "$work/check.log"
 python3 "$(dirname "$0")/../parity/live.py" "$work/check.log"
+if [[ $# == 2 ]]; then
+    python3 "$(dirname "$0")/../compat/postgres/verify.py" "$2" "$bin" "$work"
+fi
