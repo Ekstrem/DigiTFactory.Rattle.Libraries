@@ -1,4 +1,4 @@
-use crate::{FixtureError, Journal, View};
+use crate::{FixtureError, Journal, ProjectionCheck, ProjectionFailure, View};
 use dtf_eventbus::{InMemoryBus, Subscriber};
 use dtf_seedworks::{AggregateResult, Check, Command, Context, DomainEvent, EventBusProducer, Guid, Model, Outcome, Rules, ValueObject, commit};
 
@@ -82,10 +82,21 @@ fn history_and_clean_rebuild_match_live_delivery() {
     let mut clean = View::new(project);
     assert_eq!(clean.apply(second.event().unwrap()), Err(FixtureError::ProjectionGap));
     assert!(clean.rows().is_empty());
+    ProjectionCheck::Rebuild.verify(
+        || Ok(live.rows().clone()),
+        || {
+            journal.rebuild(&mut clean)?;
+            Ok::<_, FixtureError>(clean.rows().clone())
+        },
+    ).unwrap();
     journal.rebuild(&mut clean).unwrap();
-    assert_eq!(clean.rows(), live.rows());
-    journal.rebuild(&mut clean).unwrap();
-    live.apply(second.event().unwrap()).unwrap();
+    ProjectionCheck::Redelivery.verify(
+        || Ok(clean.rows().clone()),
+        || {
+            live.apply(second.event().unwrap())?;
+            Ok::<_, FixtureError>(live.rows().clone())
+        },
+    ).unwrap();
     live.apply(first.event().unwrap()).unwrap();
     assert_eq!(clean.rows(), live.rows());
     assert_eq!(journal.len(), 3);
@@ -125,4 +136,48 @@ fn projection_failure_keeps_the_log_repairable() {
     journal.rebuild(&mut repaired).unwrap();
     assert_eq!(repaired.rows().get(&[3; 16]), Some(&(42, (5, false))));
     assert_eq!(journal.len(), 1);
+}
+
+// Testing/ProjectionCoverage.cs and Examples/Testing.Tests/ProjectionCoverageTests.cs.
+#[test]
+fn rebuild_when_equal_should_pass() {
+    assert_eq!(ProjectionCheck::Rebuild.verify(|| Ok::<_, i32>(1), || Ok(1)), Ok(()));
+}
+
+#[test]
+fn rebuild_when_different_should_report_mismatch() {
+    assert_eq!(ProjectionCheck::Rebuild.verify(|| Ok::<_, i32>(1), || Ok(2)),
+        Err(ProjectionFailure::Mismatch(ProjectionCheck::Rebuild)));
+}
+
+#[test]
+fn redelivery_when_stable_should_pass() {
+    assert_eq!(ProjectionCheck::Redelivery.verify(|| Ok::<_, i32>(5), || Ok(5)), Ok(()));
+}
+
+#[test]
+fn redelivery_when_changed_should_report_mismatch() {
+    assert_eq!(ProjectionCheck::Redelivery.verify(|| Ok::<_, i32>(5), || Ok(6)),
+        Err(ProjectionFailure::Mismatch(ProjectionCheck::Redelivery)));
+}
+
+#[test]
+fn coverage_when_capture_fails_should_not_compare_errors() {
+    let check = ProjectionCheck::Rebuild;
+    assert_eq!(check.verify(|| Err::<i32, _>(7), || panic!("second capture")),
+        Err(ProjectionFailure::Capture(7)));
+    assert_eq!(check.verify_by(|| Ok(1), || Err(8), |_, _| panic!("comparison")),
+        Err(ProjectionFailure::Capture(8)));
+}
+
+#[test]
+fn coverage_when_comparer_is_supplied_should_use_it_in_order() {
+    let order = std::cell::Cell::new(0);
+    let result = ProjectionCheck::Rebuild.verify_by(
+        || { assert_eq!(order.get(), 0); order.set(1); Ok::<_, i32>((42, 1)) },
+        || { assert_eq!(order.get(), 1); order.set(2); Ok((42, 2)) },
+        |a, b| { assert_eq!(order.get(), 2); order.set(3); a.0 == b.0 },
+    );
+    assert_eq!(order.get(), 3);
+    assert_eq!(result, Ok(()));
 }

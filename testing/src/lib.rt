@@ -4,6 +4,38 @@
 use dtf_seedworks::{DomainEvent, Guid, Model, ValueObject};
 use std::collections::BTreeMap;
 
+/// QG-707: compare two independently captured snapshots, in this order.
+/// Run either the incremental and rebuilt paths, or first and repeated delivery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectionCheck {
+    Rebuild,
+    Redelivery,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum ProjectionFailure<E> {
+    Capture(E),
+    Mismatch(ProjectionCheck),
+}
+
+impl ProjectionCheck {
+    pub fn verify<T: PartialEq, E>(self,
+        first: impl FnOnce() -> Result<T, E>, second: impl FnOnce() -> Result<T, E>,
+    ) -> Result<(), ProjectionFailure<E>> {
+        self.verify_by(first, second, |a, b| a == b)
+    }
+
+    pub fn verify_by<T, E>(self,
+        first: impl FnOnce() -> Result<T, E>, second: impl FnOnce() -> Result<T, E>,
+        equal: impl FnOnce(&T, &T) -> bool,
+    ) -> Result<(), ProjectionFailure<E>> {
+        // Even identical read errors must not be mistaken for identical projections.
+        let a = first().map_err(ProjectionFailure::Capture)?;
+        let b = second().map_err(ProjectionFailure::Capture)?;
+        if equal(&a, &b) { Ok(()) } else { Err(ProjectionFailure::Mismatch(self)) }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FixtureError {
     VersionConflict,

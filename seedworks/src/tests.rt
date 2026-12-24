@@ -131,3 +131,81 @@ fn input_only_rule_is_not_an_event_field() {
     let state_only = commit(&old, &next, Rules::skip(), Rules::one(&|_, _| Check::Pass));
     assert_eq!(state_only.outcome(), Outcome::Success);
 }
+
+#[test]
+fn command_warning_when_state_valid_should_be_publishable() {
+    let (old, next) = pair();
+    let result = commit(&old, &next, Rules::one(&|_, _| Check::Warn("command warning".to_string())),
+        Rules::one(&|_, _| Check::Pass));
+    assert_eq!(result.outcome(), Outcome::WithWarnings);
+    assert_eq!(result.reasons(), &["command warning".to_string()]);
+    assert_eq!(result.event().unwrap().reason(), "command warning");
+}
+
+#[test]
+fn commit_when_accepted_should_run_both_specifications_once() {
+    let (old, next) = pair();
+    let calls = Cell::new(0);
+    let result = commit(&old, &next, Rules::one(&|_, _| {
+        assert_eq!(calls.get(), 0);
+        calls.set(1);
+        Check::Pass
+    }), Rules::one(&|_, _| {
+        assert_eq!(calls.get(), 1);
+        calls.set(2);
+        Check::Pass
+    }));
+    assert_eq!(result.outcome(), Outcome::Success);
+    assert_eq!(calls.get(), 2);
+}
+
+#[test]
+fn commit_when_input_rejected_should_not_capture_input_or_emit() {
+    let (old, next) = pair();
+    let input = Field::Number(99);
+    let result = commit(&old, &next, Rules::one(&|_, after| {
+        if after.values().get(&"n".to_string()) == Some(&Some(input.clone())) {
+            Check::Pass
+        } else {
+            Check::Block("input mismatch".to_string())
+        }
+    }), Rules::skip());
+    assert_eq!(result.outcome(), Outcome::Exception);
+    assert_eq!(result.reasons(), &["input mismatch".to_string()]);
+    assert_eq!(result.changes(), next.values());
+    assert!(result.event().is_none());
+}
+
+fn three_fields() -> Model<Field> {
+    Model::empty([1; 16]).with("A", Some(Field::Number(0)))
+        .with("B", Some(Field::Number(1))).with("C", Some(Field::Enabled(false)))
+}
+
+#[test]
+fn commit_when_all_changed_should_include_every_key() {
+    let old = three_fields();
+    let next = old.candidate(command(50)).with("A", Some(Field::Number(2)))
+        .with("B", Some(Field::Number(5))).with("C", Some(Field::Enabled(true)));
+    let result = commit(&old, &next, Rules::skip(), Rules::skip());
+    assert_eq!(result.changes().len(), 3);
+    assert_eq!(result.changes(), next.values());
+    assert_eq!(old, three_fields());
+}
+
+#[test]
+fn commit_when_subset_changed_should_omit_equal_values() {
+    let old = three_fields();
+    let next = old.candidate(command(50)).with("B", Some(Field::Number(9)));
+    let result = commit(&old, &next, Rules::skip(), Rules::skip());
+    assert_eq!(result.changes().len(), 1);
+    assert_eq!(result.changes().get(&"B".to_string()), Some(&Some(Field::Number(9))));
+}
+
+#[test]
+fn commit_when_nothing_changed_should_return_empty_delta() {
+    let old = three_fields();
+    let next = three_fields().candidate(command(50));
+    let result = commit(&old, &next, Rules::skip(), Rules::skip());
+    assert!(result.changes().is_empty());
+    assert!(result.event().unwrap().changes().is_empty());
+}
