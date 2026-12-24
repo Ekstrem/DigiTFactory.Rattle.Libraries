@@ -120,6 +120,14 @@ bazel build //transport:transport_probe
 python3 compat/transport.py compat/event-dotnet/bin/Release/net8.0/Reference.dll bazel-bin/transport/transport_probe
 ```
 
+## Проверка границы с PostgreSQL
+
+[dtf_postgres](postgres/src/lib.rt) — синхронное соединение с `libpq`, **пока не репозитории**. Один `Client` на соединение; `query` принимает одну доверенную SQL-инструкцию и до 128 текстовых параметров (`None` — SQL NULL). Не подставляй пользовательский ввод в текст запроса. Ответ целиком в памяти. `Rows::get` различает отсутствующее значение, пустую строку и выход за пределы. Данные результатов принадлежат `Rows`, а не `Client`. Верни `ROLLBACK` после ошибки транзакции; не засчитывай успешную отправку SQL как подтверждение операции. Не повторяй запись после `Error::Unknown` без сверки с БД. Нет пула, асинхронной отмены, `COPY` и автоматического восстановления соединения.
+
+Отдельная проверка на одноразовом Linux runner **не от root**: нужны заголовки `libpq-dev`, сервер и `pg_config` той же установки. `bazel build //postgres:live`, затем `bash postgres/live.sh bazel-bin/postgres/live`. [Сценарий](postgres/live.sh) создаёт свой временный кластер с закрытым Unix-сокетом, без TCP, останавливает его при выходе. Не направляй этот тест на существующую БД. [Программа](postgres/src/live.rt) проверяет реальные параметры, две сессии, видимость записи, откат, фиксацию, JSONB и SQLSTATE. Её проверяют отдельно от `#[test]` и покрытия исходных репозиториев.
+
+Связывание с C использует [hosted ABI Rattle](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/compiler/backend/abi/ffi/README.md) и сгенерированные Rust-адаптеры. [Граница C](postgres/pq.c), системные библиотеки и внешняя сборочная цепочка требуют доверия. Это **не доказанная** конфигурация. Исполняемая цель над этой библиотекой тоже должна быть hosted (`cc_deps = []`, `proved = False`).
+
 ## Сборка
 
 Нужны Linux x86-64 с AVX2, Bazelisk как `bazel` и соседняя копия upstream `../rattle` на `3237c1496bb7566637d2bacf51c67d8c984d4e56`. Собери компилятор [по инструкции upstream](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/README.md#building-from-source). Ожидаемый путь: `../rattle/rattle/build/rattle`. Из корня этой библиотеки:

@@ -109,6 +109,12 @@ jobs:
       - name: Check compile-pass and compile-fail clients against real Rattle diagnostics
         working-directory: dtf
         run: python3 parity/contracts.py ../bazel
+      - name: Exercise the hosted Rattle libpq boundary on an isolated PostgreSQL server
+        working-directory: dtf
+        run: |
+          ulimit -c 0
+          ../bazel build //postgres:live
+          timeout 90s bash postgres/live.sh bazel-bin/postgres/live
       - name: Check proofs separately
         if: inputs.proofs
         working-directory: dtf

@@ -1,0 +1,28 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+cc_library(
+    name = "pq",
+    srcs = ["pq.c"],
+    copts = ["-Wall", "-Wextra", "-Werror"],
+    linkopts = ["-lpq"],
+)
+
+rattle_library(
+    name = "dtf_postgres",
+    srcs = glob(["src/*.rt"], exclude = ["src/live.rt"]),
+    deps = ["@rattle//library/std"],
+    cc_deps = [":pq"],
+    visibility = ["//visibility:public"],
+)
+
+rattle_binary(
+    name = "live",
+    root = "src/live.rt",
+    srcs = ["src/live.rt"],
+    deps = ["@rattle//library/std", ":dtf_postgres"],
+    cc_deps = [],
+    foreign_stack = 1048576,
+    proved = False,
+    tags = ["manual"],
+)

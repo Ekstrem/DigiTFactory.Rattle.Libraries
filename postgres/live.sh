@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# CI only. No network listener, no access to existing databases, no credentials.
+set -euo pipefail
+if [[ $# != 1 || ! -x "$1" ]]; then echo 'Expected a hosted Rattle binary' >&2; exit 2; fi
+bin=$(pg_config --bindir)
+for tool in initdb pg_ctl; do test -x "$bin/$tool"; done
+umask 077
+work=$(mktemp -d /tmp/dtf-pg.XXXXXXXX)
+data="$work/data"
+"$bin/initdb" -D "$data" --username=dtf_ci --encoding=UTF8 --locale=C --auth-local=trust --auth-host=reject >/dev/null
+trap '"$bin/pg_ctl" -D "$data" -m fast -w stop' EXIT
+"$bin/pg_ctl" -D "$data" -o "-h '' -k $work -p 5432" -l "$work/server.log" -w start
+env -i DTF_TEST_PG_SOCKET="$work" "$1"

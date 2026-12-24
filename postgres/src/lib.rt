@@ -1,0 +1,121 @@
+#![dialect(Rust)]
+
+//! Blocking, connection-local libpq boundary. No automatic reconnect or write retry.
+//! Do not put SQL, parameters, connection strings or server messages in errors.
+
+unsafe extern "C" {
+    fn dtf_pg_open(config: &[u8]) -> *mut u8;
+    fn dtf_pg_close(db: *mut u8);
+    fn dtf_pg_exec(db: *mut u8, sql: &[u8], params: &[u8]) -> *mut u8;
+    fn dtf_pg_status(result: *mut u8, state: &mut [u8]) -> i32;
+    fn dtf_pg_rows(result: *mut u8) -> i32;
+    fn dtf_pg_columns(result: *mut u8) -> i32;
+    fn dtf_pg_cell(result: *mut u8, row: i32, col: i32, out: &mut [u8]) -> i32;
+    fn dtf_pg_clear(result: *mut u8);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Connect, Nul, TooManyParameters, Server([u8; 5]), Bounds, Encoding,
+    /// Connection lost or no supported result. Never assume a write rolled back.
+    Unknown,
+}
+
+pub struct Client {
+    raw: *mut u8,
+    usable: bool,
+}
+
+pub struct Rows {
+    raw: *mut u8,
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        // Only connect creates a Client. The connection is unique and never exposed.
+        unsafe { dtf_pg_close(self.raw); }
+    }
+}
+
+impl Drop for Rows {
+    fn drop(&mut self) {
+        // PQexecParams results outlive the connection and are independently owned.
+        unsafe { dtf_pg_clear(self.raw); }
+    }
+}
+
+fn append_text(buffer: &mut Vec<u8>, text: &str) -> Result<(), Error> {
+    if text.as_bytes().contains(&0) { return Err(Error::Nul); }
+    buffer.extend_from_slice(text.as_bytes());
+    buffer.push(0);
+    Ok(())
+}
+
+impl Client {
+    /// Trusted libpq connection parameters. Choose a finite connect_timeout at the caller.
+    pub fn connect(config: &str) -> Result<Self, Error> {
+        if config.trim().is_empty() { return Err(Error::Connect); }
+        let mut bytes = Vec::new();
+        append_text(&mut bytes, config)?;
+        // The C adapter validates the terminator and retains no references to bytes.
+        let raw = unsafe { dtf_pg_open(&bytes) };
+        if raw.is_null() { return Err(Error::Connect); }
+        Ok(Self { raw, usable: true })
+    }
+
+    /// One trusted statement, PostgreSQL $1..$128 text parameters. No COPY or pipeline.
+    pub fn query(&mut self, sql: &str, values: &[Option<&str>]) -> Result<Rows, Error> {
+        if !self.usable { return Err(Error::Unknown); }
+        if values.len() > 128 { return Err(Error::TooManyParameters); }
+        let mut statement = Vec::new();
+        append_text(&mut statement, sql)?;
+        let mut params = Vec::new();
+        for value in values {
+            match value {
+                None => params.push(0),
+                Some(text) => {
+                    params.push(1);
+                    append_text(&mut params, text)?;
+                }
+            }
+        }
+        // This is the only mutable connection borrow. PQexecParams completes before return.
+        let raw = unsafe { dtf_pg_exec(self.raw, &statement, &params) };
+        if raw.is_null() {
+            self.usable = false;
+            return Err(Error::Unknown);
+        }
+        let rows = Rows { raw };
+        let mut state = [0; 5];
+        // Keep the result alive through the status check; Drop also runs on the error paths.
+        match unsafe { dtf_pg_status(rows.raw, &mut state) } {
+            1 | 2 => Ok(rows),
+            0 => Err(Error::Server(state)),
+            _ => {
+                self.usable = false;
+                Err(Error::Unknown)
+            }
+        }
+    }
+}
+
+impl Rows {
+    pub fn len(&self) -> usize { unsafe { dtf_pg_rows(self.raw) as usize } }
+    pub fn columns(&self) -> usize { unsafe { dtf_pg_columns(self.raw) as usize } }
+
+    pub fn get(&self, row: usize, column: usize) -> Result<Option<String>, Error> {
+        if row >= self.len() || column >= self.columns() { return Err(Error::Bounds); }
+        let mut data = Vec::new();
+        // The immutable PGresult owns the cell until Drop. The adapter checks both
+        // indices and never copies unless the supplied slice is exactly the right length.
+        let size = unsafe { dtf_pg_cell(self.raw, row as i32, column as i32, &mut data) };
+        if size == -1 { return Ok(None); }
+        if size < 0 { return Err(Error::Bounds); }
+        if size > 0 {
+            data.resize(size as usize, 0);
+            let copied = unsafe { dtf_pg_cell(self.raw, row as i32, column as i32, &mut data) };
+            if copied != size { return Err(Error::Bounds); }
+        }
+        Ok(Some(String::from_utf8(data).map_err(|_| Error::Encoding)?))
+    }
+}
