@@ -1,0 +1,128 @@
+use crate::{FixtureError, Journal, View};
+use dtf_eventbus::{InMemoryBus, Subscriber};
+use dtf_seedworks::{AggregateResult, Check, Command, Context, DomainEvent, EventBusProducer, Guid, Model, Outcome, Rules, ValueObject, commit};
+
+// Test fixture only. Two independent fields force replay to merge, not replace.
+#[derive(Clone, Debug, PartialEq)]
+enum Field {
+    Number(i32),
+    Flag(bool),
+}
+
+impl ValueObject for Field {
+    fn context() -> Context { Context { name: "IFixture", microservice_version: 1 } }
+}
+
+fn command(version: i64) -> Command {
+    Command { version, correlation_token: [5; 16], name: "Change".to_string(), subject: "test".to_string() }
+}
+
+fn change(old: &Model<Field>, version: i64, n: i32) -> AggregateResult<Field> {
+    let next = old.candidate(command(version)).with("n", Some(Field::Number(n)));
+    commit(old, &next, Rules::skip(), Rules::one(&|_, after| {
+        match after.values().get(&"n".to_string()) {
+            Some(Some(Field::Number(value))) if *value > 0 => Check::Pass,
+            Some(Some(Field::Number(0))) => Check::Warn("zero".to_string()),
+            _ => Check::Block("invalid".to_string()),
+        }
+    }))
+}
+
+type Row = (i32, bool);
+
+fn project(previous: Option<&Row>, event: &DomainEvent<Field>) -> Result<Row, FixtureError> {
+    let mut row = previous.copied().unwrap_or((0, false));
+    for (key, value) in event.changes() {
+        match (key.as_str(), value) {
+            ("n", Some(Field::Number(n))) => row.0 = *n,
+            ("flag", Some(Field::Flag(flag))) => row.1 = *flag,
+            _ => return Err(FixtureError::InvalidDelta),
+        }
+    }
+    Ok(row)
+}
+
+fn send(journal: &mut Journal<Field>, view: &mut View<Field, Row>, result: &AggregateResult<Field>)
+    -> Result<Vec<FixtureError>, FixtureError>
+{
+    let mut save = |event: &DomainEvent<Field>| journal.append(event);
+    let mut apply = |event: &DomainEvent<Field>| view.apply(event);
+    let mut bus = InMemoryBus::new();
+    bus.subscribe(Subscriber::Observer(&mut apply));
+    bus.subscribe(Subscriber::Durable(&mut save));
+    assert!(bus.has_durable());
+    match result.event() {
+        None => Ok(Vec::new()),
+        Some(event) => bus.publish_durable(event),
+    }
+}
+
+#[test]
+fn history_and_clean_rebuild_match_live_delivery() {
+    let a: Guid = [1; 16];
+    let b: Guid = [2; 16];
+    let mut journal = Journal::new();
+    let mut live = View::new(project);
+    let first = change(&Model::empty(a), 42, 7);
+    assert!(send(&mut journal, &mut live, &first).unwrap().is_empty());
+    let old = journal.load(a).unwrap();
+    let next = old.candidate(command(50)).with("flag", Some(Field::Flag(true)));
+    let second = commit(&old, &next, Rules::skip(), Rules::skip());
+    assert!(send(&mut journal, &mut live, &second).unwrap().is_empty());
+    let other = change(&Model::empty(b), 42, 0);
+    assert_eq!(other.outcome(), Outcome::WithWarnings);
+    assert!(send(&mut journal, &mut live, &other).unwrap().is_empty());
+    assert!(journal.at(a, 41).is_none());
+    assert_eq!(journal.at(a, 42), Some(old.clone()));
+    assert_eq!(journal.at(a, 49), Some(old));
+    assert_eq!(journal.load(a), Some(next));
+    assert_eq!(live.rows().get(&a), Some(&(50, (7, true))));
+    assert_eq!(live.rows().get(&b), Some(&(42, (0, false))));
+
+    let mut clean = View::new(project);
+    assert_eq!(clean.apply(second.event().unwrap()), Err(FixtureError::ProjectionGap));
+    assert!(clean.rows().is_empty());
+    journal.rebuild(&mut clean).unwrap();
+    assert_eq!(clean.rows(), live.rows());
+    journal.rebuild(&mut clean).unwrap();
+    live.apply(second.event().unwrap()).unwrap();
+    live.apply(first.event().unwrap()).unwrap();
+    assert_eq!(clean.rows(), live.rows());
+    assert_eq!(journal.len(), 3);
+}
+
+#[test]
+fn rejection_and_conflicts_do_not_mutate_either_store() {
+    let mut journal = Journal::new();
+    let mut view = View::new(project);
+    let old = Model::empty([1; 16]);
+    let rejection = change(&old, 20, -1);
+    assert_eq!(rejection.outcome(), Outcome::Exception);
+    send(&mut journal, &mut view, &rejection).unwrap();
+    assert!(view.rows().is_empty());
+    assert_eq!(journal.len(), 0);
+    send(&mut journal, &mut view, &change(&old, 42, 1)).unwrap();
+    let saved = journal.load(old.key().id).unwrap();
+    let stale = change(&old, 100, 2);
+    let duplicate = change(&saved, 42, 3);
+    let backwards = change(&saved, 40, 4);
+    for attempt in [&stale, &duplicate, &backwards] {
+        assert_eq!(send(&mut journal, &mut view, attempt), Err(FixtureError::VersionConflict));
+    }
+    assert_eq!(journal.len(), 1);
+    assert_eq!(view.rows().get(&old.key().id), Some(&(42, (1, false))));
+}
+
+#[test]
+fn projection_failure_keeps_the_log_repairable() {
+    let mut journal = Journal::new();
+    let mut broken = View::new(|_, _| Err(FixtureError::InvalidDelta));
+    let event = change(&Model::empty([3; 16]), 42, 5);
+    let errors = send(&mut journal, &mut broken, &event).unwrap();
+    assert_eq!(errors, vec![FixtureError::InvalidDelta]);
+    assert!(broken.rows().is_empty());
+    let mut repaired = View::new(project);
+    journal.rebuild(&mut repaired).unwrap();
+    assert_eq!(repaired.rows().get(&[3; 16]), Some(&(42, (5, false))));
+    assert_eq!(journal.len(), 1);
+}

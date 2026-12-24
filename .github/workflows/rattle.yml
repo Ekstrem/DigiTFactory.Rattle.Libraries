@@ -16,6 +16,8 @@ jobs:
   native:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    env:
+      LIBRARIES: //seedworks:dtf_seedworks //eventbus:dtf_eventbus //testing:dtf_testing
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -40,11 +42,11 @@ jobs:
           chmod +x bazel rattle/rattle/build/rattle
       - name: Compile Rattle libraries without proofs
         working-directory: dtf
-        run: ../bazel build --output_groups=code //seedworks:dtf_seedworks //eventbus:dtf_eventbus
+        run: ../bazel build --output_groups=code $LIBRARIES
       - name: Run native Rattle tests without proofs
         working-directory: dtf
-        run: ../bazel test --keep_going --test_output=all //seedworks:seedworks_test //eventbus:eventbus_test
+        run: ../bazel test --keep_going --test_output=all //seedworks:seedworks_test //eventbus:eventbus_test //testing:testing_test
       - name: Check proofs separately
         if: inputs.proofs
         working-directory: dtf
-        run: ../bazel build //seedworks:dtf_seedworks //eventbus:dtf_eventbus
+        run: ../bazel build $LIBRARIES

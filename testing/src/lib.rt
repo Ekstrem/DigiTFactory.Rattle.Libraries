@@ -1,0 +1,97 @@
+#![dialect(Rust)]
+
+//! In-process fixtures for event-sourcing tests, not durable storage.
+use dtf_seedworks::{DomainEvent, Guid, Model, ValueObject};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FixtureError {
+    VersionConflict,
+    ProjectionGap,
+    InvalidDelta,
+}
+
+/// Global replay order is deterministic even for different IDs at the same time.
+pub struct Journal<V> {
+    events: BTreeMap<(i64, Guid), DomainEvent<V>>,
+    latest: BTreeMap<Guid, i64>,
+}
+
+impl<V: ValueObject> Journal<V> {
+    pub fn new() -> Self {
+        Self { events: BTreeMap::new(), latest: BTreeMap::new() }
+    }
+
+    pub fn len(&self) -> usize { self.events.len() }
+
+    pub fn append(&mut self, event: &DomainEvent<V>) -> Result<(), FixtureError> {
+        let id = event.id();
+        let current = self.latest.get(&id).copied().unwrap_or(0);
+        let version = event.command().version;
+        if event.version() != current || version <= current {
+            return Err(FixtureError::VersionConflict);
+        }
+        self.events.insert((version, id), event.clone());
+        self.latest.insert(id, version);
+        Ok(())
+    }
+
+    /// FullES through an inclusive command timestamp. No republishing on replay.
+    pub fn at(&self, id: Guid, through: i64) -> Option<Model<V>> {
+        let mut state = Model::empty(id);
+        for event in self.events.values() {
+            if event.command().version > through { break; }
+            if event.id() != id { continue; }
+            let mut values = state.values().clone();
+            for (key, value) in event.changes() {
+                values.insert(key.clone(), value.clone());
+            }
+            state = Model::new(id, event.command().clone(), values);
+        }
+        if state.key().version == 0 { None } else { Some(state) }
+    }
+
+    pub fn load(&self, id: Guid) -> Option<Model<V>> {
+        self.at(id, i64::MAX)
+    }
+
+    /// Use the same projector as the live handler. Clear only when testing a clean rebuild.
+    pub fn rebuild<R>(&self, view: &mut View<V, R>) -> Result<(), FixtureError> {
+        for event in self.events.values() {
+            view.apply(event)?;
+        }
+        Ok(())
+    }
+}
+
+/// One versioned row per aggregate. No tombstones or cross-stream joins in this fixture.
+pub struct View<V, R> {
+    rows: BTreeMap<Guid, (i64, R)>,
+    project: fn(Option<&R>, &DomainEvent<V>) -> Result<R, FixtureError>,
+}
+
+impl<V, R> View<V, R> {
+    pub fn new(project: fn(Option<&R>, &DomainEvent<V>) -> Result<R, FixtureError>) -> Self {
+        Self { rows: BTreeMap::new(), project }
+    }
+
+    pub fn rows(&self) -> &BTreeMap<Guid, (i64, R)> { &self.rows }
+
+    pub fn apply(&mut self, event: &DomainEvent<V>) -> Result<(), FixtureError> {
+        let id = event.id();
+        let version = event.command().version;
+        let (current, row) = match self.rows.get(&id) {
+            Some((stamp, data)) => (*stamp, Some(data)),
+            None => (0, None),
+        };
+        if version <= current { return Ok(()); }
+        // A delta cannot repair a missing predecessor by itself.
+        if event.version() != current { return Err(FixtureError::ProjectionGap); }
+        let projected = (self.project)(row, event)?;
+        self.rows.insert(id, (version, projected));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -19,13 +19,19 @@ let result = commit(&old, &next, Rules::one(&can_change), Rules::one(&valid_stat
 
 Как и в исходной библиотеке, пустой список подписчиков не является ошибкой шины: при подключении Event Store **обязательно** проверяй `has_durable()`. `publish` — только совместимость с наблюдателями, не путь записи команд. Подписчик `Both` при `publish_durable` получает только `save`. Отличия от .NET: вместо `Task` — синхронное завершение, вместо исключений обработчика — `Result`; `panic!` не перехватывается. См. [тесты доставки](eventbus/src/tests.rt).
 
+## Проверочный стенд
+
+`dtf_testing` — журнал и одна текущая строка проекции на ID **в памяти**, не драйвер БД. [Сквозной тест](testing/src/tests.rt) проводит изменение через `commit` → `InMemoryBus` → `Journal.append` → `View.apply`, читает историю на границе `42 → 50`, сравнивает все строки после чистого и повторного `rebuild`. Дополнительно проверяются отказ команды, конкурирующая запись, повтор, разрыв потока и восстановление после сбоя проекции.
+
+Журнал требует начальную версию 0 и строго возрастающие отметки внутри ID. `at` включает указанную версию. `View` пропускает повторы и устаревшие дельты; если не хватает предшественника, возвращает `ProjectionGap`, а не применяет неполное состояние. Для чистого Rebuild создай новый `View` с тем же проектором. Тестовый журнал теряется при завершении процесса.
+
 ## Сборка
 
 Нужны Linux x86-64 с AVX2, Bazelisk как `bazel` и соседняя копия upstream `../rattle` на `3237c1496bb7566637d2bacf51c67d8c984d4e56`. Собери компилятор [по инструкции upstream](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/README.md#building-from-source). Ожидаемый путь: `../rattle/rattle/build/rattle`. Из корня этой библиотеки:
 
 ```sh
-bazel build --output_groups=code //seedworks:dtf_seedworks //eventbus:dtf_eventbus
-bazel test --test_output=all //seedworks:seedworks_test //eventbus:eventbus_test
+bazel build --output_groups=code //seedworks:dtf_seedworks //eventbus:dtf_eventbus //testing:dtf_testing
+bazel test --test_output=all //seedworks:seedworks_test //eventbus:eventbus_test //testing:testing_test
 ```
 
 Обе команды **без доказательств**. Тесты запускай в одноразовой изолированной среде. Для отдельной попытки проверки доказательств библиотеки убери `--output_groups=code`. Стандартная проверка безопасности сама по себе не доказывает бизнес-правила.
