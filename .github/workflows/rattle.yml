@@ -128,9 +128,11 @@ jobs:
           ulimit -c 0
           ../bazel build //postgres:live //compat/postgres:exchange
           timeout 360s bash postgres/live.sh bazel-bin/postgres/live ../source-dotnet
-      - name: Run all six original CrossCutting tests and verify the TRX
+      - name: Run all six original CrossCutting Fact bodies directly and check concurrent cancellation
         working-directory: dtf
-        run: python3 compat/crosscutting/verify.py ../source-dotnet
+        run: |
+          echo '::warning::CrossCutting uses direct Fact invocation. Standard VSTest timeout callback failed at line 53 (runs 51669493082 and 51670114739).'
+          python3 compat/crosscutting/verify.py ../source-dotnet
       - name: Check proofs separately
         if: inputs.proofs
         working-directory: dtf

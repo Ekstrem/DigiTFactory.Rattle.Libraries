@@ -8,5 +8,6 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="$(DtfSource)/CrossCutting/DigiTFactory.Libraries.CrossCutting.csproj" />
+    <ProjectReference Include="$(DtfSource)/Examples/CrossCutting.Tests/DigiTFactory.Libraries.CrossCutting.Tests.csproj" />
   </ItemGroup>
 </Project>

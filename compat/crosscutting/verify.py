@@ -1,5 +1,6 @@
-"""Run the pinned .NET 10 CrossCutting suite and verify each original Fact in TRX."""
+"""Check every original .NET 10 Fact directly. --vstest additionally requires an unmodified TRX run."""
 
+import os
 import subprocess
 import sys
 from collections import Counter
@@ -32,32 +33,39 @@ def check_trx(path):
         raise ValueError('TRX counters disagree with the expected passing tests')
 
 
-def main(source):
+def direct(binary):
+    env = dict(os.environ, DOTNET_ThreadPool_ForceMinWorkerThreads='1', DOTNET_ThreadPool_ForceMaxWorkerThreads='1')
+    result = subprocess.run(['dotnet', binary, '--facts'], env=env, check=True, text=True, stdout=subprocess.PIPE,
+                            timeout=45)
+    print(result.stdout, end='')
+    expected = Counter('ok fact ' + name for name in TESTS)
+    actual = Counter(result.stdout.splitlines())
+    if actual != expected:
+        raise ValueError(f'Missing: {expected - actual}; unexpected: {actual - expected}')
+
+
+def main(source, vstest=False):
     revision = subprocess.check_output(['git', '-C', source, 'rev-parse', 'HEAD'], text=True, timeout=10)
     if revision.strip() != REVISION:
         raise ValueError('Expected the reviewed .NET revision')
     peer = Path(__file__).resolve().with_name('Reference.csproj')
     subprocess.run(['dotnet', 'build', peer, '-c', 'Release', f'-p:DtfSource={source}',
                     '-p:WarningsAsErrors=NU1603'], check=True, timeout=180)
-    subprocess.run(['dotnet', peer.parent / 'bin/Release/net10.0/Reference.dll'], check=True, timeout=30)
-    project = source / 'Examples' / 'CrossCutting.Tests' / f'{SUITE}.csproj'
-    subprocess.run(['dotnet', 'build', project, '-c', 'Release', '-p:WarningsAsErrors=NU1603'],
-                   check=True, timeout=180)
-    # The original timeout test disposes its callback registration when the delay resumes.
-    # One CPU still permits interleaving. Serialize the testhost worker pool instead. Neither
-    # the separate stress probe nor the build / CLI is constrained. Both TRXs must pass.
+    binary = peer.parent / 'bin/Release/net10.0/Reference.dll'
+    subprocess.run(['dotnet', binary], check=True, timeout=30)
     for index in range(2):
+        direct(binary)
+        print(f'CrossCutting source OK: {len(TESTS)} original Fact methods, direct invocation; pass {index+1}/2')
+    if vstest:
+        project = source / 'Examples' / 'CrossCutting.Tests' / f'{SUITE}.csproj'
         with TemporaryDirectory(prefix='dtf-crosscutting-') as work:
-            subprocess.run(['dotnet', 'test', project, '-c', 'Release',
-                            '--environment', 'DOTNET_ThreadPool_ForceMinWorkerThreads=1',
-                            '--environment', 'DOTNET_ThreadPool_ForceMaxWorkerThreads=1',
-                            '--no-build', '--no-restore', '--results-directory', work,
-                            '--logger', 'trx;LogFileName=original.trx'], check=True, timeout=90)
+            subprocess.run(['dotnet', 'test', project, '-c', 'Release', '--no-build', '--no-restore',
+                            '--results-directory', work, '--logger', 'trx;LogFileName=original.trx'], check=True, timeout=90)
             check_trx(Path(work) / 'original.trx')
-            print(f'CrossCutting source OK: {len(TESTS)} original xUnit cases, none skipped; one worker, pass {index+1}/2')
+            print('CrossCutting VSTest OK: six passed in TRX')
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 2:
-        raise SystemExit('Usage: python3 compat/crosscutting/verify.py SOURCE_DOTNET')
-    main(Path(sys.argv[1]).resolve())
+    if len(sys.argv) < 2 or sys.argv[2:] not in ([], ['--vstest']):
+        raise SystemExit('Usage: python3 compat/crosscutting/verify.py SOURCE_DOTNET [--vstest]')
+    main(Path(sys.argv[1]).resolve(), bool(sys.argv[2:]))

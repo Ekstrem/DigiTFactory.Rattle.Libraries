@@ -1,7 +1,7 @@
 import unittest
 from io import BytesIO
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from xml.etree import ElementTree as ET
 
 if __package__:
@@ -70,20 +70,27 @@ class CrossCuttingControls(unittest.TestCase):
         for fail_at in (1, 2):
             calls = []
 
-            def execute(args, check, timeout):
+            def execute(args, check, timeout, **kwargs):
                 self.assertTrue(check)
-                if args[:2] == ['dotnet', 'test']:
-                    self.assertIn('DOTNET_ThreadPool_ForceMaxWorkerThreads=1', args)
-                    self.assertNotIn('--filter', args)
+                if args[-1] == '--facts':
+                    self.assertEqual(kwargs['env']['DOTNET_ThreadPool_ForceMaxWorkerThreads'], '1')
                     calls.append(args)
-                    output = Path(args[args.index('--results-directory') + 1]) / 'original.trx'
-                    output.write_bytes(trx(self.passed if len(calls) != fail_at else []).getvalue())
+                    return Mock(stdout='' if len(calls) == fail_at else '\n'.join('ok fact '+t for t in verify.TESTS))
 
             with patch.object(verify.subprocess, 'check_output', return_value=verify.REVISION), \
                     patch.object(verify.subprocess, 'run', side_effect=execute), \
                     patch('builtins.print'), self.assertRaisesRegex(ValueError, 'Missing'):
                 verify.main(Path('source-dotnet'))
             self.assertEqual(len(calls), fail_at)
+
+    def test_direct_markers_are_exact(self):
+        good = ['ok fact ' + t for t in verify.TESTS]
+        for i, marker in enumerate(good):
+            rest = good[:i] + good[i+1:]
+            for bad in [rest, good + [marker], rest + [rest[0]], rest + ['skip ' + marker]]:
+                with patch.object(verify.subprocess, 'run', return_value=Mock(stdout='\n'.join(bad))), \
+                        patch('builtins.print'), self.assertRaisesRegex(ValueError, 'Missing'):
+                    verify.direct('reference')
 
 
 if __name__ == '__main__':

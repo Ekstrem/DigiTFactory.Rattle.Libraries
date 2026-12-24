@@ -1,6 +1,35 @@
 using DigiTFactory.Libraries.CrossCutting.Resilience;
+using DigiTFactory.Libraries.CrossCutting.Tests;
 using Polly;
 using Polly.Timeout;
+using System.Reflection;
+using Xunit;
+
+// These six Facts are parameterless Task methods without fixtures. Invoke the original compiled
+// bodies, not translated assertions. No VSTest, synchronization context or xUnit scheduling here.
+if (args is ["--facts"])
+{
+    ThreadPool.GetMaxThreads(out var workers, out _);
+    if (workers != 1) throw new InvalidOperationException("Expected exactly one worker for the serial baseline");
+    var methods = typeof(ResiliencePoliciesTests).Assembly.GetTypes()
+        .SelectMany(t => t.GetMethods(BindingFlags.DeclaredOnly | BindingFlags.Instance | BindingFlags.Public))
+        .Where(m => m.GetCustomAttribute<FactAttribute>() != null)
+        .OrderBy(m => m.DeclaringType!.FullName).ThenBy(m => m.Name).ToArray();
+    if (methods.Length != 6) throw new InvalidOperationException("Expected exactly six Facts");
+    foreach (var method in methods)
+    {
+        var type = method.DeclaringType!;
+        var fact = method.GetCustomAttribute<FactAttribute>()!;
+        if (fact.GetType() != typeof(FactAttribute) || fact.Skip != null || method.ReturnType != typeof(Task)
+            || method.GetParameters().Length != 0 || type.GetInterfaces().Length != 0)
+            throw new InvalidOperationException($"Unsupported test lifecycle: {method.Name}");
+        var instance = Activator.CreateInstance(type)!;
+        await (Task)method.Invoke(instance, null)!;
+        Console.WriteLine($"ok fact {type.FullName}.{method.Name}");
+    }
+    return;
+}
+if (args.Length != 0) throw new ArgumentException("Unexpected mode");
 
 // Additional concurrent check, not a substitute for any of the six unmodified xUnit tests.
 var pipeline = new ResiliencePipelineBuilder()
