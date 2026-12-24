@@ -21,6 +21,7 @@ rattle_library(
 rattle_test(
     name = "integration_test",
     crate = ":dtf_journal_integration_tests",
+    testonly = True,  # Propagate to both rattle_binary harnesses.
     proved = False,
     size = "small",
 )

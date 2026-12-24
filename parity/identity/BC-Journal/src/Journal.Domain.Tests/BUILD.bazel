@@ -15,6 +15,7 @@ rattle_library(
 rattle_test(
     name = "domain_test",
     crate = ":dtf_journal_domain_tests",
+    testonly = True,  # Propagate to both rattle_binary harnesses.
     proved = False,
     size = "small",
 )
