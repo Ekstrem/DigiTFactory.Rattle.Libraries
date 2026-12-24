@@ -11,8 +11,8 @@ cc_library(
 
 rattle_library(
     name = "dtf_postgres",
-    srcs = glob(["src/*.rt"], exclude = ["src/live.rt"]),
-    deps = ["@rattle//library/std"],
+    srcs = glob(["src/*.rt"], exclude = ["src/live*.rt"]),
+    deps = ["@rattle//library/std", "//seedworks:dtf_seedworks", "//serialization:dtf_serialization"],
     cc_deps = [":dtf_pq_adapter"],
     visibility = ["//visibility:public"],
 )
@@ -20,8 +20,11 @@ rattle_library(
 rattle_binary(
     name = "live",
     root = "src/live.rt",
-    srcs = ["src/live.rt"],
-    deps = ["@rattle//library/std", ":dtf_postgres"],
+    srcs = glob(["src/live*.rt"]),
+    deps = [
+        "@rattle//library/std", ":dtf_postgres", "//seedworks:dtf_seedworks",
+        "//serialization:dtf_serialization", "//eventbus:dtf_eventbus", "//testing:dtf_testing",
+    ],
     cc_deps = [],
     foreign_stack = 1048576,
     proved = False,

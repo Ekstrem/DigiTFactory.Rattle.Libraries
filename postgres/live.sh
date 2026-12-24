@@ -19,5 +19,4 @@ data="$work/data"
 trap '"$bin/pg_ctl" -D "$data" -m fast -w stop' EXIT
 "$bin/pg_ctl" -D "$data" -o "-h '' -k $work -p 5432" -l "$work/server.log" -w start
 env -i DTF_TEST_PG_SOCKET="$work" "$1" | tee "$work/check.log"
-grep -Eq '^PostgreSQL server_version_num=[1-9][0-9]+$' "$work/check.log"
-grep -Fxq 'PostgreSQL boundary OK: two connections, nullable text, JSONB, rollback, commit, SQLSTATE 23505' "$work/check.log"
+python3 "$(dirname "$0")/../parity/live.py" "$work/check.log"

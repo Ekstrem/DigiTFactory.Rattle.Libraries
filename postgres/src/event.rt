@@ -1,0 +1,264 @@
+//! Full event sourcing. The compatibility log accepts already encoded entries;
+//! normal commands go through EventWriter and cannot supply raw JSON or a new ID.
+use crate::{Client, Error, Rows, identifier};
+use dtf_seedworks::{Cancellation, Command, DomainEvent, EventWriter, Guid, Model, ModelRepository,
+    Outcome, StoreError, ValueObject, Values};
+use dtf_serialization::{Codec, Format, Serializer, guid};
+
+/// A storage row, not an event to publish. Version is command.version. On import,
+/// created_at = None uses the server clock. On read it is normalized to UTC.
+pub struct Entry {
+    pub id: Guid,
+    pub command: Command,
+    pub context: String,
+    pub json: Option<String>,
+    pub result: Option<String>,
+    pub created_at: Option<String>,
+}
+
+const FIELDS: &str = r#"e."Id", e."Version", e."CorrelationToken", e."BoundedContext",
+    e."CommandName", e."SubjectName", e."ChangedValueObjectsJson", e."Result",
+    to_char(e."CreatedAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')"#;
+
+fn decode(rows: &Rows, i: usize) -> Result<Entry, Error> {
+    Ok(Entry {
+        id: guid::parse(&rows.required(i, 0)?).ok_or(Error::InvalidData)?,
+        command: Command {
+            version: rows.required(i, 1)?.parse::<i64>().map_err(|_| Error::InvalidData)?,
+            correlation_token: guid::parse(&rows.required(i, 2)?).ok_or(Error::InvalidData)?,
+            name: rows.required(i, 4)?, subject: rows.required(i, 5)?,
+        },
+        context: rows.required(i, 3)?, json: rows.get(i, 6)?, result: rows.get(i, 7)?,
+        created_at: Some(rows.required(i, 8)?),
+    })
+}
+
+/// Trusted DDL on the supplied connection inside an existing transaction. The schema
+/// argument is validated, but not quoted. Do not issue transaction control here.
+pub type Migration = fn(&mut Client, &str) -> Result<(), Error>;
+
+pub fn create_events(db: &mut Client, schema: &str) -> Result<(), Error> {
+    let schema = identifier(schema)?;
+    let table = format!(r#"{}."DomainEvents""#, schema);
+    db.query(&format!("CREATE SCHEMA IF NOT EXISTS {}", schema), &[])?;
+    db.query(&format!(r#"CREATE TABLE IF NOT EXISTS {} (
+        "Id" uuid NOT NULL, "Version" bigint NOT NULL, "CorrelationToken" uuid NOT NULL,
+        "BoundedContext" varchar(256) NOT NULL, "CommandName" varchar(256) NOT NULL,
+        "SubjectName" varchar(256) NOT NULL, "ChangedValueObjectsJson" jsonb,
+        "Result" varchar(1024), "CreatedAt" timestamptz NOT NULL,
+        PRIMARY KEY ("Id", "Version"))"#, table), &[])?;
+    for field in ["CorrelationToken", "CreatedAt"] {
+        let sql = format!(r#"CREATE INDEX IF NOT EXISTS "IX_DomainEvents_{}" ON {} ("{}")"#,
+            field, table, field);
+        db.query(&sql, &[])?;
+    }
+    Ok(())
+}
+
+pub struct EventLog {
+    db: Client,
+    schema: String,
+    table: String,
+    migration: Migration,
+}
+
+fn insert(db: &mut Client, table: &str, entry: &Entry) -> Result<Rows, Error> {
+    let sql = format!(r#"INSERT INTO {} ("Id", "Version", "CorrelationToken", "BoundedContext",
+        "CommandName", "SubjectName", "ChangedValueObjectsJson", "Result", "CreatedAt")
+        VALUES ($1::uuid, $2::bigint, $3::uuid, $4, $5, $6, $7::jsonb, $8,
+                COALESCE($9::timestamptz, clock_timestamp())) RETURNING "ChangedValueObjectsJson""#, table);
+    let id = guid::format(entry.id);
+    let command = &entry.command;
+    let version = command.version.to_string();
+    let token = guid::format(command.correlation_token);
+    let rows = db.query(&sql, &[Some(&id), Some(&version), Some(&token), Some(&entry.context),
+        Some(&command.name), Some(&command.subject), entry.json.as_deref(), entry.result.as_deref(),
+        entry.created_at.as_deref()])?;
+    if rows.len() != 1 { return Err(Error::InvalidData); }
+    Ok(rows)
+}
+
+impl EventLog {
+    pub fn new(db: Client, schema: &str) -> Result<Self, Error> {
+        Self::configure(db, schema, |_| ())
+    }
+
+    /// Select the migration provider once, not once per query or migration step.
+    pub fn configure(db: Client, schema: &str, configure: impl FnOnce(&mut Migration)) -> Result<Self, Error> {
+        db.ensure_idle()?;
+        let table = format!(r#"{}."DomainEvents""#, identifier(schema)?);
+        let mut migration: Migration = create_events;
+        configure(&mut migration);
+        Ok(Self { db, schema: schema.to_string(), table, migration })
+    }
+
+    pub fn migrate(&mut self) -> Result<(), Error> {
+        let provider = self.migration;
+        let schema = &self.schema;
+        self.db.transaction(|db| provider(db, schema))
+    }
+
+    /// Offline import only. Like SaveEventAsync this enforces the database constraints,
+    /// NOT the optimistic write contract. Never interleave it with normal writers.
+    pub fn import(&mut self, entry: &Entry) -> Result<(), Error> {
+        self.db.ensure_idle()?;
+        insert(&mut self.db, &self.table, entry)?;
+        Ok(())
+    }
+
+    pub fn count(&mut self, id: Guid) -> Result<u64, Error> {
+        let sql = format!(r#"SELECT count(*) FROM {} WHERE "Id" = $1::uuid"#, self.table);
+        let rows = self.db.query(&sql, &[Some(&guid::format(id))])?;
+        rows.required(0, 0)?.parse::<u64>().map_err(|_| Error::InvalidData)
+    }
+
+    /// One snapshot for the whole log. Do not clear the target or republish events.
+    /// The projector owns idempotency, context checks and recovery after partial progress.
+    pub fn rebuild(&mut self, ct: &Cancellation,
+        mut project: impl FnMut(&Entry) -> Result<(), StoreError<Error>>,
+    ) -> Result<(), StoreError<Error>> {
+        ct.check()?;
+        let sql = format!(r#"SELECT {} FROM {} e ORDER BY e."Version", e."Id""#, FIELDS, self.table);
+        let rows = self.db.query(&sql, &[]).map_err(StoreError::Backend)?;
+        for i in 0..rows.len() {
+            ct.check()?;
+            let event = decode(&rows, i).map_err(StoreError::Backend)?;
+            project(&event)?;
+        }
+        Ok(())
+    }
+
+    fn stream(&mut self, id: Guid, bound: i64) -> Result<Rows, Error> {
+        let sql = format!(r#"SELECT {} FROM {} e WHERE e."Id" = $1::uuid
+            AND e."Version" <= $2::bigint ORDER BY e."Version""#, FIELDS, self.table);
+        self.db.query(&sql, &[Some(&guid::format(id)), Some(&bound.to_string())])
+    }
+
+    fn correlated(&mut self, token: Guid) -> Result<Rows, Error> {
+        // Check for two matches and obtain the prefix in one consistent snapshot.
+        let sql = format!(r#"WITH hits AS (
+            SELECT "Id", "Version" FROM {} WHERE "CorrelationToken" = $1::uuid LIMIT 2)
+            SELECT {}, (SELECT count(*) FROM hits) FROM {} e
+            JOIN (SELECT * FROM hits LIMIT 1) h ON e."Id" = h."Id" AND e."Version" <= h."Version"
+            ORDER BY e."Version""#, self.table, FIELDS, self.table);
+        self.db.query(&sql, &[Some(&guid::format(token))])
+    }
+}
+
+/// The service defines how each JSONB entry changes cumulative state. The repository,
+/// not the caller's fold, takes the identity and command metadata from storage.
+pub trait Rehydrator {
+    type Value: ValueObject;
+    fn apply(&self, before: &Model<Self::Value>, entry: &Entry) -> Result<Values<Self::Value>, Error>;
+}
+
+/// Default replacement-delta semantics. JSONB is not a storage format for raw Base64.
+impl<C: Codec> Rehydrator for Serializer<C> {
+    type Value = C::Value;
+    fn apply(&self, before: &Model<C::Value>, entry: &Entry) -> Result<Values<C::Value>, Error> {
+        if self.format() != Format::JsonEnvelope { return Err(Error::InvalidData); }
+        let json = entry.json.as_deref().ok_or(Error::InvalidData)?;
+        let delta = self.deserialize_with_legacy(json).map_err(Error::Serialization)?;
+        let mut values = before.values().clone();
+        for (key, value) in delta { values.insert(key, value); }
+        Ok(values)
+    }
+}
+
+pub struct FullEventStore<R: Rehydrator> {
+    log: EventLog,
+    rehydrator: R,
+}
+
+impl<R: Rehydrator> FullEventStore<R> {
+    pub fn new(log: EventLog, rehydrator: R) -> Self { Self { log, rehydrator } }
+    pub fn log(&mut self) -> &mut EventLog { &mut self.log }
+
+    fn fold(&self, rows: &Rows, ct: &Cancellation, mut observe: impl FnMut(&Model<R::Value>))
+        -> Result<Option<Model<R::Value>>, StoreError<Error>>
+    {
+        ct.check()?;
+        let mut last = None;
+        for i in 0..rows.len() {
+            ct.check()?;
+            let entry = decode(rows, i).map_err(StoreError::Backend)?;
+            if entry.context != R::Value::context().name { return Err(StoreError::WrongStream); }
+            let empty = Model::empty(entry.id);
+            let before = last.as_ref().unwrap_or(&empty);
+            let values = self.rehydrator.apply(before, &entry).map_err(StoreError::Backend)?;
+            let after = Model::new(entry.id, entry.command, values);
+            observe(&after);
+            last = Some(after);
+        }
+        ct.check()?;
+        Ok(last)
+    }
+}
+
+impl<R: Rehydrator> ModelRepository<R::Value, Error> for FullEventStore<R> {
+    fn history(&mut self, id: Guid, ct: &Cancellation) -> Result<Vec<Model<R::Value>>, StoreError<Error>> {
+        ct.check()?;
+        let rows = self.log.stream(id, i64::MAX).map_err(StoreError::Backend)?;
+        let mut states = Vec::new();
+        self.fold(&rows, ct, |m| states.push(m.clone()))?;
+        Ok(states)
+    }
+
+    fn through(&mut self, id: Guid, version: i64, ct: &Cancellation)
+        -> Result<Option<Model<R::Value>>, StoreError<Error>>
+    {
+        ct.check()?;
+        let rows = self.log.stream(id, version).map_err(StoreError::Backend)?;
+        self.fold(&rows, ct, |_| ())
+    }
+
+    fn by_correlation(&mut self, token: Guid, ct: &Cancellation)
+        -> Result<Option<Model<R::Value>>, StoreError<Error>>
+    {
+        ct.check()?;
+        let rows = self.log.correlated(token).map_err(StoreError::Backend)?;
+        if rows.len() > 0 && rows.required(0, 9).map_err(StoreError::Backend)? != "1" {
+            return Err(StoreError::AmbiguousToken);
+        }
+        self.fold(&rows, ct, |_| ())
+    }
+}
+
+impl<C: Codec> EventWriter<C::Value, Error> for FullEventStore<Serializer<C>> {
+    fn save(&mut self, event: &DomainEvent<C::Value>) -> Result<(), Error> {
+        let expected = event.version();
+        if expected < 0 || event.command().version <= expected { return Err(Error::Conflict); }
+        let serializer = &self.rehydrator;
+        if serializer.format() != Format::JsonEnvelope { return Err(Error::InvalidData); }
+        let json = serializer.serialize(event.changes()).map_err(Error::Serialization)?;
+        let result = match event.outcome() {
+            Outcome::Success => "Success", Outcome::WithWarnings => "WithWarnings",
+            Outcome::Exception => return Err(Error::InvalidData),
+        };
+        let entry = Entry { id: event.id(), command: event.command().clone(), created_at: None,
+            context: event.context().name.to_string(), result: Some(result.to_string()), json: Some(json) };
+        let table = &self.log.table;
+        self.log.db.transaction(|db| {
+            let id = guid::format(entry.id);
+            // Same key even on an empty stream. Hash collisions serialize unrelated IDs;
+            // identity is still tested by the UUID predicate, never by the hash.
+            db.query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))", &[Some(&id)])?;
+            // Must be a separate statement: READ COMMITTED starts a fresh snapshot here.
+            let sql = format!(r#"SELECT "Version", "BoundedContext" FROM {} WHERE "Id" = $1::uuid
+                ORDER BY "Version" DESC LIMIT 1"#, table);
+            let head = db.query(&sql, &[Some(&id)])?;
+            if head.len() == 0 {
+                if expected != 0 { return Err(Error::Conflict); }
+            } else {
+                if head.required(0, 1)? != entry.context { return Err(Error::WrongContext); }
+                if expected == 0 || head.required(0, 0)? != expected.to_string() { return Err(Error::Conflict); }
+            }
+            let stored = insert(db, table, &entry)?.required(0, 0)?;
+            // PostgreSQL normalizes JSONB numbers, whitespace and object keys. Do not
+            // acknowledge a delta that the chosen codec cannot read back unchanged.
+            let decoded = serializer.deserialize(&stored).map_err(Error::Serialization)?;
+            if &decoded != event.changes() { return Err(Error::InvalidData); }
+            Ok(())
+        })
+    }
+}

@@ -3,9 +3,14 @@
 //! Blocking, connection-local libpq boundary. No automatic reconnect or write retry.
 //! Do not put SQL, parameters, connection strings or server messages in errors.
 
+pub mod event;
+pub mod read;
+
 unsafe extern "C" {
     fn dtf_pg_open(config: &[u8]) -> *mut u8;
     fn dtf_pg_close(db: *mut u8);
+    fn dtf_pg_idle(db: *mut u8) -> i32;
+    fn dtf_pg_committed(result: *mut u8) -> i32;
     fn dtf_pg_exec(db: *mut u8, sql: &[u8], params: &[u8]) -> *mut u8;
     fn dtf_pg_status(result: *mut u8, state: &mut [u8]) -> i32;
     fn dtf_pg_rows(result: *mut u8) -> i32;
@@ -17,6 +22,8 @@ unsafe extern "C" {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Connect, Nul, TooManyParameters, Server([u8; 5]), Bounds, Encoding,
+    InvalidIdentifier, InvalidData, Conflict, Serialization(dtf_serialization::Error),
+    Migration, WrongContext, Transaction,
     /// Connection lost or no supported result. Never assume a write rolled back.
     Unknown,
 }
@@ -49,6 +56,15 @@ fn append_text(buffer: &mut Vec<u8>, text: &str) -> Result<(), Error> {
     buffer.extend_from_slice(text.as_bytes());
     buffer.push(0);
     Ok(())
+}
+
+// PostgreSQL identifiers cannot be parameters. Restrict spelling and length before quoting.
+fn identifier(name: &str) -> Result<String, Error> {
+    if name.is_empty() || name.len() > 63 || name.as_bytes()[0].is_ascii_digit()
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return Err(Error::InvalidIdentifier);
+    }
+    Ok(format!("\"{}\"", name))
 }
 
 impl Client {
@@ -90,10 +106,41 @@ impl Client {
         // Keep the result alive through the status check; Drop also runs on the error paths.
         match unsafe { dtf_pg_status(rows.raw, &mut state) } {
             1 | 2 => Ok(rows),
-            0 => Err(Error::Server(state)),
+            // Connection exception / statement completion unknown: do not infer rollback.
+            0 if !state.starts_with(b"08") && state != *b"40003" => Err(Error::Server(state)),
             _ => {
                 self.usable = false;
                 Err(Error::Unknown)
+            }
+        }
+    }
+
+    fn ensure_idle(&self) -> Result<(), Error> {
+        if !self.usable { return Err(Error::Unknown); }
+        // Never nest the repository's commit inside an unrelated caller transaction.
+        if unsafe { dtf_pg_idle(self.raw) } == 0 { return Err(Error::Transaction); }
+        Ok(())
+    }
+
+    // Internal only. The body (including trusted migration code) must not issue
+    // transaction control. READ COMMITTED refreshes the snapshot after lock acquisition.
+    fn transaction<T>(&mut self, run: impl FnOnce(&mut Client) -> Result<T, Error>) -> Result<T, Error> {
+        self.ensure_idle()?;
+        self.query("BEGIN ISOLATION LEVEL READ COMMITTED", &[])?;
+        match run(self) {
+            Ok(value) => {
+                let result = self.query("COMMIT", &[])?;
+                // COMMIT in an aborted transaction returns PGRES_COMMAND_OK with tag ROLLBACK.
+                if unsafe { dtf_pg_committed(result.raw) } == 0 { return Err(Error::Transaction); }
+                self.ensure_idle()?;
+                Ok(value)
+            }
+            Err(error) => {
+                if self.query("ROLLBACK", &[]).is_err() || self.ensure_idle().is_err() {
+                    self.usable = false;
+                    return Err(Error::Unknown);
+                }
+                Err(error)
             }
         }
     }
@@ -102,6 +149,10 @@ impl Client {
 impl Rows {
     pub fn len(&self) -> usize { unsafe { dtf_pg_rows(self.raw) as usize } }
     pub fn columns(&self) -> usize { unsafe { dtf_pg_columns(self.raw) as usize } }
+
+    pub fn required(&self, row: usize, column: usize) -> Result<String, Error> {
+        self.get(row, column)?.ok_or(Error::InvalidData)
+    }
 
     pub fn get(&self, row: usize, column: usize) -> Result<Option<String>, Error> {
         if row >= self.len() || column >= self.columns() { return Err(Error::Bounds); }

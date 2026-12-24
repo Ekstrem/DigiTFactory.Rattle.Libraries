@@ -53,6 +53,7 @@ jobs:
           python3 parity/check.py ../source-dotnet
           python3 parity/test_native.py -v
           python3 parity/test_contracts.py -v
+          python3 parity/test_live.py -v
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: anthropics/rattle
@@ -109,7 +110,7 @@ jobs:
       - name: Check compile-pass and compile-fail clients against real Rattle diagnostics
         working-directory: dtf
         run: python3 parity/contracts.py ../bazel
-      - name: Exercise the hosted Rattle libpq boundary on an isolated PostgreSQL server
+      - name: Exercise Rattle repositories, concurrent writes and projections on isolated PostgreSQL
         working-directory: dtf
         run: |
           ulimit -c 0

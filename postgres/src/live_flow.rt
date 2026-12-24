@@ -1,0 +1,257 @@
+//! A small real composition root. Each worker opens its own local connection.
+use dtf_eventbus::{CommandQueue, DeliveryError, Projection};
+use dtf_postgres::{Client, Error};
+use dtf_postgres::event::{Entry, EventLog, FullEventStore, Rehydrator};
+use dtf_postgres::read::{ReadCodec, ReadStore};
+use dtf_seedworks::{AggregateResult, Cancellation, Check, Command, DomainEvent, EventWriter, Guid,
+    Model, ModelRepository, Page, ReadModelStore, ReadRepository, Row, Rules, StoreError, Values,
+    Version, commit, load};
+use dtf_serialization::{Scalar, ScalarCodec, Serializer, guid};
+use dtf_testing::ProjectionCheck;
+use std::collections::BTreeMap;
+use std::sync::mpsc;
+use std::thread;
+
+fn codec() -> Serializer<ScalarCodec> {
+    Serializer::create_default(ScalarCodec, ScalarCodec::registry().unwrap())
+}
+
+fn writer(dsn: &str, schema: &str) -> Result<FullEventStore<Serializer<ScalarCodec>>, Error> {
+    Ok(FullEventStore::new(EventLog::new(Client::connect(dsn)?, schema)?, codec()))
+}
+
+fn change(old: &Model<Scalar>, version: i64, token: u8, value: i32) -> AggregateResult<Scalar> {
+    let command = Command { name: "Set".to_string(), subject: "O'Brien 🦀".to_string(),
+        version, correlation_token: [token; 16] };
+    let mut next = old.candidate(command).with("count", Some(Scalar::Int(value)));
+    if old.key().version == 0 { next = next.with("name", Some(Scalar::Text("Тест".to_string()))); }
+    let check = |_: &Model<Scalar>, after: &Model<Scalar>| {
+        if after.key().version == 50 { Check::Warn("review".to_string()) } else { Check::Pass }
+    };
+    commit(old, &next, Rules::one(&check), Rules::skip())
+}
+
+pub fn typed_deltas_preserve_keys_and_rollback_invalid_data(dsn: &str) {
+    let id = [1; 16];
+    let ct = Cancellation::new();
+    let mut repo = writer(dsn, "Typed").unwrap();
+    repo.log().migrate().unwrap();
+    let first = change(&Model::empty(id), 42, 1, 10);
+    let second = change(first.candidate(), 50, 2, 20);
+    let event = second.event().unwrap();
+    assert_eq!(repo.save(event), Err(Error::Conflict));
+    repo.save(first.event().unwrap()).unwrap();
+    repo.save(event).unwrap();
+    assert_eq!(repo.save(event), Err(Error::Conflict));
+    assert_eq!(repo.history(id, &ct), Ok(vec![first.candidate().clone(), second.candidate().clone()]));
+    assert_eq!(repo.by_correlation([1; 16], &ct), Ok(Some(first.candidate().clone())));
+    assert_eq!(load(&mut repo, id, Version::Expected(45), &ct), Err(StoreError::Conflict));
+    assert_eq!(repo.through(id, 45, &ct), Ok(Some(first.candidate().clone())));
+    let mut versions = Vec::new();
+    repo.log().rebuild(&ct, |e| {
+        versions.push(e.command.version);
+        if e.command.version == 50 {
+            assert_eq!(e.command, *event.command());
+            assert_eq!(e.result.as_deref(), Some("WithWarnings"));
+            let delta = codec().deserialize(e.json.as_deref().unwrap()).unwrap();
+            assert_eq!(&delta, event.changes());
+            assert_eq!(delta.len(), 1);
+            assert!(!delta.contains_key("name"));
+        }
+        Ok(())
+    }).unwrap();
+    assert_eq!(versions, vec![42, 50]);
+    let base = second.candidate();
+    let next = change(base, 61, 3, 30);
+    let invalid = next.candidate().clone().with("name", Some(Scalar::Text("a\0b".to_string())));
+    let result = commit(base, &invalid, Rules::skip(), Rules::skip());
+    // Escaped U+0000 is valid JSON but PostgreSQL cannot represent it in JSONB.
+    assert_eq!(repo.save(result.event().unwrap()), Err(Error::Server(*b"22P05")));
+    assert_eq!(repo.log().count(id), Ok(2));
+    assert_eq!(repo.by_correlation([3; 16], &ct), Ok(None));
+    repo.save(next.event().unwrap()).unwrap();
+    assert_eq!(writer(dsn, "Typed").unwrap().through(id, i64::MAX, &ct), Ok(Some(next.candidate().clone())));
+}
+
+fn contender(dsn: String, id: Guid, version: i64) -> Result<(), Error> {
+    let mut repo = writer(&dsn, "Concurrent")?;
+    let before = repo.through(id, 42, &Cancellation::new()).unwrap().unwrap();
+    let result = change(&before, version, version as u8, version as i32);
+    repo.save(result.event().unwrap())
+}
+
+pub fn simultaneous_writers_cannot_branch_from_one_head(dsn: &str) {
+    let id = [42; 16];
+    let mut repo = writer(dsn, "Concurrent").unwrap();
+    repo.log().migrate().unwrap();
+    let first = change(&Model::empty(id), 42, 1, 5);
+    repo.save(first.event().unwrap()).unwrap();
+    // Hold the real stream lock until BOTH other sessions are queued behind it.
+    // Distinct proposed versions mean the PK alone would not reject either one.
+    let mut gate = Client::connect(dsn).unwrap();
+    gate.query("BEGIN", &[]).unwrap();
+    gate.query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))", &[Some(&guid::format(id))]).unwrap();
+    let a = dsn.to_string();
+    let b = dsn.to_string();
+    let left = thread::spawn(move || contender(a, id, 50));
+    let right = thread::spawn(move || contender(b, id, 51));
+    let mut both_waiting = false;
+    for _ in 0..300 {
+        let rows = gate.query("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted", &[]).unwrap();
+        if rows.required(0, 0).unwrap() == "2" { both_waiting = true; break; }
+        gate.query("SELECT pg_sleep(0.01)", &[]).unwrap();
+    }
+    gate.query("COMMIT", &[]).unwrap();
+    let replies = (left.join().unwrap(), right.join().unwrap());
+    assert!(both_waiting);
+    let winner = match replies {
+        (Ok(()), Err(Error::Conflict)) => 50,
+        (Err(Error::Conflict), Ok(())) => 51,
+        _ => panic!("expected one successful append and one stale-base conflict"),
+    };
+    let ct = Cancellation::new();
+    let history = repo.history(id, &ct).unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[1].key().version, winner);
+    assert_eq!(history[1].key().correlation_token, [winner as u8; 16]);
+    assert_eq!(repo.by_correlation([(101 - winner) as u8; 16], &ct), Ok(None));
+}
+
+struct Snapshot;
+
+impl ReadCodec for Snapshot {
+    type Value = Values<Scalar>;
+    fn encode(&self, value: &Values<Scalar>) -> Result<String, Error> {
+        codec().serialize(value).map_err(Error::Serialization)
+    }
+    fn decode(&self, text: &str) -> Result<Values<Scalar>, Error> {
+        codec().deserialize(text).map_err(Error::Serialization)
+    }
+}
+
+fn view(dsn: &str, table: &str) -> Result<ReadStore<Snapshot>, Error> {
+    ReadStore::new(Client::connect(dsn)?, "ReadModel", table, "Snapshot", Snapshot)
+}
+
+fn project(dsn: &str, event: &DomainEvent<Scalar>) -> Result<(), Error> {
+    let ct = Cancellation::new();
+    let mut target = view(dsn, "Current")?;
+    let previous = target.get(event.id(), &ct).map_err(|_| Error::InvalidData)?;
+    let version = previous.as_ref().map(|r| r.version).unwrap_or(0);
+    if version >= event.command().version { return Ok(()); }
+    if version != event.version() { return Err(Error::Conflict); }
+    let mut data = previous.map(|r| r.data).unwrap_or_else(Values::new);
+    for (key, value) in event.changes() { data.insert(key.clone(), value.clone()); }
+    let row = Row { id: event.id(), version: event.command().version, data };
+    target.upsert_if_newer(row, &ct).map_err(|_| Error::InvalidData)?;
+    Ok(())
+}
+
+fn rebuild(dsn: &str, table: &str) -> Result<usize, StoreError<Error>> {
+    let ct = Cancellation::new();
+    let mut states = BTreeMap::new();
+    let mut updated = 0;
+    let mut source = writer(dsn, "Flow").unwrap();
+    source.log().rebuild(&ct, |e: &Entry| {
+        if e.context != "Scalar" { return Err(StoreError::WrongStream); }
+        let before = states.remove(&e.id).unwrap_or_else(|| Model::empty(e.id));
+        let data = codec().apply(&before, e).map_err(StoreError::Backend)?;
+        states.insert(e.id, Model::new(e.id, e.command.clone(), data.clone()));
+        let row = Row { id: e.id, version: e.command.version, data };
+        let mut target = view(dsn, table).map_err(StoreError::Backend)?;
+        if target.upsert_if_newer(row, &ct)? { updated += 1; }
+        Ok(())
+    })?;
+    Ok(updated)
+}
+
+fn rows(dsn: &str, table: &str) -> Result<Vec<Row<Values<Scalar>>>, StoreError<Error>> {
+    let mut reader = view(dsn, table).map_err(StoreError::Backend)?;
+    let ct = Cancellation::new();
+    let page = reader.page(Page::new(1, 10).unwrap(), &ct)?;
+    assert_eq!(reader.count(&ct)?, page.len() as u64);
+    Ok(page)
+}
+
+pub fn durable_queue_rebuild_and_redelivery_match(dsn: &str) {
+    let mut repo = writer(dsn, "Flow").unwrap();
+    repo.log().migrate().unwrap();
+    for table in ["Current", "Clean"] { view(dsn, table).unwrap().migrate().unwrap(); }
+    let ct = Cancellation::new();
+    let command = dsn.to_string();
+    let query = dsn.to_string();
+    let (report, errors) = mpsc::channel();
+    let queue = CommandQueue::<Scalar, Error>::start(8,
+        move |e| writer(&command, "Flow")?.save(e),
+        move |e| project(&query, e),
+        move |e, error| report.send((e.command().version, error)).unwrap(),
+    ).unwrap();
+    let mut expected = Vec::new();
+    for id in [[1; 16], [2; 16]] {
+        for (old, next) in [(0, 42), (42, 50)] {
+            let token = id[0] + next as u8;
+            let receipt = queue.execute(&mut repo, id, Version::Expected(old), &ct,
+                |m| change(m, next, token, token as i32)).unwrap().wait().unwrap();
+            assert_eq!(receipt.projection, Projection::Queued);
+            let saved = receipt.result.candidate();
+            assert_eq!(repo.by_correlation([token; 16], &ct), Ok(Some(saved.clone())));
+            if next == 50 { expected.push(Row { id, version: next, data: saved.values().clone() }); }
+        }
+    }
+    let stale = queue.execute(&mut repo, [1; 16], Version::Expected(42), &ct,
+        |m| change(m, 79, 77, 99)).unwrap();
+    assert!(matches!(stale.wait(), Err(DeliveryError::Durable(Error::Conflict))));
+    queue.shutdown();
+    assert!(errors.recv().is_err());
+    assert_eq!(rows(dsn, "Current"), Ok(expected.clone()));
+    ProjectionCheck::Rebuild.verify(|| rows(dsn, "Current"), || {
+        assert_eq!(rebuild(dsn, "Clean")?, 4);
+        rows(dsn, "Clean")
+    }).unwrap();
+    ProjectionCheck::Redelivery.verify(|| rows(dsn, "Clean"), || {
+        assert_eq!(rebuild(dsn, "Clean")?, 0);
+        rows(dsn, "Clean")
+    }).unwrap();
+    assert_eq!(rows(dsn, "Clean"), Ok(expected));
+}
+
+pub fn failed_projection_recovers_without_resending_command(dsn: &str) {
+    let mut repo = writer(dsn, "Recovery").unwrap();
+    repo.log().migrate().unwrap();
+    let ct = Cancellation::new();
+    let id = [7; 16];
+    let command = dsn.to_string();
+    let query = dsn.to_string();
+    let (report, errors) = mpsc::channel();
+    let queue = CommandQueue::<Scalar, Error>::start(1,
+        move |e| writer(&command, "Recovery")?.save(e),
+        move |e| {
+            let row = Row { id: e.id(), version: e.command().version, data: e.changes().clone() };
+            let mut missing = view(&query, "Recovery")?;
+            match missing.upsert_if_newer(row, &Cancellation::new()) {
+                Err(StoreError::Backend(error)) => Err(error),
+                _ => panic!("expected failure from a missing projection table"),
+            }
+        },
+        move |e, error| report.send((e.command().version, error)).unwrap(),
+    ).unwrap();
+    let receipt = queue.execute(&mut repo, id, Version::Latest, &ct, |m| change(m, 80, 8, 30))
+        .unwrap().wait().unwrap();
+    assert_eq!(receipt.projection, Projection::Queued);
+    queue.shutdown();
+    assert_eq!(errors.recv().unwrap(), (80, Error::Server(*b"42P01")));
+    assert!(errors.recv().is_err());
+    let mut target = view(dsn, "Recovery").unwrap();
+    target.migrate().unwrap();
+    assert_eq!(target.count(&ct), Ok(0));
+    assert_eq!(repo.log().count(id), Ok(1));
+    let mut recovered = writer(dsn, "Recovery").unwrap();
+    recovered.log().rebuild(&ct, |e| {
+        let data = codec().apply(&Model::empty(e.id), e).map_err(StoreError::Backend)?;
+        target.upsert_if_newer(Row { id: e.id, version: e.command.version, data }, &ct)?;
+        Ok(())
+    }).unwrap();
+    assert_eq!(target.get(id, &ct), Ok(Some(Row { id, version: 80,
+        data: receipt.result.candidate().values().clone() })));
+    assert_eq!(repo.log().count(id), Ok(1));
+}

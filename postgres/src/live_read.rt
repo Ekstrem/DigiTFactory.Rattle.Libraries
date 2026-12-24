@@ -1,0 +1,147 @@
+use dtf_postgres::{Client, Error};
+use dtf_postgres::read::{ReadCodec, ReadStore};
+use dtf_seedworks::{Cancellation, Guid, Page, ReadModelStore, ReadRepository, Row, StoreError};
+use dtf_serialization::guid;
+
+struct DisplayName;
+
+impl ReadCodec for DisplayName {
+    type Value = String;
+
+    fn encode(&self, value: &String) -> Result<String, Error> { self.decode(value) }
+
+    fn decode(&self, value: &str) -> Result<String, Error> {
+        if value.chars().count() > 256 { return Err(Error::InvalidData); }
+        Ok(value.to_string())
+    }
+}
+
+fn model(id: Guid, version: i64, data: &str) -> Row<String> {
+    Row { id, version, data: data.to_string() }
+}
+
+struct Fixture {
+    db: Client,
+    schema: String,
+    table: &'static str,
+    field: &'static str,
+    id: Guid,
+}
+
+impl Fixture {
+    fn new(dsn: &str, table: &'static str, field: &'static str) -> Self {
+        let mut db = Client::connect(dsn).unwrap();
+        let ids = db.query("SELECT replace(gen_random_uuid()::text, '-', ''), gen_random_uuid()", &[]).unwrap();
+        let suffix = ids.required(0, 0).unwrap();
+        assert!(suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_hexdigit()));
+        let schema = format!("read_{}", suffix);
+        let id = guid::parse(&ids.required(0, 1).unwrap()).unwrap();
+        // Never adopt or drop an existing schema, even on a name collision.
+        db.query(&format!(r#"CREATE SCHEMA "{}""#, schema), &[]).unwrap();
+        Self { db, schema, table, field, id }
+    }
+
+    fn open(&self, dsn: &str) -> ReadStore<DisplayName> {
+        let db = Client::connect(dsn).unwrap();
+        ReadStore::new(db, &self.schema, self.table, self.field, DisplayName).unwrap()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        // Best effort on assertion failure; the entire test cluster is disposable.
+        let sql = format!(r#"DROP SCHEMA "{}" CASCADE"#, self.schema);
+        let _ = self.db.query(&sql, &[]);
+    }
+}
+
+// PostgresReadRepositoryTests.PostgreSQL_UpsertReadAndVersionedReplay_ArePersistentAndIdempotent
+pub fn persistent_versioned_upsert(dsn: &str) {
+    let fixture = Fixture::new(dsn, "TestReadModels", "DisplayName");
+    let id = fixture.id;
+    let ct = Cancellation::new();
+    fixture.open(dsn).migrate().unwrap();
+
+    // Both ordinary upserts run detached, each on a newly opened connection.
+    fixture.open(dsn).upsert(model(id, 1, "initial"), &ct).unwrap();
+    fixture.open(dsn).upsert(model(id, 1, "initial"), &ct).unwrap();
+    {
+        let mut repo = fixture.open(dsn);
+        assert_eq!(repo.get(id, &ct), Ok(Some(model(id, 1, "initial"))));
+        assert_eq!(repo.count(&ct), Ok(1));
+    }
+    assert_eq!(fixture.open(dsn).upsert_if_newer(model(id, 2, "version-two"), &ct), Ok(true));
+    assert_eq!(fixture.open(dsn).get(id, &ct), Ok(Some(model(id, 2, "version-two"))));
+    {
+        let mut store = fixture.open(dsn);
+        assert_eq!(store.upsert_if_newer(model(id, 2, "duplicate"), &ct), Ok(false));
+        assert_eq!(store.upsert_if_newer(model(id, 1, "stale"), &ct), Ok(false));
+    }
+    {
+        let mut repo = fixture.open(dsn);
+        assert_eq!(repo.get(id, &ct), Ok(Some(model(id, 2, "version-two"))));
+        assert_eq!(repo.count(&ct), Ok(1));
+    }
+}
+
+pub fn paging_deletion_and_cancellation(dsn: &str) {
+    // Never report a durable upsert on a connection inside someone else's transaction.
+    let mut busy = Client::connect(dsn).unwrap();
+    busy.query("BEGIN", &[]).unwrap();
+    assert!(ReadStore::new(busy, "test", "Items", "Name", DisplayName).is_err());
+    for (schema, table, field) in [
+        ("bad.schema", "Items", "Name"), ("test", "1table", "Name"),
+        ("test", "Items", "x\"; --"), ("test", "Items", "Id"), ("test", "Items", "Version"),
+    ] {
+        let db = Client::connect(dsn).unwrap();
+        assert!(matches!(ReadStore::new(db, schema, table, field, DisplayName), Err(Error::InvalidIdentifier)));
+    }
+    let fixture = Fixture::new(dsn, "PagedReadModels", "select");
+    let mut store = fixture.open(dsn);
+    let mut repo = fixture.open(dsn);
+    store.migrate().unwrap();
+    repo.migrate().unwrap();
+    let ct = Cancellation::new();
+    let first = model([0; 16], i64::MIN, "");
+    let middle = model([1; 16], 7, "О'Брайен 🦀; $2 --\n");
+    let last = model([255; 16], i64::MAX, "last");
+    assert_eq!(repo.get(first.id, &ct), Ok(None));
+    assert_eq!(repo.count(&ct), Ok(0));
+    assert_eq!(store.upsert_if_newer(last.clone(), &ct), Ok(true));
+    store.upsert(middle.clone(), &ct).unwrap();
+    store.upsert(first.clone(), &ct).unwrap();
+    assert_eq!(repo.count(&ct), Ok(3));
+
+    assert!(Page::new(0, 2).is_none());
+    assert!(Page::new(1, 0).is_none());
+    assert!(Page::new(usize::MAX, 2).is_none());
+    let page = Page::new(1, 2).unwrap();
+    assert_eq!(repo.page(page, &ct), Ok(vec![first.clone(), middle.clone()]));
+    assert_eq!(repo.page(Page::new(2, 2).unwrap(), &ct), Ok(vec![last.clone()]));
+    assert_eq!(repo.page(Page::new(3, 2).unwrap(), &ct), Ok(Vec::new()));
+    if usize::MAX > i64::MAX as usize {
+        assert_eq!(repo.page(Page::new(1, usize::MAX).unwrap(), &ct), Err(StoreError::Backend(Error::Bounds)));
+        assert_eq!(repo.page(Page::new(usize::MAX, 1).unwrap(), &ct), Err(StoreError::Backend(Error::Bounds)));
+    }
+
+    let cancelled = Cancellation::new();
+    cancelled.cancel();
+    assert_eq!(repo.get(middle.id, &cancelled), Err(StoreError::Cancelled));
+    assert_eq!(repo.page(page, &cancelled), Err(StoreError::Cancelled));
+    assert_eq!(repo.count(&cancelled), Err(StoreError::Cancelled));
+    assert_eq!(store.upsert(model(middle.id, 8, "overwrite"), &cancelled), Err(StoreError::Cancelled));
+    assert_eq!(store.upsert_if_newer(model(middle.id, 9, "newer"), &cancelled), Err(StoreError::Cancelled));
+    assert_eq!(store.delete(middle.id, &cancelled), Err(StoreError::Cancelled));
+    assert_eq!(store.upsert(model(middle.id, 10, "a\0b"), &ct), Err(StoreError::Backend(Error::Nul)));
+    assert_eq!(store.upsert(model(middle.id, 11, &"x".repeat(257)), &ct), Err(StoreError::Backend(Error::InvalidData)));
+    assert_eq!(repo.get(middle.id, &ct), Ok(Some(middle.clone())));
+
+    // The unconditional path must also replace an existing, higher version.
+    let older = model(last.id, 1, "replacement");
+    store.upsert(older.clone(), &ct).unwrap();
+    store.delete(middle.id, &ct).unwrap();
+    store.delete(middle.id, &ct).unwrap();
+    assert_eq!(repo.get(middle.id, &ct), Ok(None));
+    assert_eq!(repo.count(&ct), Ok(2));
+    assert_eq!(repo.page(page, &ct), Ok(vec![first, older]));
+}

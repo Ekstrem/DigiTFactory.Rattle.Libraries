@@ -1,0 +1,195 @@
+use dtf_postgres::{Client, Error};
+use dtf_postgres::event::{Entry, EventLog, FullEventStore, Rehydrator, create_events};
+use dtf_seedworks::{Cancellation, Command, Context, Model, ModelRepository, StoreError, ValueObject, Values};
+use dtf_serialization::json::{self, Json};
+
+fn exists(dsn: &str, table: &str) -> bool {
+    Client::connect(dsn).unwrap().query("SELECT to_regclass($1) IS NOT NULL", &[Some(table)])
+        .unwrap().required(0, 0).unwrap() == "t"
+}
+
+fn consumer(db: &mut Client, schema: &str) -> Result<(), Error> {
+    create_events(db, schema)?;
+    db.query(r#"CREATE TABLE IF NOT EXISTS "Custom"."Extra" (id integer PRIMARY KEY)"#, &[])?;
+    Ok(())
+}
+
+// The provider is resolved at composition time. Actual DDL distinguishes the two
+// implementations, including after a second migration and a fresh connection.
+pub fn default_migration_provider(dsn: &str) {
+    let mut calls = 0;
+    let mut log = EventLog::configure(Client::connect(dsn).unwrap(), "Commands", |_| calls += 1).unwrap();
+    assert!(!exists(dsn, r#""Commands"."DomainEvents""#));
+    log.migrate().unwrap();
+    log.migrate().unwrap();
+    assert_eq!(calls, 1);
+    assert!(exists(dsn, r#""Commands"."DomainEvents""#));
+    assert!(exists(dsn, r#""Commands"."IX_DomainEvents_CorrelationToken""#));
+    assert!(exists(dsn, r#""Commands"."IX_DomainEvents_CreatedAt""#));
+    assert!(!exists(dsn, r#""Custom"."Extra""#));
+}
+
+pub fn consumer_migration_provider(dsn: &str) {
+    let mut calls = 0;
+    let mut log = EventLog::configure(Client::connect(dsn).unwrap(), "Custom", |provider| {
+        calls += 1;
+        *provider = consumer;
+    }).unwrap();
+    assert!(!exists(dsn, r#""Custom"."Extra""#));
+    log.migrate().unwrap();
+    log.migrate().unwrap();
+    assert_eq!(calls, 1);
+    assert!(exists(dsn, r#""Custom"."DomainEvents""#));
+    assert!(exists(dsn, r#""Custom"."Extra""#));
+}
+
+fn reject(db: &mut Client, schema: &str) -> Result<(), Error> {
+    create_events(db, schema)?;
+    Err(Error::Migration)
+}
+
+fn aborted(db: &mut Client, schema: &str) -> Result<(), Error> {
+    create_events(db, schema)?;
+    // A buggy provider swallowed a SQL error. PG reports ROLLBACK instead of COMMIT.
+    assert_eq!(db.query("SELECT 1 / 0", &[]).err(), Some(Error::Server(*b"22012")));
+    Ok(())
+}
+
+pub fn failed_migration_is_not_committed(dsn: &str) {
+    for bad in ["1", "", "bad.name", "x\";--", "a\0b", &"x".repeat(64)] {
+        assert!(matches!(EventLog::new(Client::connect(dsn).unwrap(), bad), Err(Error::InvalidIdentifier)));
+    }
+    let mut busy = Client::connect(dsn).unwrap();
+    busy.query("BEGIN", &[]).unwrap();
+    assert!(matches!(EventLog::new(busy, "Busy"), Err(Error::Transaction)));
+    let mut failed = EventLog::configure(Client::connect(dsn).unwrap(), "Broken", |m| *m = reject).unwrap();
+    assert_eq!(failed.migrate(), Err(Error::Migration));
+    assert_eq!(failed.migrate(), Err(Error::Migration));
+    assert!(!exists(dsn, r#""Broken"."DomainEvents""#));
+    let mut bad = EventLog::configure(Client::connect(dsn).unwrap(), "Broken", |m| *m = aborted).unwrap();
+    assert_eq!(bad.migrate(), Err(Error::Transaction));
+    assert!(!exists(dsn, r#""Broken"."DomainEvents""#));
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Balance(i32);
+
+impl ValueObject for Balance {
+    fn context() -> Context { Context { name: "PostgreSQL smoke", microservice_version: 1 } }
+}
+
+struct AddBalance;
+
+impl Rehydrator for AddBalance {
+    type Value = Balance;
+    fn apply(&self, before: &Model<Balance>, entry: &Entry) -> Result<Values<Balance>, Error> {
+        let old = match before.values().get("Balance") {
+            None => 0, Some(Some(Balance(n))) => *n, _ => return Err(Error::InvalidData),
+        };
+        let json = entry.json.as_deref().ok_or(Error::InvalidData)?;
+        let delta = match json::parse(json) {
+            Ok(Json::Object(fields)) => match fields.get("BalanceDelta") {
+                Some(Json::Number(n)) => n.parse::<i32>().map_err(|_| Error::InvalidData)?,
+                _ => return Err(Error::InvalidData),
+            },
+            _ => return Err(Error::InvalidData),
+        };
+        let mut values = Values::new();
+        values.insert("Balance".to_string(), Some(Balance(old.checked_add(delta).ok_or(Error::InvalidData)?)));
+        Ok(values)
+    }
+}
+
+fn entry(version: i64, token: u8, amount: i32) -> Entry {
+    Entry { id: [19; 16], context: "PostgreSQL smoke".to_string(),
+        command: Command { name: "AddBalance".to_string(), subject: "integration-test".to_string(),
+            version, correlation_token: [token; 16] },
+        json: Some(format!(r#"{{"BalanceDelta":{}}}"#, amount)),
+        result: Some("Success".to_string()), created_at: None }
+}
+
+fn store(dsn: &str, schema: &str) -> FullEventStore<AddBalance> {
+    let log = EventLog::new(Client::connect(dsn).unwrap(), schema).unwrap();
+    FullEventStore::new(log, AddBalance)
+}
+
+pub fn cumulative_history_and_duplicate_version(dsn: &str) {
+    let mut repo = store(dsn, "FullEs");
+    let ct = Cancellation::new();
+    let first = entry(1, 21, 10);
+    let second = entry(2, 22, 5);
+    let id = first.id;
+    repo.log().migrate().unwrap();
+    assert_eq!(repo.history(id, &ct), Ok(Vec::new()));
+    repo.log().import(&first).unwrap();
+    repo.log().import(&second).unwrap();
+    let history = repo.history(id, &ct).unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].command(), &first.command);
+    assert_eq!(history[1].command(), &second.command);
+    assert_eq!(history[0].values().get("Balance"), Some(&Some(Balance(10))));
+    assert_eq!(history[1].values().get("Balance"), Some(&Some(Balance(15))));
+    assert_eq!(repo.through(id, 0, &ct), Ok(None));
+    assert_eq!(repo.through(id, 1, &ct), Ok(Some(history[0].clone())));
+    assert_eq!(repo.by_correlation([21; 16], &ct), Ok(Some(history[0].clone())));
+    assert_eq!(repo.by_correlation([22; 16], &ct), Ok(Some(history[1].clone())));
+    assert_eq!(repo.log().count(id), Ok(2));
+    let mut duplicate = store(dsn, "FullEs");
+    assert_eq!(duplicate.log().import(&entry(2, 23, 100)), Err(Error::Server(*b"23505")));
+    let mut verify = store(dsn, "FullEs");
+    assert_eq!(verify.log().count(id), Ok(2));
+    assert_eq!(verify.by_correlation([23; 16], &ct), Ok(None));
+    assert_eq!(verify.history(id, &ct), Ok(history));
+}
+
+pub fn rebuild_projects_in_version_order(dsn: &str) {
+    let mut log = EventLog::new(Client::connect(dsn).unwrap(), "Rebuild").unwrap();
+    log.migrate().unwrap();
+    for v in [3, 1, 2] {
+        let mut row = entry(v, v as u8, 0);
+        row.command.name = "Rebuild".to_string();
+        row.json = Some("{}".to_string());
+        log.import(&row).unwrap();
+    }
+    let mut versions = Vec::new();
+    let ct = Cancellation::new();
+    log.rebuild(&ct, |e| {
+        assert!(e.created_at.as_ref().unwrap().ends_with('Z'));
+        assert_eq!(e.json.as_deref(), Some("{}"));
+        versions.push(e.command.version);
+        Ok(())
+    }).unwrap();
+    assert_eq!(versions, vec![1, 2, 3]);
+    let mut prefix = Vec::new();
+    assert_eq!(log.rebuild(&ct, |e| {
+        prefix.push(e.command.version);
+        ct.cancel();
+        Ok(())
+    }), Err(StoreError::Cancelled));
+    assert_eq!(prefix, vec![1]);
+}
+
+pub fn ambiguous_token_and_corrupt_history_fail_closed(dsn: &str) {
+    let mut repo = store(dsn, "InvalidHistory");
+    let ct = Cancellation::new();
+    repo.log().migrate().unwrap();
+    let first = entry(42, 1, 5);
+    let id = first.id;
+    repo.log().import(&first).unwrap();
+    repo.log().import(&entry(50, 1, 7)).unwrap();
+    assert_eq!(repo.by_correlation([1; 16], &ct), Err(StoreError::AmbiguousToken));
+    assert_eq!(repo.through(id, 49, &ct).unwrap().unwrap().key().version, 42);
+    let mut wrong = entry(51, 2, 3);
+    wrong.context = "Other".to_string();
+    repo.log().import(&wrong).unwrap();
+    assert_eq!(repo.history(id, &ct), Err(StoreError::WrongStream));
+    let mut corrupt = entry(1, 3, 10);
+    corrupt.id = [13; 16];
+    corrupt.json = None;
+    repo.log().import(&corrupt).unwrap();
+    assert_eq!(repo.history(corrupt.id, &ct), Err(StoreError::Backend(Error::InvalidData)));
+    ct.cancel();
+    assert_eq!(repo.history(id, &ct), Err(StoreError::Cancelled));
+    assert_eq!(repo.through(id, 1, &ct), Err(StoreError::Cancelled));
+    assert_eq!(repo.by_correlation([1; 16], &ct), Err(StoreError::Cancelled));
+}

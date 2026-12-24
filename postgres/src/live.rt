@@ -3,6 +3,10 @@
 //! Run in a private, disposable PostgreSQL cluster only. No fallback or test skip.
 use dtf_postgres::{Client, Error};
 
+mod live_event;
+mod live_read;
+mod live_flow;
+
 fn main() {
     let socket = std::env::var("DTF_TEST_PG_SOCKET").expect("missing isolated database socket");
     let suffix = socket.strip_prefix("/tmp/dtf-pg.").expect("use postgres/live.sh");
@@ -43,4 +47,30 @@ fn main() {
     assert_eq!(result.get(0, 0), Ok(Some("Привет".to_string())));
     assert_eq!(db.query("SELECT id FROM boundary", &[]).unwrap().len(), 1);
     println!("PostgreSQL boundary OK: two connections, nullable text, JSONB, rollback, commit, SQLSTATE 23505");
+    drop(db);
+
+    live_event::default_migration_provider(&dsn);
+    println!("ok postgres::default_migration_provider");
+    live_event::consumer_migration_provider(&dsn);
+    println!("ok postgres::consumer_migration_provider");
+    live_event::failed_migration_is_not_committed(&dsn);
+    println!("ok postgres::failed_migration_is_not_committed");
+    live_event::cumulative_history_and_duplicate_version(&dsn);
+    println!("ok postgres::cumulative_history_and_duplicate_version");
+    live_event::rebuild_projects_in_version_order(&dsn);
+    println!("ok postgres::rebuild_projects_in_version_order");
+    live_event::ambiguous_token_and_corrupt_history_fail_closed(&dsn);
+    println!("ok postgres::ambiguous_token_and_corrupt_history_fail_closed");
+    live_read::persistent_versioned_upsert(&dsn);
+    println!("ok postgres::persistent_versioned_upsert");
+    live_read::paging_deletion_and_cancellation(&dsn);
+    println!("ok postgres::paging_deletion_and_cancellation");
+    live_flow::typed_deltas_preserve_keys_and_rollback_invalid_data(&dsn);
+    println!("ok postgres::typed_deltas_preserve_keys_and_rollback_invalid_data");
+    live_flow::simultaneous_writers_cannot_branch_from_one_head(&dsn);
+    println!("ok postgres::simultaneous_writers_cannot_branch_from_one_head");
+    live_flow::durable_queue_rebuild_and_redelivery_match(&dsn);
+    println!("ok postgres::durable_queue_rebuild_and_redelivery_match");
+    live_flow::failed_projection_recovers_without_resending_command(&dsn);
+    println!("ok postgres::failed_projection_recovers_without_resending_command");
 }

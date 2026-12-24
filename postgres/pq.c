@@ -18,7 +18,7 @@ static int terminated(const uint8_t *s, size_t n) {
 }
 
 PGconn *dtf_pg_open(const uint8_t *config, size_t size) {
-    if (size <= 1 || !terminated(config, size)) return NULL;
+    if (!PQisthreadsafe() || size <= 1 || !terminated(config, size)) return NULL;
     PGconn *db = PQconnectdb((const char *)config);
     if (!db) return NULL;
     PQsetNoticeProcessor(db, discard_notice, NULL);
@@ -31,6 +31,8 @@ PGconn *dtf_pg_open(const uint8_t *config, size_t size) {
 
 void dtf_pg_close(PGconn *db) { PQfinish(db); }
 void dtf_pg_clear(PGresult *result) { PQclear(result); }
+int dtf_pg_idle(PGconn *db) { return PQtransactionStatus(db) == PQTRANS_IDLE; }
+int dtf_pg_committed(PGresult *result) { return strcmp(PQcmdStatus(result), "COMMIT") == 0; }
 
 // Parameters are tagged: byte 0 is SQL NULL, byte 1 precedes a terminated UTF-8 string.
 PGresult *dtf_pg_exec(PGconn *db, const uint8_t *sql, size_t size, const uint8_t *params, size_t len) {

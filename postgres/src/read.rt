@@ -1,0 +1,147 @@
+//! One current projection per UUID. Only validated, quoted identifiers go into SQL.
+use crate::{Client, Error, Rows, identifier};
+use dtf_seedworks::{Cancellation, Guid, Page, ReadModelStore, ReadRepository, Row, StoreError};
+use dtf_serialization::guid;
+
+/// Maps the payload column only. The store handles the key and version separately.
+pub trait ReadCodec {
+    type Value;
+    fn encode(&self, value: &Self::Value) -> Result<String, Error>;
+    fn decode(&self, value: &str) -> Result<Self::Value, Error>;
+}
+
+pub struct ReadStore<C: ReadCodec> {
+    db: Client,
+    schema: String,
+    table: String,
+    field: String,
+    codec: C,
+}
+
+impl<C: ReadCodec> ReadStore<C> {
+    pub fn new(db: Client, schema: &str, table: &str, field: &str, codec: C) -> Result<Self, Error> {
+        db.ensure_idle()?;
+        if matches!(field, "Id" | "Version" | "ctid" | "xmin" | "xmax" | "cmin" | "cmax" | "tableoid") {
+            return Err(Error::InvalidIdentifier);
+        }
+        let schema = identifier(schema)?;
+        let table = identifier(table)?;
+        let field = identifier(field)?;
+        let table = format!("{}.{}", schema, table);
+        Ok(Self { db, schema, table, field, codec })
+    }
+
+    /// Create missing objects only. Existing tables must already have this layout.
+    pub fn migrate(&mut self) -> Result<(), Error> {
+        let schema = format!("CREATE SCHEMA IF NOT EXISTS {}", self.schema);
+        let table = format!(r#"CREATE TABLE IF NOT EXISTS {} (
+            "Id" uuid PRIMARY KEY, "Version" bigint NOT NULL, {} text NOT NULL)"#,
+            self.table, self.field);
+        self.db.transaction(|db| {
+            db.query(&schema, &[])?;
+            db.query(&table, &[])?;
+            Ok(())
+        })
+    }
+
+    fn decode_row(&self, rows: &Rows, index: usize) -> Result<Row<C::Value>, Error> {
+        let id = guid::parse(&rows.required(index, 0)?).ok_or(Error::InvalidData)?;
+        let version = rows.required(index, 1)?.parse::<i64>().map_err(|_| Error::InvalidData)?;
+        let data = self.codec.decode(&rows.required(index, 2)?)?;
+        Ok(Row { id, version, data })
+    }
+
+    fn write(&mut self, row: Row<C::Value>, only_newer: bool, ct: &Cancellation)
+        -> Result<bool, StoreError<Error>>
+    {
+        ct.check()?;
+        let id = guid::format(row.id);
+        let version = row.version.to_string();
+        let data = self.codec.encode(&row.data).map_err(StoreError::Backend)?;
+        // PostgreSQL evaluates the predicate on the locked conflicting row. A skipped
+        // update returns no row; a separate SELECT would race with another projector.
+        let guard = if only_newer { r#"WHERE stored."Version" < EXCLUDED."Version""# } else { "" };
+        let sql = format!(r#"INSERT INTO {} AS stored ("Id", "Version", {})
+            VALUES ($1::uuid, $2::bigint, $3::text)
+            ON CONFLICT ("Id") DO UPDATE SET "Version" = EXCLUDED."Version", {} = EXCLUDED.{}
+            {} RETURNING "Id""#, self.table, self.field, self.field, self.field, guard);
+        // Encoding is caller code and may take time. Never mask a submitted write's outcome.
+        ct.check()?;
+        let params = [Some(id.as_str()), Some(version.as_str()), Some(data.as_str())];
+        let rows = self.db.query(&sql, &params).map_err(StoreError::Backend)?;
+        match rows.len() {
+            1 => Ok(true),
+            0 if only_newer => Ok(false),
+            _ => Err(StoreError::Backend(Error::InvalidData)),
+        }
+    }
+}
+
+impl<C: ReadCodec> ReadRepository<C::Value, Error> for ReadStore<C> {
+    fn get(&mut self, id: Guid, ct: &Cancellation) -> Result<Option<Row<C::Value>>, StoreError<Error>> {
+        ct.check()?;
+        let sql = format!(r#"SELECT "Id", "Version", {} FROM {} WHERE "Id" = $1::uuid"#,
+            self.field, self.table);
+        let id = guid::format(id);
+        let rows = self.db.query(&sql, &[Some(id.as_str())]).map_err(StoreError::Backend)?;
+        ct.check()?;
+        match rows.len() {
+            0 => Ok(None),
+            1 => {
+                let row = self.decode_row(&rows, 0).map_err(StoreError::Backend)?;
+                ct.check()?;
+                Ok(Some(row))
+            }
+            _ => Err(StoreError::Backend(Error::InvalidData)),
+        }
+    }
+
+    fn page(&mut self, page: Page, ct: &Cancellation) -> Result<Vec<Row<C::Value>>, StoreError<Error>> {
+        ct.check()?;
+        // Page checks usize multiplication; PostgreSQL LIMIT and OFFSET are signed.
+        if page.size() > i64::MAX as usize || page.offset() > i64::MAX as usize {
+            return Err(StoreError::Backend(Error::Bounds));
+        }
+        let size = page.size().to_string();
+        let offset = page.offset().to_string();
+        let sql = format!(r#"SELECT "Id", "Version", {} FROM {}
+            ORDER BY "Id" LIMIT $1::bigint OFFSET $2::bigint"#, self.field, self.table);
+        let params = [Some(size.as_str()), Some(offset.as_str())];
+        let rows = self.db.query(&sql, &params).map_err(StoreError::Backend)?;
+        let mut page_rows = Vec::new();
+        for i in 0..rows.len() {
+            ct.check()?;
+            page_rows.push(self.decode_row(&rows, i).map_err(StoreError::Backend)?);
+        }
+        ct.check()?;
+        Ok(page_rows)
+    }
+
+    fn count(&mut self, ct: &Cancellation) -> Result<u64, StoreError<Error>> {
+        ct.check()?;
+        let sql = format!("SELECT count(*) FROM {}", self.table);
+        let rows = self.db.query(&sql, &[]).map_err(StoreError::Backend)?;
+        ct.check()?;
+        rows.required(0, 0).map_err(StoreError::Backend)?.parse::<u64>()
+            .map_err(|_| StoreError::Backend(Error::InvalidData))
+    }
+}
+
+impl<C: ReadCodec> ReadModelStore<C::Value, Error> for ReadStore<C> {
+    fn upsert(&mut self, row: Row<C::Value>, ct: &Cancellation) -> Result<(), StoreError<Error>> {
+        self.write(row, false, ct)?;
+        Ok(())
+    }
+
+    fn upsert_if_newer(&mut self, row: Row<C::Value>, ct: &Cancellation) -> Result<bool, StoreError<Error>> {
+        self.write(row, true, ct)
+    }
+
+    fn delete(&mut self, id: Guid, ct: &Cancellation) -> Result<(), StoreError<Error>> {
+        ct.check()?;
+        let sql = format!(r#"DELETE FROM {} WHERE "Id" = $1::uuid"#, self.table);
+        let id = guid::format(id);
+        self.db.query(&sql, &[Some(id.as_str())]).map_err(StoreError::Backend)?;
+        Ok(())
+    }
+}
