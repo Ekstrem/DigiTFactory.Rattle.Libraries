@@ -1,0 +1,8 @@
+#![dialect(Rust)]
+
+pub mod health;
+pub mod http;
+pub mod resilience;
+
+#[cfg(test)]
+mod tests;

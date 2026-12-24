@@ -35,7 +35,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
-      LIBRARIES: //seedworks:dtf_seedworks //eventbus:dtf_eventbus //testing:dtf_testing //serialization:dtf_serialization //transport:dtf_transport
+      LIBRARIES: //seedworks:dtf_seedworks //eventbus:dtf_eventbus //testing:dtf_testing //serialization:dtf_serialization //transport:dtf_transport //crosscutting:dtf_crosscutting
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -54,6 +54,7 @@ jobs:
           python3 parity/test_native.py -v
           python3 parity/test_contracts.py -v
           python3 parity/test_live.py -v
+          python3 compat/crosscutting/test_verify.py -v
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: anthropics/rattle
@@ -88,7 +89,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ../bazel test --color=no --curses=no --keep_going --test_output=all //seedworks:seedworks_test //eventbus:eventbus_test //testing:testing_test //serialization:serialization_test //transport:transport_test 2>&1 | tee "$RUNNER_TEMP/native.log"
+          ../bazel test --color=no --curses=no --keep_going --test_output=all //seedworks:seedworks_test //eventbus:eventbus_test //testing:testing_test //serialization:serialization_test //transport:transport_test //crosscutting:crosscutting_test 2>&1 | tee "$RUNNER_TEMP/native.log"
           python3 parity/native.py "$RUNNER_TEMP/native.log"
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
@@ -127,6 +128,9 @@ jobs:
           ulimit -c 0
           ../bazel build //postgres:live //compat/postgres:exchange
           timeout 360s bash postgres/live.sh bazel-bin/postgres/live ../source-dotnet
+      - name: Run all six original CrossCutting tests and verify the TRX
+        working-directory: dtf
+        run: python3 compat/crosscutting/verify.py ../source-dotnet
       - name: Check proofs separately
         if: inputs.proofs
         working-directory: dtf

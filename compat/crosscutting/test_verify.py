@@ -1,0 +1,71 @@
+import unittest
+from io import BytesIO
+from pathlib import Path
+from unittest.mock import patch
+from xml.etree import ElementTree as ET
+
+if __package__:
+    from . import verify
+else:
+    import verify
+
+
+def trx(rows, **overrides):
+    root = ET.Element('TestRun', xmlns='http://microsoft.com/schemas/VisualStudio/TeamTest/2010')
+    results = ET.SubElement(root, 'Results')
+    for name, status in rows:
+        ET.SubElement(results, 'UnitTestResult', testName=name, outcome=status)
+    counts = dict(total='6', executed='6', passed='6')
+    ET.SubElement(ET.SubElement(root, 'ResultSummary'), 'Counters', counts | overrides)
+    return BytesIO(ET.tostring(root))
+
+
+class CrossCuttingControls(unittest.TestCase):
+    passed = [(name, 'Passed') for name in verify.TESTS]
+
+    def test_exact_six_in_any_order(self):
+        self.assertEqual(len(set(verify.TESTS)), 6)
+        verify.check_trx(trx(reversed(self.passed)))
+
+    def test_missing_duplicate_or_substituted_result(self):
+        for i, row in enumerate(self.passed):
+            rest = self.passed[:i] + self.passed[i + 1:]
+            for bad in [rest, self.passed + [row], rest + [rest[0]]]:
+                with self.subTest(row=row, bad=bad), self.assertRaises(ValueError):
+                    verify.check_trx(trx(bad))
+
+    def test_no_short_names_other_namespaces_or_suffixes(self):
+        name = verify.TESTS[0]
+        for other in [name.split('.')[-1], 'Other.' + name, name.replace('Tests.', 'Wrong.'), name + '()']:
+            with self.subTest(other=other), self.assertRaises(ValueError):
+                verify.check_trx(trx([(other, 'Passed'), *self.passed[1:]]))
+
+    def test_nonpassing_result_even_with_green_summary(self):
+        for status in ['NotExecuted', 'Skipped', 'Failed', 'Aborted', 'passed', '']:
+            with self.subTest(status=status), self.assertRaises(ValueError):
+                verify.check_trx(trx([(verify.TESTS[0], status), *self.passed[1:]]))
+
+    def test_summary_cannot_report_unaccounted_cases(self):
+        for counts in [dict(total='7'), dict(executed='5'), dict(passed='5')]:
+            with self.subTest(counts=counts), self.assertRaisesRegex(ValueError, 'counters'):
+                verify.check_trx(trx(self.passed, **counts))
+
+    def test_summary_is_required_exactly_once(self):
+        root = ET.parse(trx(self.passed)).getroot()
+        summary = root.find('./{*}ResultSummary')
+        root.remove(summary)
+        for n in (0, 2):
+            root.extend([summary] * n)
+            with self.subTest(count=n), self.assertRaisesRegex(ValueError, 'counters'):
+                verify.check_trx(BytesIO(ET.tostring(root)))
+
+    def test_wrong_revision_stops_before_build(self):
+        with patch.object(verify.subprocess, 'check_output', return_value=verify.REVISION[:7]), \
+                patch.object(verify.subprocess, 'run') as run:
+            with self.assertRaisesRegex(ValueError, 'revision'):
+                verify.main(Path('source-dotnet'))
+            run.assert_not_called()
+
+
+if __name__ == '__main__':
+    unittest.main()

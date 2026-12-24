@@ -1,0 +1,369 @@
+use crate::health::{HealthChecks, HealthStatus, RegistrationError};
+use crate::http::{self, Method, Options, Request, Response, Transport};
+use crate::resilience::{Attempt, Breaker, Clock, ConfigError, Failure, Fault, Pipeline, Retry};
+use dtf_seedworks::Cancellation;
+use std::cell::Cell;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::time::{Duration, Instant};
+
+fn ms(t: u64) -> Duration { Duration::from_millis(t) }
+
+#[test]
+fn named_dependency_runs_once_and_reports_healthy() {
+    let ct = Cancellation::new();
+    let calls = Cell::new(0);
+    let mut probe = |token: &Cancellation| {
+        assert!(std::ptr::eq(token, &ct));
+        calls.set(calls.get() + 1);
+        Ok(true)
+    };
+    let mut checks = HealthChecks::<()>::new();
+    checks.add_dependency("catalog", &["ready", "dependency"], &mut probe).unwrap();
+    assert_eq!(checks.registrations().len(), 1);
+    assert_eq!(checks.registrations()[0].name, "catalog");
+    let mut tags = checks.registrations()[0].tags.clone();
+    tags.sort();
+    assert_eq!(tags, vec!["dependency".to_string(), "ready".to_string()]);
+    assert_eq!(calls.get(), 0);
+    let report = checks.run(&ct);
+    assert_eq!(report.status, HealthStatus::Healthy);
+    assert_eq!(report.entries.len(), 1);
+    assert_eq!(report.entries[0].name, "catalog");
+    assert_eq!(report.entries[0].status, HealthStatus::Healthy);
+    assert_eq!(calls.get(), 1);
+}
+
+#[test]
+fn failed_probe_reports_original_error_without_copying() {
+    let original = String::from("catalog unavailable");
+    let mut fail = |_: &Cancellation| Err(&original);
+    let mut checks = HealthChecks::new();
+    checks.add_dependency("catalog", &[], &mut fail).unwrap();
+    let report = checks.run(&Cancellation::new());
+    assert_eq!(report.status, HealthStatus::Unhealthy);
+    assert_eq!(report.entries.len(), 1);
+    assert_eq!(report.entries[0].status, HealthStatus::Unhealthy);
+    assert!(std::ptr::eq(report.entries[0].error.unwrap(), &original));
+}
+
+#[test]
+fn health_registry_filters_tags_rejects_duplicates_and_preserves_false() {
+    let mut no = |_: &Cancellation| Ok(false);
+    let mut yes = |_: &Cancellation| Ok(true);
+    let mut duplicate = |_: &Cancellation| Ok(true);
+    let mut empty = |_: &Cancellation| Ok(true);
+    let mut checks = HealthChecks::<()>::new();
+    checks.add_dependency("catalog", &["ready", "READY"], &mut no).unwrap();
+    checks.add_dependency("process", &["live"], &mut yes).unwrap();
+    assert_eq!(checks.add_dependency("CATALOG", &[], &mut duplicate), Err(RegistrationError::DuplicateName));
+    assert_eq!(checks.add_dependency("  ", &[], &mut empty), Err(RegistrationError::EmptyName));
+    assert_eq!(checks.registrations()[0].tags.len(), 1);
+    let ct = Cancellation::new();
+    let live = checks.run_tag("LIVE", &ct);
+    assert_eq!(live.entries.len(), 1);
+    assert_eq!(live.entries[0].name, "process");
+    assert_eq!(live.status, HealthStatus::Healthy);
+    let all = checks.run(&ct);
+    assert_eq!(all.status, HealthStatus::Unhealthy);
+    assert_eq!(all.entries.len(), 2);
+    assert_eq!(all.entries[0].status, HealthStatus::Unhealthy);
+    assert_eq!(all.entries[0].error, None);
+}
+
+#[test]
+fn cancellation_stops_health_probes_and_is_not_healthy() {
+    let ct = Cancellation::new();
+    let mut cancel = |token: &Cancellation| { token.cancel(); Ok(true) };
+    let mut forbidden = |_: &Cancellation| panic!("called after cancellation");
+    let mut checks = HealthChecks::<()>::new();
+    checks.add_dependency("first", &[], &mut cancel).unwrap();
+    checks.add_dependency("second", &[], &mut forbidden).unwrap();
+    let interrupted = checks.run(&ct);
+    assert_eq!(interrupted.status, HealthStatus::Cancelled);
+    assert_eq!(interrupted.entries.len(), 1);
+    let skipped = checks.run(&ct);
+    assert_eq!(skipped.status, HealthStatus::Cancelled);
+    assert!(skipped.entries.is_empty());
+}
+
+#[test]
+fn retry_recovers_from_two_io_failures_on_third_attempt() {
+    let mut pipeline = Pipeline::new().with_retry(Retry::new(2, ms(0)));
+    let mut calls = 0;
+    let result = pipeline.replayable(&Cancellation::new(), |_| {
+        calls += 1;
+        if calls < 3 { return Err(Fault::Transient("io")); }
+        Ok(42)
+    });
+    assert_eq!(result, Ok(42));
+    assert_eq!(calls, 3);
+}
+
+#[test]
+fn timeout_cancels_wait_inside_operation_before_returning() {
+    let ct = Cancellation::new();
+    let mut pipeline = Pipeline::new().with_timeout(ms(50)).unwrap();
+    let mut observed = false;
+    let start = Instant::now();
+    let result = pipeline.once(&ct, |attempt| {
+        assert!(!attempt.wait(ms(5000)));
+        observed = attempt.is_cancelled() && attempt.remaining() == Some(ms(0));
+        Ok::<_, Fault<()>>(())
+    });
+    assert_eq!(result, Err(Failure::Timeout));
+    assert!(observed && !ct.is_cancelled());
+    let elapsed = start.elapsed();
+    assert!(elapsed >= ms(50) && elapsed < ms(1000));
+}
+
+fn down(_: &Attempt) -> Result<i32, Fault<i32>> { Err(Fault::Transient(7)) }
+fn up(_: &Attempt) -> Result<i32, Fault<i32>> { Ok(42) }
+
+#[test]
+fn breaker_opens_after_two_failures_and_rejects_next_call() {
+    let ct = Cancellation::new();
+    let mut pipeline = Pipeline::new().with_breaker(Breaker::new(1.0, 2, ms(1000), ms(60_000)).unwrap());
+    let mut calls = 0;
+    for _ in 0..2 {
+        let failure = pipeline.once(&ct, |a| { calls += 1; down(a) });
+        assert_eq!(failure, Err(Failure::Dependency(Fault::Transient(7))));
+    }
+    assert_eq!(pipeline.once(&ct, |a| { calls += 1; up(a) }), Err(Failure::BrokenCircuit));
+    assert_eq!(calls, 2);
+}
+
+struct Manual<'a> { elapsed: &'a Cell<Duration>, sample: u64, cancel: Option<&'a Cancellation> }
+
+impl Clock for Manual<'_> {
+    fn now(&self) -> Duration { self.elapsed.get() }
+    fn sleep(&self, delay: Duration) {
+        self.elapsed.set(self.now() + delay);
+        if let Some(token) = self.cancel { token.cancel(); }
+    }
+    fn sample(&self) -> u64 { self.sample }
+}
+
+fn clock(time: &Cell<Duration>) -> Manual<'_> { Manual { elapsed: time, sample: 0, cancel: None } }
+
+#[test]
+fn jitter_varies_exponential_delays_and_exhaustion_preserves_last_error() {
+    for (sample, expected) in [(0, vec![0, 5, 15, 35]), (2_000_000, vec![0, 7, 19, 41])] {
+        let time = Cell::new(ms(0));
+        let runtime = Manual { elapsed: &time, sample, cancel: None };
+        let mut policy = Pipeline::with_clock(runtime).with_retry(Retry::new(3, ms(10)));
+        let mut times = Vec::new();
+        let result = policy.replayable(&Cancellation::new(), |_| {
+            times.push(time.get().as_millis());
+            Err::<(), _>(Fault::Transient(times.len()))
+        });
+        assert_eq!(result, Err(Failure::Dependency(Fault::Transient(4))));
+        assert_eq!(times, expected);
+    }
+}
+
+#[test]
+fn external_cancellation_stops_before_attempt_inside_wait_and_between_retries() {
+    for before in [true, false] {
+        let ct = Cancellation::new();
+        if before { ct.cancel(); }
+        let time = Cell::new(ms(0));
+        let timer = Manual { elapsed: &time, sample: 0, cancel: Some(&ct) };
+        let mut policy = Pipeline::with_clock(timer).with_retry(Retry::new(6, ms(1000)));
+        let mut calls = 0;
+        let result = policy.replayable(&ct, |a| { calls += 1; down(a) });
+        assert_eq!(result, Err(Failure::Cancelled));
+        assert_eq!(calls, if before { 0 } else { 1 });
+        assert_eq!(time.get(), if before { ms(0) } else { ms(10) });
+    }
+    let ct = Cancellation::new();
+    let time = Cell::new(ms(0));
+    let timer = Manual { elapsed: &time, sample: 0, cancel: Some(&ct) };
+    let mut policy = Pipeline::with_clock(timer).with_timeout(ms(50)).unwrap();
+    let result = policy.once(&ct, |a| { assert!(!a.wait(ms(70))); up(a) });
+    assert_eq!(result, Err(Failure::Cancelled));
+}
+
+#[test]
+fn timeout_restarts_per_attempt_and_failures_count_inside_retry() {
+    let time = Cell::new(ms(0));
+    let ct = Cancellation::new();
+    let mut policy = Pipeline::with_clock(clock(&time)).with_retry(Retry::new(5, ms(10)))
+        .with_breaker(Breaker::new(1.0, 2, ms(1000), ms(100)).unwrap()).with_timeout(ms(50)).unwrap();
+    let mut calls = 0;
+    let result = policy.replayable(&ct, |a| {
+        calls += 1;
+        assert_eq!(a.remaining(), Some(ms(50)));
+        assert!(!a.wait(ms(100)));
+        up(a)
+    });
+    assert_eq!(result, Err(Failure::Timeout));
+    assert_eq!(time.get(), ms(105));
+    assert_eq!(calls, 2);
+    assert_eq!(policy.once(&ct, up), Err(Failure::BrokenCircuit));
+    assert!(!ct.is_cancelled());
+}
+
+#[test]
+fn expired_samples_and_half_open_probes_obey_time_boundaries() {
+    let time = Cell::new(ms(0));
+    let mut policy = Pipeline::with_clock(clock(&time))
+        .with_breaker(Breaker::new(0.5, 4, ms(1000), ms(100)).unwrap());
+    let ct = Cancellation::new();
+    let failed = Err(Failure::Dependency(Fault::Transient(7)));
+    assert_eq!(policy.once(&ct, down), failed);
+    time.set(ms(1000));
+    assert_eq!(policy.once(&ct, up), Ok(42));
+    assert_eq!(policy.once(&ct, up), Ok(42));
+    assert_eq!(policy.once(&ct, down), failed);
+    assert_eq!(policy.once(&ct, down), failed);
+    time.set(ms(1099));
+    assert_eq!(policy.once(&ct, up), Err(Failure::BrokenCircuit));
+    time.set(ms(1100));
+    assert_eq!(policy.once(&ct, down), failed);
+    time.set(ms(1199));
+    assert_eq!(policy.once(&ct, up), Err(Failure::BrokenCircuit));
+    time.set(ms(1200));
+    assert_eq!(policy.once(&ct, up), Ok(42));
+    assert_eq!(policy.once(&ct, down), failed);
+    assert_eq!(policy.once(&ct, up), Ok(42));
+}
+
+#[test]
+fn indeterminate_or_permanent_failures_cannot_be_retried_even_at_timeout() {
+    let time = Cell::new(ms(0));
+    let mut policy = Pipeline::with_clock(clock(&time)).with_retry(Retry::new(3, ms(1)))
+        .with_timeout(ms(10)).unwrap();
+    let ct = Cancellation::new();
+    for unknown in [false, true] {
+        let mut calls = 0;
+        let error = || if unknown { Fault::Indeterminate(1) } else { Fault::Permanent(2) };
+        let result = policy.replayable(&ct, |a| {
+            calls += 1;
+            assert!(!a.wait(ms(11)));
+            Err::<(), _>(error())
+        });
+        assert_eq!(result, Err(Failure::Dependency(error())));
+        assert_eq!(calls, 1);
+    }
+    let mut calls = 0;
+    assert!(policy.once(&ct, |a| { calls += 1; down(a) }).is_err());
+    assert_eq!(calls, 1);
+}
+
+#[test]
+fn invalid_policy_parameters_fail_before_work() {
+    for (ratio, minimum, window, hold) in [(0.0, 2, 1, 1), (1.1, 2, 1, 1), (0.5, 1, 1, 1),
+        (0.5, 2, 0, 1), (0.5, 2, 1, 0)] {
+        assert_eq!(Breaker::new(ratio, minimum, ms(window), ms(hold)).err(), Some(ConfigError::Breaker));
+    }
+    assert_eq!(Pipeline::new().with_timeout(ms(0)).err(), Some(ConfigError::Timeout));
+}
+
+struct Memory<'a> { calls: &'a Cell<usize>, status: u16 }
+
+impl Transport for Memory<'_> {
+    type Error = i32;
+    fn send(&mut self, req: &Request, attempt: &Attempt) -> Result<Response, Fault<i32>> {
+        assert_eq!(req.method, Method::Get);
+        assert_eq!(req.uri, "http://in-memory.test/health");
+        assert!(req.body.is_empty());
+        assert_eq!(attempt.remaining(), Some(ms(1000)));
+        self.calls.set(self.calls.get() + 1);
+        if self.calls.get() == 1 { return Err(Fault::Transient(1)); }
+        Ok(Response { status: self.status, body: b"pong".to_vec() })
+    }
+}
+
+#[test]
+fn configured_client_retries_transient_get_and_preserves_uri() {
+    let time = Cell::new(ms(0));
+    let calls = Cell::new(0);
+    let config = Options { retries: 1, timeout: ms(1000), ..Options::default() };
+    let transport = Memory { calls: &calls, status: 200 };
+    let mut client = http::with_clock("http://in-memory.test", transport, config, clock(&time)).unwrap();
+    let response = client.replayable(Method::Get, "health", &[], &Cancellation::new()).unwrap();
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, b"pong".to_vec());
+    assert_eq!(calls.get(), 2);
+    assert_eq!(time.get(), ms(500));
+}
+
+#[test]
+fn http_never_replays_once_or_infers_retry_from_status() {
+    let time = Cell::new(ms(0));
+    let calls = Cell::new(0);
+    let ct = Cancellation::new();
+    let config = Options { timeout: ms(1000), ..Options::default() };
+    let transport = Memory { calls: &calls, status: 503 };
+    let mut client = http::with_clock("http://in-memory.test/", transport, config, clock(&time)).unwrap();
+    assert_eq!(client.once(Method::Get, "/health", &[], &ct),
+        Err(http::Error::Request(Failure::Dependency(Fault::Transient(1)))));
+    assert_eq!(client.replayable(Method::Get, "health", &[], &ct).unwrap().status, 503);
+    assert_eq!(calls.get(), 2);
+    assert_eq!(time.get(), ms(0));
+}
+
+#[test]
+fn http_invalid_authorities_and_relative_paths_never_reach_transport() {
+    let calls = Cell::new(0);
+    let transport = || Memory { calls: &calls, status: 200 };
+    let options = Options::default();
+    assert_eq!(options.retries, 6);
+    assert_eq!(options.break_duration, ms(30_000));
+    assert_eq!(options.timeout, ms(100_000));
+    for origin in ["https://", "file:///x", "http://name@other", "http://x:0", "http://x:65536", "http://x/path"] {
+        assert_eq!(http::resilient(origin, transport(), options).err(), Some(ConfigError::Origin));
+    }
+    let mut client = http::resilient("https://example.test:443", transport(), options).unwrap();
+    for path in ["//other", "https://other", "x\r\ny", "x y", "x#y", "\\other"] {
+        assert_eq!(client.once(Method::Post, path, &[], &Cancellation::new()), Err(http::Error::InvalidPath));
+    }
+    assert_eq!(calls.get(), 0);
+}
+
+// Test-only adapter with a single exact request/response pair. No general HTTP or TLS parser.
+struct Local(SocketAddr);
+const PONG: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\npong";
+
+fn wire(peer: SocketAddr) -> String {
+    format!("GET /health HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", peer)
+}
+
+impl Transport for Local {
+    type Error = ();
+    fn send(&mut self, req: &Request, attempt: &Attempt) -> Result<Response, Fault<()>> {
+        assert_eq!(req.method, Method::Get);
+        assert_eq!(req.uri, format!("http://{}/health", self.0));
+        let mut stream = TcpStream::connect_timeout(&self.0, attempt.remaining().unwrap()).unwrap();
+        stream.set_write_timeout(attempt.remaining()).unwrap();
+        stream.write_all(wire(self.0).as_bytes()).unwrap();
+        stream.set_read_timeout(attempt.remaining()).unwrap();
+        let mut buf = vec![0; PONG.len()];
+        stream.read_exact(&mut buf).map_err(|_| Fault::Transient(()))?;
+        assert_eq!(buf.as_slice(), PONG);
+        Ok(Response { status: 200, body: buf[PONG.len() - 4..].to_vec() })
+    }
+}
+
+#[test]
+fn loopback_dependency_recovers_after_server_drops_first_response() {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = server.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        for n in 1..=2 {
+            let (mut stream, _) = server.accept().unwrap();
+            stream.set_read_timeout(Some(ms(3000))).unwrap();
+            let request = wire(addr);
+            let mut buf = vec![0; request.len()];
+            stream.read_exact(&mut buf).unwrap();
+            assert_eq!(buf.as_slice(), request.as_bytes());
+            if n == 2 { stream.write_all(PONG).unwrap(); }
+        }
+    });
+    let options = Options { retries: 1, timeout: ms(3000), ..Options::default() };
+    let mut client = http::resilient(&format!("http://{}", addr), Local(addr), options).unwrap();
+    let response = client.replayable(Method::Get, "health", &[], &Cancellation::new()).unwrap();
+    assert_eq!(response.body, b"pong".to_vec());
+    worker.join().unwrap();
+}

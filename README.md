@@ -157,13 +157,22 @@ python3 compat/transport.py compat/event-dotnet/bin/Release/net8.0/Reference.dll
 
 Связывание с C использует [hosted ABI Rattle](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/compiler/backend/abi/ffi/README.md) и сгенерированные Rust-адаптеры. [Граница C](postgres/pq.c), системные библиотеки и внешняя сборочная цепочка требуют доверия. Это **не доказанная** конфигурация. Исполняемая цель над этой библиотекой тоже должна быть hosted (`cc_deps = []`, `proved = False`).
 
+## CrossCutting
+
+`//crosscutting:dtf_crosscutting` — только `std` и `dtf_seedworks`. См. [17 тестов](crosscutting/src/tests.rt) и [проверку исходных шести xUnit](compat/crosscutting/verify.py). Успех тестов библиотечной политики не означает, что сервис зарегистрировал пробу или применил политику ко всем зависимостям.
+
+- [HealthChecks](crosscutting/src/health.rt): `add_dependency` регистрирует именованную функцию, `run` и `run_tag` последовательно опрашивают зависимости. `Ok(false)` даёт Unhealthy без ошибки; `Err(E)` сохраняет сам объект. При отмене отчёт Cancelled, завершённые пробы остаются. Пустая выборка тегов даёт пустой Healthy, поэтому проверяй **имена** обязательных проб. HTTP-обработчик, публикация маршрута и удаление чувствительных данных из ответа — отдельная ответственность.
+- [Pipeline](crosscutting/src/resilience.rt): одна изменяемая цепочка на зависимость, операции последовательны. Измеряй время монотонными часами. `Breaker` хранит результаты за скользящее окно, открывается на ошибке при достижении минимального числа вызовов и порога, допускает одну пробу после паузы. Не пересоздавай его на каждом вызове. `Attempt` учитывает отмену родителя и отдельный срок каждой попытки. `wait` прерывается по обоим сигналам. Это **не** принудительная остановка потока: ограничивай ввод-вывод через `remaining` и проверяй отмену. Таймаут не доказывает откат.
+- [Типизированный клиент](crosscutting/src/http.rt): `http::resilient` принимает настроенный origin (ASCII-имя хоста или IPv4), реализацию `Transport` и `Options`. По умолчанию до 6 повторов, экспоненциальная задержка от 1 с с равномерным разбросом ±50% (предел — сутки), порог 0,5 при 10 попытках за 10 с, разрыв 30 с, на попытку 100 с. Это не точное распределение Polly. `once` не повторяет ничего; `replayable` разрешает повтор при `Transient` и таймауте, не при `Indeterminate`, `Permanent`, отмене или разомкнутой цепи. Не выбирай повтор только по HTTP-глаголу. Ответы, в том числе 503, не считаются исключениями автоматически. Статус обрабатывай явно.
+- В тесте TCP сервер на `127.0.0.1:0` закрывает первое соединение после получения точного запроса, на второе отвечает `pong`. Адаптер теста знает только одну форму запроса и ответа. Это не готовый HTTP-стек, TLS, пул, `IHttpClientFactory` или механизм автоматических повторов транзакций PostgreSQL.
+
 ## Сборка
 
 Нужны Linux x86-64 с AVX2, Bazelisk как `bazel` и соседняя копия upstream `../rattle` на `3237c1496bb7566637d2bacf51c67d8c984d4e56`. Собери компилятор [по инструкции upstream](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/README.md#building-from-source). Ожидаемый путь: `../rattle/rattle/build/rattle`. Из корня этой библиотеки:
 
 ```sh
-bazel build --output_groups=code //seedworks:dtf_seedworks //eventbus:dtf_eventbus //testing:dtf_testing //serialization:dtf_serialization //transport:dtf_transport
-bazel test --test_output=all //seedworks:seedworks_test //eventbus:eventbus_test //testing:testing_test //serialization:serialization_test //transport:transport_test
+bazel build --output_groups=code //seedworks:dtf_seedworks //eventbus:dtf_eventbus //testing:dtf_testing //serialization:dtf_serialization //transport:dtf_transport //crosscutting:dtf_crosscutting
+bazel test --test_output=all //seedworks:seedworks_test //eventbus:eventbus_test //testing:testing_test //serialization:serialization_test //transport:transport_test //crosscutting:crosscutting_test
 ```
 
 Обе команды **без доказательств**. Тесты запускай в одноразовой изолированной среде. Для отдельной попытки проверки доказательств библиотеки убери `--output_groups=code`. Стандартная проверка безопасности сама по себе не доказывает бизнес-правила.

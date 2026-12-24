@@ -1,0 +1,198 @@
+//! One mutable pipeline per dependency. A retry gets a fresh deadline, never a fresh breaker.
+use dtf_seedworks::Cancellation;
+use std::collections::VecDeque;
+use std::hash::{BuildHasher, Hasher, RandomState};
+use std::time::{Duration, Instant};
+
+/// A monotonic time source. Sleep can wake early; the caller checks the deadline again.
+pub trait Clock {
+    fn now(&self) -> Duration;
+    fn sleep(&self, delay: Duration);
+    fn sample(&self) -> u64;
+}
+
+pub struct SystemClock(Instant);
+
+impl SystemClock {
+    pub fn new() -> Self { Self(Instant::now()) }
+}
+
+impl Clock for SystemClock {
+    fn now(&self) -> Duration { self.0.elapsed() }
+    fn sleep(&self, delay: Duration) { std::thread::sleep(delay); }
+    fn sample(&self) -> u64 { RandomState::new().build_hasher().finish() }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ConfigError { Timeout, Breaker, Origin }
+
+/// Classify explicitly. In particular a lost commit response is not a transient failure.
+#[derive(Debug, PartialEq)]
+pub enum Fault<E> { Transient(E), Permanent(E), Indeterminate(E) }
+
+#[derive(Debug, PartialEq)]
+pub enum Failure<E> { Dependency(Fault<E>), Cancelled, Timeout, BrokenCircuit }
+
+/// Read-only, cooperative cancellation for one attempt. Bound blocking I/O by remaining().
+pub struct Attempt<'a> {
+    parent: &'a Cancellation,
+    clock: &'a dyn Clock,
+    start: Duration,
+    limit: Option<Duration>,
+}
+
+impl<'a> Attempt<'a> {
+    pub fn remaining(&self) -> Option<Duration> {
+        self.limit.map(|limit| limit.saturating_sub(self.clock.now().saturating_sub(self.start)))
+    }
+
+    fn expired(&self) -> bool {
+        matches!(self.remaining(), Some(left) if left.is_zero())
+    }
+
+    pub fn is_cancelled(&self) -> bool { self.parent.is_cancelled() || self.expired() }
+
+    /// False if cancelled or timed out. Check the caller token at least every 10 ms of sleep.
+    pub fn wait(&self, duration: Duration) -> bool {
+        let started = self.clock.now();
+        loop {
+            if self.is_cancelled() { return false; }
+            let left = duration.saturating_sub(self.clock.now().saturating_sub(started));
+            if left.is_zero() { return !self.is_cancelled(); }
+            let slice = left.min(Duration::from_millis(10));
+            self.clock.sleep(slice.min(self.remaining().unwrap_or(slice)));
+        }
+    }
+}
+
+/// Number of *additional* attempts. Exponential median, uniform jitter, one day cap.
+pub struct Retry { count: u32, first: Duration }
+
+impl Retry {
+    pub fn new(count: u32, first: Duration) -> Self { Self { count, first } }
+
+    fn delay(&self, clock: &dyn Clock, attempt: u32) -> Duration {
+        if self.first.is_zero() { return Duration::from_secs(0); }
+        let cap = Duration::from_secs(86_400);
+        let median = self.first.saturating_mul(1u32 << attempt.min(31)).min(cap);
+        let ns = median.as_nanos() as u64;
+        Duration::from_nanos(ns / 2 + clock.sample() % (ns + 1)).min(cap)
+    }
+}
+
+/// Rolling window of completed attempts. The exclusive receiver admits just one half-open probe.
+pub struct Breaker {
+    ratio: f64,
+    minimum: usize,
+    window: Duration,
+    hold: Duration,
+    opened: Option<Duration>,
+    outcomes: VecDeque<(Duration, bool)>,
+    failures: usize,
+}
+
+impl Breaker {
+    pub fn new(ratio: f64, minimum: usize, window: Duration, hold: Duration) -> Result<Self, ConfigError> {
+        if !(ratio > 0.0 && ratio <= 1.0) || minimum < 2 || window.is_zero() || hold.is_zero() {
+            return Err(ConfigError::Breaker);
+        }
+        Ok(Self { ratio, minimum, window, hold, opened: None, outcomes: VecDeque::new(), failures: 0 })
+    }
+
+    fn accepts(&self, now: Duration) -> bool {
+        match self.opened { Some(t) => now.saturating_sub(t) >= self.hold, None => true }
+    }
+
+    fn record(&mut self, now: Duration, failed: bool) {
+        if self.opened.is_some() {
+            self.opened = if failed { Some(now) } else { None };
+            return;
+        }
+        while let Some(&(time, failure)) = self.outcomes.front() {
+            if now.saturating_sub(time) < self.window { break; }
+            self.outcomes.pop_front();
+            if failure { self.failures -= 1; }
+        }
+        self.outcomes.push_back((now, failed));
+        if failed { self.failures += 1; }
+        let total = self.outcomes.len();
+        if failed && total >= self.minimum && (self.failures as f64) / (total as f64) >= self.ratio {
+            self.opened = Some(now);
+            self.outcomes.clear();
+            self.failures = 0;
+        }
+    }
+}
+
+pub struct Pipeline<C: Clock> {
+    clock: C,
+    retry: Retry,
+    breaker: Option<Breaker>,
+    timeout: Option<Duration>,
+}
+
+impl Pipeline<SystemClock> {
+    pub fn new() -> Self { Self::with_clock(SystemClock::new()) }
+}
+
+impl<C: Clock> Pipeline<C> {
+    pub fn with_clock(clock: C) -> Self {
+        Self { clock, retry: Retry::new(0, Duration::from_secs(0)), breaker: None, timeout: None }
+    }
+
+    pub fn with_retry(mut self, retry: Retry) -> Self { self.retry = retry; self }
+    pub fn with_breaker(mut self, breaker: Breaker) -> Self { self.breaker = Some(breaker); self }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Result<Self, ConfigError> {
+        if timeout.is_zero() { return Err(ConfigError::Timeout); }
+        self.timeout = Some(timeout);
+        Ok(self)
+    }
+
+    /// Use for writes that are not known to be safe to repeat. The breaker and deadline still apply.
+    pub fn once<T, E>(&mut self, ct: &Cancellation, operation: impl FnMut(&Attempt) -> Result<T, Fault<E>>)
+        -> Result<T, Failure<E>>
+    {
+        self.run(ct, operation, 0)
+    }
+
+    /// Explicit opt-in including retries on elapsed deadline. Never replays an indeterminate outcome.
+    pub fn replayable<T, E>(&mut self, ct: &Cancellation, operation: impl FnMut(&Attempt) -> Result<T, Fault<E>>)
+        -> Result<T, Failure<E>>
+    {
+        self.run(ct, operation, self.retry.count)
+    }
+
+    fn run<T, E>(&mut self, ct: &Cancellation, mut op: impl FnMut(&Attempt) -> Result<T, Fault<E>>, retries: u32)
+        -> Result<T, Failure<E>>
+    {
+        let mut attempt = 0;
+        loop {
+            if ct.is_cancelled() { return Err(Failure::Cancelled); }
+            let start = self.clock.now();
+            if let Some(breaker) = &self.breaker {
+                if !breaker.accepts(start) { return Err(Failure::BrokenCircuit); }
+            }
+            let token = Attempt { parent: ct, clock: &self.clock, start, limit: self.timeout };
+            let result = op(&token);
+            // Preserve definite permanent errors and unknown write outcomes even at the deadline.
+            let outcome = match result {
+                Err(e @ Fault::Indeterminate(_)) => Err(Failure::Dependency(e)),
+                Err(e @ Fault::Permanent(_)) => Err(Failure::Dependency(e)),
+                _ if ct.is_cancelled() => return Err(Failure::Cancelled),
+                _ if token.expired() => Err(Failure::Timeout),
+                other => other.map_err(Failure::Dependency),
+            };
+            let now = self.clock.now();
+            if let Some(breaker) = &mut self.breaker {
+                breaker.record(now, outcome.is_err());
+                if !breaker.accepts(now) { return outcome; }
+            }
+            if attempt == retries || !matches!(&outcome,
+                Err(Failure::Timeout) | Err(Failure::Dependency(Fault::Transient(_)))) { return outcome; }
+            let backoff = Attempt { parent: ct, clock: &self.clock, start: now, limit: None };
+            if !backoff.wait(self.retry.delay(&self.clock, attempt)) { return Err(Failure::Cancelled); }
+            attempt += 1;
+        }
+    }
+}

@@ -1,0 +1,104 @@
+//! Typed transport boundary, not a wire parser. Preserve the configured authority on every retry.
+use crate::resilience::{Attempt, Breaker, Clock, ConfigError, Failure, Fault, Pipeline, Retry, SystemClock};
+use dtf_seedworks::Cancellation;
+use std::time::Duration;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Method { Get, Head, Post, Put, Patch, Delete }
+
+pub struct Request<'a> {
+    pub method: Method,
+    pub uri: &'a str,
+    pub body: &'a [u8],
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Response { pub status: u16, pub body: Vec<u8> }
+
+pub trait Transport {
+    type Error;
+    fn send(&mut self, request: &Request, attempt: &Attempt) -> Result<Response, Fault<Self::Error>>;
+}
+
+#[derive(Clone, Copy)]
+pub struct Options {
+    pub retries: u32,
+    pub break_duration: Duration,
+    pub timeout: Duration,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self { retries: 6, break_duration: Duration::from_secs(30), timeout: Duration::from_secs(100) }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Error<E> { InvalidPath, Request(Failure<E>) }
+
+pub struct Client<T: Transport, C: Clock> {
+    origin: String,
+    transport: T,
+    policy: Pipeline<C>,
+}
+
+/// A configured origin only: http(s), ASCII host and optional port, no credentials or URL base path.
+pub fn resilient<T: Transport>(origin: &str, transport: T, options: Options)
+    -> Result<Client<T, SystemClock>, ConfigError>
+{
+    with_clock(origin, transport, options, SystemClock::new())
+}
+
+pub fn with_clock<T: Transport, C: Clock>(origin: &str, transport: T, options: Options, clock: C)
+    -> Result<Client<T, C>, ConfigError>
+{
+    let origin = origin.strip_suffix('/').unwrap_or(origin);
+    let authority = origin.strip_prefix("https://").or_else(|| origin.strip_prefix("http://"))
+        .ok_or(ConfigError::Origin)?;
+    let host = match authority.split_once(':') {
+        Some((host, port)) => {
+            if !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().unwrap_or(0) == 0 {
+                return Err(ConfigError::Origin);
+            }
+            host
+        }
+        None => authority,
+    };
+    if host.split('.').any(|label| label.is_empty() || label.starts_with('-') || label.ends_with('-') ||
+        !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')) { return Err(ConfigError::Origin); }
+    let policy = Pipeline::with_clock(clock)
+        .with_retry(Retry::new(options.retries, Duration::from_secs(1)))
+        .with_breaker(Breaker::new(0.5, 10, Duration::from_secs(10), options.break_duration)?)
+        .with_timeout(options.timeout)?;
+    Ok(Client { origin: origin.to_string(), transport, policy })
+}
+
+impl<T: Transport, C: Clock> Client<T, C> {
+    /// No implicit retry, even for GET: service contracts sometimes give reads side effects.
+    pub fn once(&mut self, method: Method, path: &str, body: &[u8], ct: &Cancellation)
+        -> Result<Response, Error<T::Error>>
+    {
+        self.dispatch(method, path, body, ct, false)
+    }
+
+    /// Only for requests whose replay safety the caller established independently.
+    pub fn replayable(&mut self, method: Method, path: &str, body: &[u8], ct: &Cancellation)
+        -> Result<Response, Error<T::Error>>
+    {
+        self.dispatch(method, path, body, ct, true)
+    }
+
+    fn dispatch(&mut self, method: Method, path: &str, body: &[u8], ct: &Cancellation, retry: bool)
+        -> Result<Response, Error<T::Error>>
+    {
+        // A pre-encoded origin-relative path. Never resolve an arbitrary client-supplied URI.
+        if path.starts_with("//") || path.contains("://") || path.contains('\\') || path.contains('#') ||
+            !path.bytes().all(|b| b.is_ascii_graphic()) { return Err(Error::InvalidPath); }
+        let uri = format!("{}/{}", self.origin, path.strip_prefix('/').unwrap_or(path));
+        let request = Request { method, uri: &uri, body };
+        let transport = &mut self.transport;
+        let send = |attempt: &Attempt| transport.send(&request, attempt);
+        let result = if retry { self.policy.replayable(ct, send) } else { self.policy.once(ct, send) };
+        result.map_err(Error::Request)
+    }
+}

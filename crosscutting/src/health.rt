@@ -1,0 +1,82 @@
+//! Named dependency probes, not an HTTP endpoint. Probes run sequentially and
+//! observe the caller's cancellation token. Return Err(E) for a failed probe.
+use dtf_seedworks::Cancellation;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HealthStatus { Healthy, Unhealthy, Cancelled }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegistrationError { EmptyName, DuplicateName }
+
+pub struct Registration<'a, E> {
+    pub name: String,
+    pub tags: Vec<String>,
+    probe: &'a mut dyn FnMut(&Cancellation) -> Result<bool, E>,
+}
+
+pub struct Entry<E> {
+    pub name: String,
+    pub status: HealthStatus,
+    /// The original error, moved without cloning or formatting. Ok(false) has no error.
+    pub error: Option<E>,
+}
+
+pub struct Report<E> {
+    pub status: HealthStatus,
+    pub entries: Vec<Entry<E>>,
+}
+
+pub struct HealthChecks<'a, E> {
+    checks: Vec<Registration<'a, E>>,
+}
+
+impl<'a, E> HealthChecks<'a, E> {
+    pub fn new() -> Self { Self { checks: Vec::new() } }
+
+    pub fn registrations(&self) -> &[Registration<'a, E>] { self.checks.as_slice() }
+
+    /// Compare names and tags case-insensitively for ASCII, retaining the first spelling.
+    pub fn add_dependency(&mut self, name: &str, tags: &[&str],
+        probe: &'a mut dyn FnMut(&Cancellation) -> Result<bool, E>,
+    ) -> Result<(), RegistrationError> {
+        if name.trim().is_empty() { return Err(RegistrationError::EmptyName); }
+        if self.checks.iter().any(|check| check.name.eq_ignore_ascii_case(name)) {
+            return Err(RegistrationError::DuplicateName);
+        }
+        let mut unique: Vec<String> = Vec::new();
+        for &tag in tags {
+            if !unique.iter().any(|known| known.eq_ignore_ascii_case(tag)) {
+                unique.push(tag.to_string());
+            }
+        }
+        self.checks.push(Registration { name: name.to_string(), tags: unique, probe });
+        Ok(())
+    }
+
+    pub fn run(&mut self, ct: &Cancellation) -> Report<E> { self.collect(None, ct) }
+
+    /// An empty selection produces an empty healthy report unless cancelled.
+    pub fn run_tag(&mut self, tag: &str, ct: &Cancellation) -> Report<E> {
+        self.collect(Some(tag), ct)
+    }
+
+    fn collect(&mut self, tag: Option<&str>, ct: &Cancellation) -> Report<E> {
+        let mut report = Report { status: HealthStatus::Healthy, entries: Vec::new() };
+        for check in &mut self.checks {
+            if ct.is_cancelled() { break; }
+            if let Some(filter) = tag {
+                if !check.tags.iter().any(|t| t.eq_ignore_ascii_case(filter)) { continue; }
+            }
+            let (status, error) = match (check.probe)(ct) {
+                Ok(true) => (HealthStatus::Healthy, None),
+                Ok(false) => (HealthStatus::Unhealthy, None),
+                Err(error) => (HealthStatus::Unhealthy, Some(error)),
+            };
+            if status == HealthStatus::Unhealthy { report.status = status; }
+            report.entries.push(Entry { name: check.name.clone(), status, error });
+        }
+        // Keep completed results, but never declare a cancelled run healthy.
+        if ct.is_cancelled() { report.status = HealthStatus::Cancelled; }
+        report
+    }
+}

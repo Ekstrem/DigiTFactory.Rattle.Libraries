@@ -1,0 +1,13 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "dtf_crosscutting",
+    deps = ["@rattle//library/std", "//seedworks:dtf_seedworks"],
+)
+
+rattle_test(
+    name = "crosscutting_test",
+    crate = ":dtf_crosscutting",
+    proved = False,
+    size = "small",
+)

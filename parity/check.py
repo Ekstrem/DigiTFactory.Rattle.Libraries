@@ -132,6 +132,10 @@ def report(cases, gates, diagnostics):
         'В .NET на этой ревизии восстановление обеих стратегий не закончено. [Обмен с EF](../compat/postgres/Program.cs) '
         'проверяет исходные таблицы и новый явный контракт AggregateJson v1, а не несуществующий .NET-десериализатор агрегата. '
         'StateOnly не удовлетворяет требованию ES в QG-606.', '',
+        '[CrossCutting](../crosscutting/src/tests.rt) проверяет именованные пробы, отменяемое ожидание, '
+        'повторы и состояние цепи между вызовами. Вместо DI и TPL — типизированный транспорт и кооперативный '
+        'таймаут. Локальный обмен по TCP дополняет исходный тест с подменным обработчиком. '
+        '[Отдельный прогон шести исходных xUnit](../compat/crosscutting/verify.py) требует точного TRX.', '',
         f'Отдельно [компиляционные проверки](contracts.py): {len(probes)} примеров клиента. '
         'В строках «компилятор» допуск означает компиляцию корректного API, отказ — ожидаемую причину '
         'в отмеченной строке. Это проверка конкретных ограничений типов, не перенос Roslyn один к одному. '
@@ -187,6 +191,9 @@ def report(cases, gates, diagnostics):
                         require(any(token in key for token in ('HasNoDiagnostic', 'DoesNotSpeculateWarning',
                                                               'IsValidBusinessResult')) == allowed, key)
                     else:
+                        if project == 'CrossCutting.Tests':
+                            require(name.startswith('crosscutting::') and list(mapped.values()).count(name) == 1,
+                                    f'Expected distinct CrossCutting test: {key}')
                         if project.endswith('Repository.Postgres.Tests'):
                             require(name in postgres, f'Expected PostgreSQL live evidence: {key}')
                             expected = 'live_read' if project.startswith('Read') else 'live_event'
