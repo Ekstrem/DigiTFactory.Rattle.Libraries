@@ -3,8 +3,10 @@
 //! Blocking, connection-local libpq boundary. No automatic reconnect or write retry.
 //! Do not put SQL, parameters, connection strings or server messages in errors.
 
+mod aggregate;
 pub mod event;
 pub mod read;
+pub mod strategy;
 
 unsafe extern "C" {
     fn dtf_pg_open(config: &[u8]) -> *mut u8;
@@ -23,7 +25,7 @@ unsafe extern "C" {
 pub enum Error {
     Connect, Nul, TooManyParameters, Server([u8; 5]), Bounds, Encoding,
     InvalidIdentifier, InvalidData, Conflict, Serialization(dtf_serialization::Error),
-    Migration, WrongContext, Transaction,
+    Migration, WrongContext, Transaction, InvalidInterval,
     /// Connection lost or no supported result. Never assume a write rolled back.
     Unknown,
 }

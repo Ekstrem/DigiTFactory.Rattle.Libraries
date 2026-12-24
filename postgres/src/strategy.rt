@@ -1,0 +1,284 @@
+//! SnapshotAfterN keeps the authoritative event log. StateOnly deliberately does not.
+//! Bind one strategy per stream. Changing strategy requires an offline data migration.
+use crate::{Client, Error, Rows, aggregate, identifier};
+use crate::event::{self, Entry, EventLog, FullEventStore, Rehydrator, lock_stream};
+use dtf_seedworks::{Cancellation, DomainEvent, EventWriter, Guid, Model, ModelRepository,
+    StoreError, ValueObject, Values};
+use dtf_serialization::{Codec, Format, Serializer, guid};
+
+pub const DEFAULT_INTERVAL: i32 = 10;
+
+/// Default EventStoreDbContext layout. Custom migration providers may call this
+/// inside the same transaction before creating their own tables and indexes.
+pub fn create_storage(db: &mut Client, schema: &str) -> Result<(), Error> {
+    event::create_events(db, schema)?;
+    let schema = identifier(schema)?;
+    db.query(&format!(r#"CREATE TABLE IF NOT EXISTS {}."Snapshots" (
+        "Id" uuid NOT NULL, "Version" bigint NOT NULL, "AggregateJson" jsonb NOT NULL,
+        "CreatedAt" timestamptz NOT NULL, PRIMARY KEY ("Id", "Version"))"#, schema), &[])?;
+    db.query(&format!(r#"CREATE INDEX IF NOT EXISTS "IX_Snapshots_Id" ON {}."Snapshots" ("Id")"#, schema), &[])?;
+    db.query(&format!(r#"CREATE TABLE IF NOT EXISTS {}."AggregateStates" (
+        "Id" uuid PRIMARY KEY, "Version" bigint NOT NULL, "AggregateJson" jsonb NOT NULL,
+        "UpdatedAt" timestamptz NOT NULL)"#, schema), &[])?;
+    Ok(())
+}
+
+fn read_error(error: Error) -> StoreError<Error> {
+    match error {
+        Error::WrongContext => StoreError::WrongStream,
+        _ => StoreError::Backend(error),
+    }
+}
+
+fn state_row<C: Codec>(rows: &Rows, codec: &Serializer<C>) -> Result<Model<C::Value>, Error> {
+    let id = guid::parse(&rows.required(0, 0)?).ok_or(Error::InvalidData)?;
+    let version = rows.required(0, 1)?.parse::<i64>().map_err(|_| Error::InvalidData)?;
+    aggregate::decode(id, version, &rows.required(0, 2)?, codec)
+}
+
+// Verify the value sent back by PostgreSQL, not the pre-normalized JSON string.
+fn verify<C: Codec>(rows: &Rows, model: &Model<C::Value>, codec: &Serializer<C>) -> Result<(), Error> {
+    if rows.len() != 1 || &state_row(rows, codec)? != model { return Err(Error::InvalidData); }
+    Ok(())
+}
+
+pub struct SnapshotStore<C: Codec> {
+    full: FullEventStore<Serializer<C>>,
+    snapshots: String,
+    interval: u64,
+}
+
+enum Lookup { Through(Guid, i64), Token(Guid) }
+
+// Resolve the target, checkpoint and tail in ONE PostgreSQL statement. LEFT JOIN
+// retains an orphan checkpoint as a row with a missing event: decoding must fail.
+fn checkpoint_rows(db: &mut Client, events: &str, snapshots: &str, lookup: Lookup) -> Result<Rows, Error> {
+    let (hits, key, bound) = match lookup {
+        Lookup::Through(id, version) => (r#"SELECT $1::uuid AS "Id", $2::bigint AS "Version""#.to_string(),
+            guid::format(id), Some(version.to_string())),
+        Lookup::Token(token) => (format!(r#"SELECT "Id", "Version" FROM {} WHERE "CorrelationToken" = $1::uuid LIMIT 2"#,
+            events), guid::format(token), None),
+    };
+    let sql = format!(r#"WITH hits AS ({}), target AS (SELECT * FROM hits LIMIT 1),
+        base AS (SELECT s.* FROM {} s JOIN target t ON s."Id" = t."Id"
+                 WHERE s."Version" <= t."Version" ORDER BY s."Version" DESC LIMIT 1)
+        SELECT {}, b."AggregateJson", (SELECT count(*) FROM hits) FROM base b
+            LEFT JOIN {} e ON e."Id" = b."Id" AND e."Version" = b."Version"
+        UNION ALL
+        SELECT {}, NULL::jsonb, (SELECT count(*) FROM hits) FROM {} e
+            JOIN target t ON e."Id" = t."Id" AND e."Version" <= t."Version"
+            WHERE NOT EXISTS (SELECT 1 FROM base WHERE "Version" >= e."Version")
+        ORDER BY 2 NULLS FIRST"#, hits, snapshots, event::FIELDS, events, event::FIELDS, events);
+    match bound {
+        Some(v) => db.query(&sql, &[Some(&key), Some(&v)]),
+        None => db.query(&sql, &[Some(&key)]),
+    }
+}
+
+fn restore<C: Codec>(rows: &Rows, codec: &Serializer<C>, ct: &Cancellation)
+    -> Result<Option<Model<C::Value>>, StoreError<Error>>
+{
+    ct.check()?;
+    if rows.len() > 0 && rows.required(0, 10).map_err(read_error)? != "1" {
+        return Err(StoreError::AmbiguousToken);
+    }
+    let mut last = None;
+    for i in 0..rows.len() {
+        ct.check()?;
+        let entry = event::decode(rows, i).map_err(read_error)?;
+        if entry.context != C::Value::context().name { return Err(StoreError::WrongStream); }
+        if let Some(data) = rows.get(i, 9).map_err(read_error)? {
+            let model = aggregate::decode(entry.id, entry.command.version, &data, codec).map_err(read_error)?;
+            if i != 0 || model.command() != &entry.command { return Err(read_error(Error::InvalidData)); }
+            last = Some(model);
+        } else {
+            let empty = Model::empty(entry.id);
+            let values = codec.apply(last.as_ref().unwrap_or(&empty), &entry).map_err(read_error)?;
+            last = Some(Model::new(entry.id, entry.command, values));
+        }
+    }
+    ct.check()?;
+    Ok(last)
+}
+
+// Called only under the stream lock. Manual requests also derive the state from
+// persisted data, never from a caller's unverified candidate or arbitrary JSON.
+fn checkpoint<C: Codec>(db: &mut Client, events: &str, snapshots: &str, codec: &Serializer<C>,
+    id: Guid, version: i64,
+) -> Result<(), Error> {
+    let rows = checkpoint_rows(db, events, snapshots, Lookup::Through(id, version))?;
+    let model = match restore(&rows, codec, &Cancellation::new()) {
+        Ok(Some(model)) if model.key().version == version => model,
+        Ok(_) => return Err(Error::Conflict),
+        Err(StoreError::WrongStream) => return Err(Error::WrongContext),
+        Err(StoreError::Backend(error)) => return Err(error),
+        Err(_) => return Err(Error::InvalidData),
+    };
+    let data = aggregate::encode(&model, codec)?;
+    let sql = format!(r#"INSERT INTO {} ("Id", "Version", "AggregateJson", "CreatedAt")
+        VALUES ($1::uuid, $2::bigint, $3::jsonb, clock_timestamp()) RETURNING "Id", "Version", "AggregateJson""#, snapshots);
+    let stored = db.query(&sql, &[Some(&guid::format(id)), Some(&version.to_string()), Some(&data)])?;
+    verify(&stored, &model, codec)
+}
+
+impl<C: Codec> SnapshotStore<C> {
+    pub fn new(log: EventLog, codec: Serializer<C>, interval: i32) -> Result<Self, Error> {
+        if interval <= 0 { return Err(Error::InvalidInterval); }
+        if codec.format() != Format::JsonEnvelope { return Err(Error::InvalidData); }
+        let snapshots = format!(r#"{}."Snapshots""#, identifier(&log.schema)?);
+        Ok(Self { full: FullEventStore::new(log, codec), snapshots, interval: interval as u64 })
+    }
+
+    pub fn migrate(&mut self) -> Result<(), Error> { self.full.log.migrate() }
+    pub fn count(&mut self, id: Guid) -> Result<u64, Error> { self.full.log.count(id) }
+
+    pub fn rebuild(&mut self, ct: &Cancellation, project: impl FnMut(&Entry) -> Result<(), StoreError<Error>>)
+        -> Result<(), StoreError<Error>>
+    {
+        self.full.log.rebuild(ct, project)
+    }
+
+    pub fn save_snapshot(&mut self, id: Guid, version: i64) -> Result<(), Error> {
+        let events = &self.full.log.table;
+        let codec = &self.full.rehydrator;
+        let snapshots = &self.snapshots;
+        self.full.log.db.transaction(|db| {
+            lock_stream(db, &guid::format(id))?;
+            checkpoint(db, events, snapshots, codec, id, version)
+        })
+    }
+
+    fn lookup(&mut self, lookup: Lookup, ct: &Cancellation) -> Result<Option<Model<C::Value>>, StoreError<Error>> {
+        ct.check()?;
+        let log = &mut self.full.log;
+        let rows = checkpoint_rows(&mut log.db, &log.table, &self.snapshots, lookup).map_err(read_error)?;
+        restore(&rows, &self.full.rehydrator, ct)
+    }
+}
+
+impl<C: Codec> ModelRepository<C::Value, Error> for SnapshotStore<C> {
+    fn history(&mut self, id: Guid, ct: &Cancellation) -> Result<Vec<Model<C::Value>>, StoreError<Error>> {
+        self.full.history(id, ct)
+    }
+
+    fn through(&mut self, id: Guid, version: i64, ct: &Cancellation)
+        -> Result<Option<Model<C::Value>>, StoreError<Error>>
+    {
+        self.lookup(Lookup::Through(id, version), ct)
+    }
+
+    fn by_correlation(&mut self, token: Guid, ct: &Cancellation)
+        -> Result<Option<Model<C::Value>>, StoreError<Error>>
+    {
+        self.lookup(Lookup::Token(token), ct)
+    }
+}
+
+impl<C: Codec> EventWriter<C::Value, Error> for SnapshotStore<C> {
+    fn save(&mut self, event: &DomainEvent<C::Value>) -> Result<(), Error> {
+        let codec = &self.full.rehydrator;
+        let snapshots = &self.snapshots;
+        let interval = self.interval;
+        self.full.log.append(codec, event, |db, events| {
+            // Count only selects the checkpoint cadence. Never synthesize a version from it.
+            if event::event_count(db, events, event.id())? % interval == 0 {
+                checkpoint(db, events, snapshots, codec, event.id(), event.command().version)?;
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Current state only. No event history, old token index, snapshots or replay API.
+pub struct StateStore<C: Codec> {
+    storage: EventLog,
+    states: String,
+    codec: Serializer<C>,
+}
+
+impl<C: Codec> StateStore<C> {
+    pub fn new(db: Client, schema: &str, codec: Serializer<C>) -> Result<Self, Error> {
+        Self::from_log(EventLog::new(db, schema)?, codec)
+    }
+
+    pub fn from_log(storage: EventLog, codec: Serializer<C>) -> Result<Self, Error> {
+        if codec.format() != Format::JsonEnvelope { return Err(Error::InvalidData); }
+        let states = format!(r#"{}."AggregateStates""#, identifier(&storage.schema)?);
+        Ok(Self { storage, states, codec })
+    }
+
+    pub fn migrate(&mut self) -> Result<(), Error> { self.storage.migrate() }
+    pub fn count(&mut self, _id: Guid) -> Result<u64, Error> { Ok(0) }
+
+    fn lookup(&mut self, lookup: Lookup, ct: &Cancellation) -> Result<Option<Model<C::Value>>, StoreError<Error>> {
+        ct.check()?;
+        let db = &mut self.storage.db;
+        let select = format!(r#"SELECT "Id", "Version", "AggregateJson" FROM {} WHERE "#, self.states);
+        let rows = match lookup {
+            Lookup::Through(id, version) => db.query(&format!(r#"{} "Id" = $1::uuid AND "Version" <= $2::bigint"#, select),
+                &[Some(&guid::format(id)), Some(&version.to_string())]),
+            Lookup::Token(token) => db.query(&format!(r#"{} "AggregateJson"->>'correlationToken' = $1 LIMIT 2"#, select),
+                &[Some(&guid::format(token))]),
+        }.map_err(read_error)?;
+        ct.check()?;
+        if rows.len() == 0 { return Ok(None); }
+        if rows.len() > 1 { return Err(StoreError::AmbiguousToken); }
+        let state = state_row(&rows, &self.codec).map_err(read_error)?;
+        ct.check()?;
+        Ok(Some(state))
+    }
+}
+
+impl<C: Codec> ModelRepository<C::Value, Error> for StateStore<C> {
+    fn history(&mut self, id: Guid, ct: &Cancellation) -> Result<Vec<Model<C::Value>>, StoreError<Error>> {
+        Ok(self.through(id, i64::MAX, ct)?.into_iter().collect())
+    }
+
+    fn through(&mut self, id: Guid, version: i64, ct: &Cancellation)
+        -> Result<Option<Model<C::Value>>, StoreError<Error>>
+    {
+        self.lookup(Lookup::Through(id, version), ct)
+    }
+
+    fn by_correlation(&mut self, token: Guid, ct: &Cancellation)
+        -> Result<Option<Model<C::Value>>, StoreError<Error>>
+    {
+        self.lookup(Lookup::Token(token), ct)
+    }
+}
+
+impl<C: Codec> EventWriter<C::Value, Error> for StateStore<C> {
+    fn save(&mut self, event: &DomainEvent<C::Value>) -> Result<(), Error> {
+        let expected = event.version();
+        if expected < 0 || event.command().version <= expected { return Err(Error::Conflict); }
+        let id = guid::format(event.id());
+        let states = &self.states;
+        let codec = &self.codec;
+        self.storage.db.transaction(|db| {
+            lock_stream(db, &id)?;
+            let sql = format!(r#"SELECT "Id", "Version", "AggregateJson" FROM {} WHERE "Id" = $1::uuid FOR UPDATE"#, states);
+            let current = db.query(&sql, &[Some(&id)])?;
+            let mut values = if current.len() == 0 {
+                if expected != 0 { return Err(Error::Conflict); }
+                Values::new()
+            } else {
+                let old = state_row(&current, codec)?;
+                if expected == 0 || old.key().version != expected { return Err(Error::Conflict); }
+                old.values().clone()
+            };
+            for (key, value) in event.changes() { values.insert(key.clone(), value.clone()); }
+            let next = Model::new(event.id(), event.command().clone(), values);
+            let data = aggregate::encode(&next, codec)?;
+            let version = next.key().version.to_string();
+            let sql = format!(r#"INSERT INTO {} AS old ("Id", "Version", "AggregateJson", "UpdatedAt")
+                VALUES ($1::uuid, $2::bigint, $3::jsonb, clock_timestamp())
+                ON CONFLICT ("Id") DO UPDATE SET "Version" = EXCLUDED."Version",
+                    "AggregateJson" = EXCLUDED."AggregateJson", "UpdatedAt" = EXCLUDED."UpdatedAt"
+                WHERE $4::bigint > 0 AND old."Version" = $4::bigint
+                RETURNING "Id", "Version", "AggregateJson""#, states);
+            let stored = db.query(&sql, &[Some(&id), Some(&version), Some(&data), Some(&expected.to_string())])?;
+            if stored.len() == 0 { return Err(Error::Conflict); }
+            verify(&stored, &next, codec)
+        })
+    }
+}

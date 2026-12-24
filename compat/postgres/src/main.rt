@@ -3,6 +3,7 @@
 use dtf_postgres::{Client, Error};
 use dtf_postgres::event::{EventLog, FullEventStore};
 use dtf_postgres::read::{ReadCodec, ReadStore};
+use dtf_postgres::strategy::{SnapshotStore, StateStore};
 use dtf_seedworks::{Cancellation, Check, Command, EventWriter, Model, ModelRepository,
     ReadModelStore, ReadRepository, Row, Rules, Values, commit};
 use dtf_serialization::{Scalar, ScalarCodec, Serializer, guid};
@@ -27,19 +28,20 @@ fn main() {
     let ct = Cancellation::new();
     let codec = || Serializer::create_default(ScalarCodec, ScalarCodec::registry().unwrap());
     let log = EventLog::new(Client::connect(&dsn).unwrap(), "Commands").unwrap();
-    let mut repo = FullEventStore::new(log, codec());
+    let mut repo = SnapshotStore::new(log, codec(), 2).unwrap();
     let mut view = ReadStore::new(Client::connect(&dsn).unwrap(), "ReadModel", "Current", "Snapshot",
         Snapshot(codec())).unwrap();
     let id = guid::parse("01234567-89ab-cdef-8123-456789abcdef").unwrap();
     let token = guid::parse("89abcdef-0123-4567-8123-000000000001").unwrap();
-    let old = repo.by_correlation(token, &ct).unwrap().unwrap();
+    let old = repo.through(id, 42, &ct).unwrap().unwrap();
     let expected = Model::new(id, Command { correlation_token: token, version: 42, name: "Create".to_string(),
         subject: "writer .NET".to_string() }, Values::new())
         .with("name", Some(Scalar::Text("Привет O'Brien 🦀".to_string()))).with("count", Some(Scalar::Int(10)));
     assert_eq!(old, expected);
+    assert_eq!(repo.by_correlation(token, &ct), Ok(Some(expected.clone())));
     assert_eq!(view.get(id, &ct), Ok(Some(Row { id, version: 42, data: expected.values().clone() })));
     let mut seen = 0;
-    repo.log().rebuild(&ct, |e| {
+    repo.rebuild(&ct, |e| {
         assert_eq!(e.id, id);
         assert_eq!(e.created_at.as_deref(), Some("2024-02-29T01:02:03.456000Z"));
         assert_eq!(e.result.as_deref(), Some("Success"));
@@ -55,6 +57,30 @@ fn main() {
     repo.save(result.event().unwrap()).unwrap();
     let after = repo.through(id, 93, &ct).unwrap().unwrap();
     assert_eq!(after, next);
+    assert_eq!(repo.through(id, 42, &ct), Ok(Some(old.clone())));
     assert_eq!(view.upsert_if_newer(Row { id, version: 93, data: after.values().clone() }, &ct), Ok(true));
+
+    let mut state = StateStore::new(Client::connect(&dsn).unwrap(), "Commands", codec()).unwrap();
+    let state_id = guid::parse("11223344-5566-4788-99aa-bbccddeeff00").unwrap();
+    let mut create = expected.command().clone();
+    create.correlation_token = guid::parse("89abcdef-0123-4567-8123-000000000002").unwrap();
+    let current = state.through(state_id, 42, &ct).unwrap().unwrap();
+    assert_eq!(current, Model::new(state_id, create, expected.values().clone()));
+    let mut change = next.command().clone();
+    change.correlation_token = guid::parse("fedcba98-7654-3210-8000-0123456789ac").unwrap();
+    let updated = current.candidate(change).with("count", Some(Scalar::Int(25)));
+    let update = commit(&current, &updated, Rules::skip(), Rules::skip());
+    assert_eq!(update.changes().len(), 1);
+    state.save(update.event().unwrap()).unwrap();
+    assert_eq!(state.through(state_id, 93, &ct), Ok(Some(updated)));
+    assert_eq!(state.through(state_id, 42, &ct), Ok(None));
+
+    // Replay the same events independently of both aggregate stores.
+    let events = EventLog::new(Client::connect(&dsn).unwrap(), "Commands").unwrap();
+    let mut full = FullEventStore::new(events, codec());
+    assert_eq!(full.by_correlation(token, &ct), Ok(Some(old.clone())));
+    assert_eq!(full.by_correlation(next.key().correlation_token, &ct), Ok(Some(next.clone())));
+    assert_eq!(full.history(id, &ct), Ok(vec![old, next]));
+    assert_eq!(full.history(state_id, &ct), Ok(Vec::new()));
     println!("Rattle exchange OK");
 }

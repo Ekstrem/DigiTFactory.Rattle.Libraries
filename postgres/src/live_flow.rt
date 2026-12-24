@@ -3,6 +3,7 @@ use dtf_eventbus::{CommandQueue, DeliveryError, Projection};
 use dtf_postgres::{Client, Error};
 use dtf_postgres::event::{Entry, EventLog, FullEventStore, Rehydrator};
 use dtf_postgres::read::{ReadCodec, ReadStore};
+use dtf_postgres::strategy::{SnapshotStore, StateStore};
 use dtf_seedworks::{AggregateResult, Cancellation, Check, Command, DomainEvent, EventWriter, Guid,
     Model, ModelRepository, Page, ReadModelStore, ReadRepository, Row, Rules, StoreError, Values,
     Version, commit, load};
@@ -73,19 +74,15 @@ pub fn typed_deltas_preserve_keys_and_rollback_invalid_data(dsn: &str) {
     assert_eq!(writer(dsn, "Typed").unwrap().through(id, i64::MAX, &ct), Ok(Some(next.candidate().clone())));
 }
 
-fn contender(dsn: String, id: Guid, version: i64) -> Result<(), Error> {
-    let mut repo = writer(&dsn, "Concurrent")?;
+fn contend<R: ModelRepository<Scalar, Error> + EventWriter<Scalar, Error>>(mut repo: R, id: Guid, version: i64)
+    -> Result<(), Error>
+{
     let before = repo.through(id, 42, &Cancellation::new()).unwrap().unwrap();
     let result = change(&before, version, version as u8, version as i32);
     repo.save(result.event().unwrap())
 }
 
-pub fn simultaneous_writers_cannot_branch_from_one_head(dsn: &str) {
-    let id = [42; 16];
-    let mut repo = writer(dsn, "Concurrent").unwrap();
-    repo.log().migrate().unwrap();
-    let first = change(&Model::empty(id), 42, 1, 5);
-    repo.save(first.event().unwrap()).unwrap();
+fn race(dsn: &str, id: Guid, contender: fn(&str, Guid, i64) -> Result<(), Error>) -> i64 {
     // Hold the real stream lock until BOTH other sessions are queued behind it.
     // Distinct proposed versions mean the PK alone would not reject either one.
     let mut gate = Client::connect(dsn).unwrap();
@@ -93,8 +90,8 @@ pub fn simultaneous_writers_cannot_branch_from_one_head(dsn: &str) {
     gate.query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))", &[Some(&guid::format(id))]).unwrap();
     let a = dsn.to_string();
     let b = dsn.to_string();
-    let left = thread::spawn(move || contender(a, id, 50));
-    let right = thread::spawn(move || contender(b, id, 51));
+    let left = thread::spawn(move || contender(&a, id, 50));
+    let right = thread::spawn(move || contender(&b, id, 51));
     let mut both_waiting = false;
     for _ in 0..300 {
         let rows = gate.query("SELECT count(DISTINCT waiter.pid) FROM pg_locks waiter JOIN pg_locks held
@@ -107,17 +104,90 @@ pub fn simultaneous_writers_cannot_branch_from_one_head(dsn: &str) {
     gate.query("COMMIT", &[]).unwrap();
     let replies = (left.join().unwrap(), right.join().unwrap());
     assert!(both_waiting);
-    let winner = match replies {
+    match replies {
         (Ok(()), Err(Error::Conflict)) => 50,
         (Err(Error::Conflict), Ok(())) => 51,
         _ => panic!("expected one successful append and one stale-base conflict"),
-    };
+    }
+}
+
+pub fn simultaneous_writers_cannot_branch_from_one_head(dsn: &str) {
+    let id = [42; 16];
+    let mut repo = writer(dsn, "Concurrent").unwrap();
+    repo.log().migrate().unwrap();
+    let first = change(&Model::empty(id), 42, 1, 5);
+    repo.save(first.event().unwrap()).unwrap();
+    let winner = race(dsn, id, |s, key, v| contend(writer(s, "Concurrent")?, key, v));
     let ct = Cancellation::new();
     let history = repo.history(id, &ct).unwrap();
     assert_eq!(history.len(), 2);
     assert_eq!(history[1].key().version, winner);
     assert_eq!(history[1].key().correlation_token, [winner as u8; 16]);
     assert_eq!(repo.by_correlation([(101 - winner) as u8; 16], &ct), Ok(None));
+}
+
+fn checkpoints(dsn: &str) -> Result<SnapshotStore<ScalarCodec>, Error> {
+    SnapshotStore::new(EventLog::new(Client::connect(dsn)?, "ContendedSnapshots")?, codec(), 2)
+}
+
+fn current(dsn: &str) -> Result<StateStore<ScalarCodec>, Error> {
+    StateStore::new(Client::connect(dsn)?, "ContendedStates", codec())
+}
+
+pub fn competing_writers_cannot_fork_snapshots_or_state(dsn: &str) {
+    let id = [10; 16];
+    let first = change(&Model::empty(id), 42, 1, 5);
+    let ct = Cancellation::new();
+    let mut repo = checkpoints(dsn).unwrap();
+    repo.migrate().unwrap();
+    repo.save(first.event().unwrap()).unwrap();
+    let winner = race(dsn, id, |s, key, v| contend(checkpoints(s)?, key, v));
+    let expected = change(first.candidate(), winner, winner as u8, winner as i32);
+    assert_eq!(repo.through(id, i64::MAX, &ct), Ok(Some(expected.candidate().clone())));
+    assert_eq!(repo.count(id), Ok(2));
+    let sql = r#"SELECT "Version" FROM "ContendedSnapshots"."Snapshots""#;
+    let stored = Client::connect(dsn).unwrap().query(sql, &[]).unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored.required(0, 0), Ok(winner.to_string()));
+
+    let mut state = current(dsn).unwrap();
+    state.migrate().unwrap();
+    state.save(first.event().unwrap()).unwrap();
+    let winner = race(dsn, id, |s, key, v| contend(current(s)?, key, v));
+    let expected = change(first.candidate(), winner, winner as u8, winner as i32);
+    assert_eq!(state.history(id, &ct), Ok(vec![expected.candidate().clone()]));
+    assert_eq!(state.by_correlation([(101 - winner) as u8; 16], &ct), Ok(None));
+}
+
+pub fn snapshots_reject_backfill_and_mismatched_metadata(dsn: &str) {
+    let mut log = EventLog::new(Client::connect(dsn).unwrap(), "TrustedPrefix").unwrap();
+    let mut repo = SnapshotStore::new(EventLog::new(Client::connect(dsn).unwrap(), "TrustedPrefix").unwrap(),
+        codec(), 1).unwrap();
+    repo.migrate().unwrap();
+    let id = [3; 16];
+    let ct = Cancellation::new();
+    let first = change(&Model::empty(id), 42, 1, 5);
+    repo.save(first.event().unwrap()).unwrap();
+    let mut command = first.candidate().command().clone();
+    command.version = 41;
+    let stale = Entry { id, command, context: "Scalar".to_string(), json: Some("[]".to_string()),
+        result: None, created_at: None };
+    assert_eq!(log.import(&stale), Err(Error::Conflict));
+    assert_eq!(log.count(id), Ok(1));
+    let mut db = Client::connect(dsn).unwrap();
+    for (field, wrong, error) in [("command", r#""Different""#, StoreError::Backend(Error::InvalidData)),
+        ("contextVersion", "2", StoreError::WrongStream), ("version", "50", StoreError::Backend(Error::InvalidData)),
+        ("schemaVersion", "2", StoreError::Backend(Error::InvalidData)),
+        ("id", r#""01010101-0101-0101-0101-010101010101""#, StoreError::Backend(Error::InvalidData))] {
+        let rows = db.query(r#"UPDATE "TrustedPrefix"."Snapshots" SET "AggregateJson" =
+            jsonb_set("AggregateJson", ARRAY[$1::text], $2::jsonb) RETURNING "Id""#, &[Some(field), Some(wrong)]).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(repo.through(id, 42, &ct), Err(error));
+        assert_eq!(repo.history(id, &ct), Ok(vec![first.candidate().clone()]));
+        db.query(r#"DELETE FROM "TrustedPrefix"."Snapshots""#, &[]).unwrap();
+        repo.save_snapshot(id, 42).unwrap();
+        assert_eq!(repo.through(id, 42, &ct), Ok(Some(first.candidate().clone())));
+    }
 }
 
 struct Snapshot;

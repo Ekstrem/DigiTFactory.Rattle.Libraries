@@ -52,7 +52,7 @@ def main(source, bindir, work):
                             (['dotnet', dll, 'verify'], 'EF verify OK')]:
         if subprocess.check_output(command, env=env, text=True, timeout=30).splitlines() != [marker]:
             raise ValueError(f'Expected {marker}')
-    print('PostgreSQL exchange OK: EF -> Rattle -> EF; event metadata, JSONB deltas, read snapshots')
+    print('PostgreSQL exchange OK: EF -> Rattle -> EF; events, JSONB deltas, projections, snapshots and state v1')
 
 
 if __name__ == '__main__':

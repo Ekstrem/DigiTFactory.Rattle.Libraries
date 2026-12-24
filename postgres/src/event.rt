@@ -16,11 +16,11 @@ pub struct Entry {
     pub created_at: Option<String>,
 }
 
-const FIELDS: &str = r#"e."Id", e."Version", e."CorrelationToken", e."BoundedContext",
+pub(crate) const FIELDS: &str = r#"e."Id", e."Version", e."CorrelationToken", e."BoundedContext",
     e."CommandName", e."SubjectName", e."ChangedValueObjectsJson", e."Result",
     to_char(e."CreatedAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')"#;
 
-fn decode(rows: &Rows, i: usize) -> Result<Entry, Error> {
+pub(crate) fn decode(rows: &Rows, i: usize) -> Result<Entry, Error> {
     Ok(Entry {
         id: guid::parse(&rows.required(i, 0)?).ok_or(Error::InvalidData)?,
         command: Command {
@@ -56,10 +56,23 @@ pub fn create_events(db: &mut Client, schema: &str) -> Result<(), Error> {
 }
 
 pub struct EventLog {
-    db: Client,
-    schema: String,
-    table: String,
+    pub(crate) db: Client,
+    pub(crate) schema: String,
+    pub(crate) table: String,
     migration: Migration,
+}
+
+// Serialize even the first write. Unrelated hash collisions only cause waiting;
+// all subsequent comparisons use the actual UUID in a new READ COMMITTED statement.
+pub(crate) fn lock_stream(db: &mut Client, id: &str) -> Result<(), Error> {
+    db.query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))", &[Some(id)])?;
+    Ok(())
+}
+
+pub(crate) fn event_count(db: &mut Client, table: &str, id: Guid) -> Result<u64, Error> {
+    let sql = format!(r#"SELECT count(*) FROM {} WHERE "Id" = $1::uuid"#, table);
+    let rows = db.query(&sql, &[Some(&guid::format(id))])?;
+    rows.required(0, 0)?.parse::<u64>().map_err(|_| Error::InvalidData)
 }
 
 fn insert(db: &mut Client, table: &str, entry: &Entry) -> Result<Rows, Error> {
@@ -87,7 +100,7 @@ impl EventLog {
     pub fn configure(db: Client, schema: &str, configure: impl FnOnce(&mut Migration)) -> Result<Self, Error> {
         db.ensure_idle()?;
         let table = format!(r#"{}."DomainEvents""#, identifier(schema)?);
-        let mut migration: Migration = create_events;
+        let mut migration: Migration = crate::strategy::create_storage;
         configure(&mut migration);
         Ok(Self { db, schema: schema.to_string(), table, migration })
     }
@@ -101,15 +114,27 @@ impl EventLog {
     /// Offline import only. Like SaveEventAsync this enforces the database constraints,
     /// NOT the optimistic write contract. Never interleave it with normal writers.
     pub fn import(&mut self, entry: &Entry) -> Result<(), Error> {
-        self.db.ensure_idle()?;
-        insert(&mut self.db, &self.table, entry)?;
-        Ok(())
+        let snapshots = format!(r#"{}."Snapshots""#, identifier(&self.schema)?);
+        let table = &self.table;
+        self.db.transaction(|db| {
+            let id = guid::format(entry.id);
+            lock_stream(db, &id)?;
+            // A backfill at or below an existing checkpoint would silently invalidate it.
+            // Event-only schemas from before SnapshotAfterN do not have this table.
+            let exists = db.query("SELECT to_regclass($1) IS NOT NULL", &[Some(&snapshots)])?;
+            if exists.required(0, 0)? == "t" {
+                let sql = format!(r#"SELECT 1 FROM {} WHERE "Id" = $1::uuid AND "Version" >= $2::bigint LIMIT 1"#, snapshots);
+                if db.query(&sql, &[Some(&id), Some(&entry.command.version.to_string())])?.len() > 0 {
+                    return Err(Error::Conflict);
+                }
+            }
+            insert(db, table, entry)?;
+            Ok(())
+        })
     }
 
     pub fn count(&mut self, id: Guid) -> Result<u64, Error> {
-        let sql = format!(r#"SELECT count(*) FROM {} WHERE "Id" = $1::uuid"#, self.table);
-        let rows = self.db.query(&sql, &[Some(&guid::format(id))])?;
-        rows.required(0, 0)?.parse::<u64>().map_err(|_| Error::InvalidData)
+        event_count(&mut self.db, &self.table, id)
     }
 
     /// One snapshot for the whole log. Do not clear the target or republish events.
@@ -166,8 +191,8 @@ impl<C: Codec> Rehydrator for Serializer<C> {
 }
 
 pub struct FullEventStore<R: Rehydrator> {
-    log: EventLog,
-    rehydrator: R,
+    pub(crate) log: EventLog,
+    pub(crate) rehydrator: R,
 }
 
 impl<R: Rehydrator> FullEventStore<R> {
@@ -226,9 +251,18 @@ impl<R: Rehydrator> ModelRepository<R::Value, Error> for FullEventStore<R> {
 
 impl<C: Codec> EventWriter<C::Value, Error> for FullEventStore<Serializer<C>> {
     fn save(&mut self, event: &DomainEvent<C::Value>) -> Result<(), Error> {
+        self.log.append(&self.rehydrator, event, |_, _| Ok(()))
+    }
+}
+
+impl EventLog {
+    // Both ES strategies use exactly the same compare-and-append protocol. An optional
+    // checkpoint runs after the normalized delta was verified, but BEFORE commit.
+    pub(crate) fn append<C: Codec>(&mut self, serializer: &Serializer<C>, event: &DomainEvent<C::Value>,
+        after: impl FnOnce(&mut Client, &str) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let expected = event.version();
         if expected < 0 || event.command().version <= expected { return Err(Error::Conflict); }
-        let serializer = &self.rehydrator;
         if serializer.format() != Format::JsonEnvelope { return Err(Error::InvalidData); }
         let json = serializer.serialize(event.changes()).map_err(Error::Serialization)?;
         let result = match event.outcome() {
@@ -237,12 +271,10 @@ impl<C: Codec> EventWriter<C::Value, Error> for FullEventStore<Serializer<C>> {
         };
         let entry = Entry { id: event.id(), command: event.command().clone(), created_at: None,
             context: event.context().name.to_string(), result: Some(result.to_string()), json: Some(json) };
-        let table = &self.log.table;
-        self.log.db.transaction(|db| {
+        let table = &self.table;
+        self.db.transaction(|db| {
             let id = guid::format(entry.id);
-            // Same key even on an empty stream. Hash collisions serialize unrelated IDs;
-            // identity is still tested by the UUID predicate, never by the hash.
-            db.query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))", &[Some(&id)])?;
+            lock_stream(db, &id)?;
             // Must be a separate statement: READ COMMITTED starts a fresh snapshot here.
             let sql = format!(r#"SELECT "Version", "BoundedContext" FROM {} WHERE "Id" = $1::uuid
                 ORDER BY "Version" DESC LIMIT 1"#, table);
@@ -258,7 +290,7 @@ impl<C: Codec> EventWriter<C::Value, Error> for FullEventStore<Serializer<C>> {
             // acknowledge a delta that the chosen codec cannot read back unchanged.
             let decoded = serializer.deserialize(&stored).map_err(Error::Serialization)?;
             if &decoded != event.changes() { return Err(Error::InvalidData); }
-            Ok(())
+            after(db, table)
         })
     }
 }

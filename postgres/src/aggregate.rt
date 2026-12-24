@@ -1,0 +1,59 @@
+//! AggregateJson v1 for complete states. EF maps this as opaque JSONB. It is not
+//! an event delta, the transport envelope, or an inferred legacy snapshot format.
+use crate::Error;
+use dtf_seedworks::{Command, Guid, Model, ValueObject};
+use dtf_serialization::{Codec, Serializer, guid, json::{self, Json}};
+use std::collections::BTreeMap;
+
+pub(crate) fn encode<C: Codec>(model: &Model<C::Value>, codec: &Serializer<C>) -> Result<String, Error> {
+    let wire = codec.serialize(model.values()).map_err(Error::Serialization)?;
+    let values = json::parse(&wire).map_err(|_| Error::InvalidData)?;
+    let key = model.key();
+    let ctx = C::Value::context();
+    let mut fields = BTreeMap::new();
+    fields.insert("schemaVersion".to_string(), Json::Number("1".to_string()));
+    fields.insert("id".to_string(), Json::String(guid::format(key.id)));
+    fields.insert("version".to_string(), Json::Number(key.version.to_string()));
+    fields.insert("correlationToken".to_string(), Json::String(guid::format(key.correlation_token)));
+    fields.insert("context".to_string(), Json::String(ctx.name.to_string()));
+    fields.insert("contextVersion".to_string(), Json::Number(ctx.microservice_version.to_string()));
+    fields.insert("command".to_string(), Json::String(model.command().name.clone()));
+    fields.insert("subject".to_string(), Json::String(model.command().subject.clone()));
+    fields.insert("values".to_string(), values);
+    json::stringify(&Json::Object(fields)).map_err(|_| Error::InvalidData)
+}
+
+fn text(fields: &mut BTreeMap<String, Json>, name: &str) -> Result<String, Error> {
+    match fields.remove(name) {
+        Some(Json::String(value)) => Ok(value),
+        _ => Err(Error::InvalidData),
+    }
+}
+
+pub(crate) fn decode<C: Codec>(id: Guid, version: i64, data: &str, codec: &Serializer<C>)
+    -> Result<Model<C::Value>, Error>
+{
+    let mut fields = match json::parse(data) {
+        Ok(Json::Object(fields)) if fields.len() == 9 => fields,
+        _ => return Err(Error::InvalidData),
+    };
+    if fields.remove("schemaVersion") != Some(Json::Number("1".to_string()))
+        || text(&mut fields, "id")? != guid::format(id)
+        || fields.remove("version") != Some(Json::Number(version.to_string())) {
+        return Err(Error::InvalidData);
+    }
+    let ctx = C::Value::context();
+    if text(&mut fields, "context")? != ctx.name
+        || fields.remove("contextVersion") != Some(Json::Number(ctx.microservice_version.to_string())) {
+        return Err(Error::WrongContext);
+    }
+    let token = text(&mut fields, "correlationToken")?;
+    let correlation_token = guid::parse(&token).ok_or(Error::InvalidData)?;
+    if token != guid::format(correlation_token) { return Err(Error::InvalidData); }
+    let command = Command { name: text(&mut fields, "command")?, subject: text(&mut fields, "subject")?,
+        correlation_token, version };
+    let payload = fields.remove("values").ok_or(Error::InvalidData)?;
+    let wire = json::stringify(&payload).map_err(|_| Error::InvalidData)?;
+    let values = codec.deserialize(&wire).map_err(Error::Serialization)?;
+    Ok(Model::new(id, command, values))
+}

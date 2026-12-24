@@ -1,0 +1,260 @@
+//! Observe committed rows from a separate connection, including after failed writes.
+use dtf_postgres::{Client, Error};
+use dtf_postgres::event::EventLog;
+use dtf_postgres::strategy::{DEFAULT_INTERVAL, SnapshotStore, StateStore};
+use dtf_seedworks::{Cancellation, Command, EventWriter, Guid, Model, ModelRepository, Rules,
+    StoreError, commit};
+use dtf_serialization::{Format, Scalar, ScalarCodec, Serializer, guid};
+
+fn client(dsn: &str) -> Client { Client::connect(dsn).unwrap() }
+
+fn codec(format: Format) -> Serializer<ScalarCodec> {
+    Serializer::new(ScalarCodec, ScalarCodec::registry().unwrap(), format)
+}
+
+fn snapshots(dsn: &str, schema: &str, interval: i32) -> SnapshotStore<ScalarCodec> {
+    let log = EventLog::new(client(dsn), schema).unwrap();
+    SnapshotStore::new(log, codec(Format::JsonEnvelope), interval).unwrap()
+}
+
+fn state(dsn: &str, schema: &str) -> StateStore<ScalarCodec> {
+    StateStore::new(client(dsn), schema, codec(Format::JsonEnvelope)).unwrap()
+}
+
+// Only literal schema and table names from these tests, never application input.
+fn versions(dsn: &str, schema: &str, table: &str, id: Guid) -> Vec<i64> {
+    let sql = format!(r#"SELECT "Version" FROM "{}"."{}" WHERE "Id" = $1::uuid ORDER BY "Version""#,
+        schema, table);
+    let rows = client(dsn).query(&sql, &[Some(&guid::format(id))]).unwrap();
+    (0..rows.len()).map(|i| rows.required(i, 0).unwrap().parse::<i64>().unwrap()).collect()
+}
+
+fn change(old: &Model<Scalar>, version: i64, token: u8, value: i32) -> Model<Scalar> {
+    let command = Command { name: "Set".to_string(), subject: format!("O'Brien {}", version),
+        version, correlation_token: [token; 16] };
+    let mut next = old.candidate(command).with("count", Some(Scalar::Int(value)));
+    if old.key().version == 0 { next = next.with("name", Some(Scalar::Text(format!("Имя {}", token)))); }
+    next
+}
+
+fn save(repo: &mut dyn EventWriter<Scalar, Error>, before: &Model<Scalar>, after: &Model<Scalar>)
+    -> Result<(), Error>
+{
+    let result = commit(before, after, Rules::skip(), Rules::skip());
+    repo.save(result.event().unwrap())
+}
+
+fn cancelled(repo: &mut dyn ModelRepository<Scalar, Error>, key: Guid, ct: &Cancellation) {
+    ct.cancel();
+    assert_eq!(repo.through(key, i64::MAX, ct), Err(StoreError::Cancelled));
+    assert_eq!(repo.history(key, ct), Err(StoreError::Cancelled));
+    assert_eq!(repo.by_correlation([1; 16], ct), Err(StoreError::Cancelled));
+}
+
+pub fn strategy_rejects_invalid_configuration(dsn: &str) {
+    assert_eq!(DEFAULT_INTERVAL, 10);
+    for interval in [-1, 0] {
+        let log = EventLog::new(client(dsn), "BadInterval").unwrap();
+        assert_eq!(SnapshotStore::new(log, codec(Format::JsonEnvelope), interval).err(),
+            Some(Error::InvalidInterval));
+    }
+    for format in [Format::Protobuf, Format::MessagePack] {
+        let log = EventLog::new(client(dsn), "BadFormat").unwrap();
+        assert_eq!(SnapshotStore::new(log, codec(format), DEFAULT_INTERVAL).err(), Some(Error::InvalidData));
+        assert_eq!(StateStore::new(client(dsn), "BadFormat", codec(format)).err(), Some(Error::InvalidData));
+    }
+}
+
+pub fn snapshots_follow_per_stream_event_counts(dsn: &str) {
+    let (a, b) = ([1; 16], [2; 16]);
+    let (a0, b0) = (Model::empty(a), Model::empty(b));
+    let a1 = change(&a0, 42, 1, 10);
+    let b1 = change(&b0, 24, 2, 20);
+    let a2 = change(&a1, 53, 3, 30);
+    let a3 = change(&a2, 80, 4, 40);
+    let b2 = change(&b1, 85, 5, 50);
+    let a4 = change(&a3, 117, 6, 60);
+    // Even version numbers deliberately fall on odd event counts.
+    for (schema, interval, av, bv) in [
+        ("SnapPairs", 2, vec![53, 117], vec![85]),
+        ("SnapEach", 1, vec![42, 53, 80, 117], vec![24, 85]),
+    ] {
+        let mut repo = snapshots(dsn, schema, interval);
+        repo.migrate().unwrap();
+        repo.migrate().unwrap();
+        for (old, next) in [(&a0, &a1), (&b0, &b1), (&a1, &a2), (&a2, &a3), (&b1, &b2), (&a3, &a4)] {
+            save(&mut repo, old, next).unwrap();
+        }
+        assert_eq!(versions(dsn, schema, "Snapshots", a), av);
+        assert_eq!(versions(dsn, schema, "Snapshots", b), bv);
+        assert!(versions(dsn, schema, "AggregateStates", a).is_empty());
+        let mut reader = snapshots(dsn, schema, interval);
+        assert_eq!(reader.count(a), Ok(4));
+        assert_eq!(reader.count(b), Ok(2));
+        let ct = Cancellation::new();
+        assert_eq!(reader.through(a, 117, &ct), Ok(Some(a4.clone())));
+        assert_eq!(reader.through(b, 117, &ct), Ok(Some(b2.clone())));
+    }
+}
+
+pub fn snapshots_preserve_history_and_tokens(dsn: &str) {
+    let id = [3; 16];
+    let ct = Cancellation::new();
+    let mut repo = snapshots(dsn, "SnapHistory", 2);
+    repo.migrate().unwrap();
+    let empty = Model::empty(id);
+    let first = change(&empty, 42, 1, 10);
+    let second = change(&first, 53, 2, 20);
+    let third = change(&second, 91, 3, 30);
+    let fourth = change(&third, 120, 4, 40);
+    for (old, next) in [(&empty, &first), (&first, &second), (&second, &third), (&third, &fourth)] {
+        save(&mut repo, old, next).unwrap();
+    }
+    assert_eq!(save(&mut repo, &second, &change(&second, 150, 5, 50)), Err(Error::Conflict));
+    assert_eq!(repo.through(id, 41, &ct), Ok(None));
+    assert_eq!(repo.by_correlation([5; 16], &ct), Ok(None));
+    for (bound, model) in [(52, &first), (53, &second), (90, &second), (119, &third), (120, &fourth)] {
+        assert_eq!(repo.through(id, bound, &ct), Ok(Some(model.clone())));
+        assert_eq!(repo.by_correlation(model.key().correlation_token, &ct), Ok(Some(model.clone())));
+    }
+    assert_eq!(repo.history(id, &ct), Ok(vec![first, second, third, fourth]));
+    let other = Model::empty([4; 16]);
+    save(&mut repo, &other, &change(&other, 72, 2, 60)).unwrap();
+    assert_eq!(repo.by_correlation([2; 16], &ct), Err(StoreError::AmbiguousToken));
+    let mut replay = Vec::new();
+    repo.rebuild(&ct, |e| { replay.push(e.command.version); Ok(()) }).unwrap();
+    assert_eq!(replay, vec![42, 53, 72, 91, 120]);
+    cancelled(&mut repo, id, &ct);
+    assert_eq!(repo.rebuild(&ct, |_| Ok(())), Err(StoreError::Cancelled));
+}
+
+pub fn manual_snapshot_replays_only_the_tail(dsn: &str) {
+    let id = [5; 16];
+    let mut repo = snapshots(dsn, "SnapTail", DEFAULT_INTERVAL);
+    repo.migrate().unwrap();
+    let empty = Model::empty(id);
+    let first = change(&empty, 42, 1, 10);
+    let second = change(&first, 53, 2, 20);
+    let tail = change(&second, 91, 3, 30);
+    save(&mut repo, &empty, &first).unwrap();
+    save(&mut repo, &first, &second).unwrap();
+    save(&mut repo, &second, &tail).unwrap();
+    assert_eq!(repo.save_snapshot(id, 52), Err(Error::Conflict));
+    repo.save_snapshot(id, 53).unwrap();
+    assert_eq!(repo.save_snapshot(id, 53), Err(Error::Server(*b"23505")));
+    assert_eq!(versions(dsn, "SnapTail", "Snapshots", id), vec![53]);
+    // A cold reader cannot reconstruct the first key set from the remaining deltas.
+    client(dsn).query(r#"UPDATE "SnapTail"."DomainEvents" SET "ChangedValueObjectsJson" = NULL
+        WHERE "Version" = 42"#, &[]).unwrap();
+    let mut reader = snapshots(dsn, "SnapTail", DEFAULT_INTERVAL);
+    let ct = Cancellation::new();
+    assert_eq!(reader.through(id, 52, &ct), Err(StoreError::Backend(Error::InvalidData)));
+    assert_eq!(reader.history(id, &ct), Err(StoreError::Backend(Error::InvalidData)));
+    assert_eq!(reader.through(id, 90, &ct), Ok(Some(second)));
+    assert_eq!(reader.by_correlation([3; 16], &ct), Ok(Some(tail.clone())));
+    assert_eq!(reader.through(id, i64::MAX, &ct), Ok(Some(tail)));
+    assert_eq!(reader.count(id), Ok(3));
+}
+
+pub fn corrupt_and_orphan_snapshots_fail_closed(dsn: &str) {
+    let (a, b) = ([6; 16], [7; 16]);
+    let mut repo = snapshots(dsn, "BadSnapshots", 1);
+    repo.migrate().unwrap();
+    let first = change(&Model::empty(a), 42, 1, 10);
+    save(&mut repo, &Model::empty(a), &first).unwrap();
+    let other = Model::empty(b);
+    save(&mut repo, &other, &change(&other, 53, 2, 20)).unwrap();
+    let mut db = client(dsn);
+    db.query(r#"UPDATE "BadSnapshots"."Snapshots" SET "AggregateJson" = '{}' WHERE "Version" = 42"#, &[]).unwrap();
+    db.query(r#"DELETE FROM "BadSnapshots"."DomainEvents" WHERE "Version" = 53"#, &[]).unwrap();
+    let mut reader = snapshots(dsn, "BadSnapshots", 1);
+    let ct = Cancellation::new();
+    assert_eq!(reader.through(a, 42, &ct), Err(StoreError::Backend(Error::InvalidData)));
+    assert_eq!(reader.history(a, &ct), Ok(vec![first]));
+    assert_eq!(reader.count(b), Ok(0));
+    assert_eq!(versions(dsn, "BadSnapshots", "Snapshots", b), vec![53]);
+    assert_eq!(reader.through(b, i64::MAX, &ct), Err(StoreError::Backend(Error::InvalidData)));
+}
+
+pub fn snapshot_failure_rolls_back_event(dsn: &str) {
+    let id = [8; 16];
+    let mut repo = snapshots(dsn, "SnapRollback", 2);
+    repo.migrate().unwrap();
+    let empty = Model::empty(id);
+    let first = change(&empty, 42, 1, 10);
+    let second = change(&first, 53, 2, 20);
+    save(&mut repo, &empty, &first).unwrap();
+    let invalid = second.clone().with("name", Some(Scalar::Text("a\0b".to_string())));
+    assert_eq!(save(&mut repo, &first, &invalid), Err(Error::Server(*b"22P05")));
+    let mut db = client(dsn);
+    db.query(r#"ALTER TABLE "SnapRollback"."Snapshots" ADD CONSTRAINT reject_snapshot CHECK ("Version" <> 53)"#,
+        &[]).unwrap();
+    assert_eq!(save(&mut repo, &first, &second), Err(Error::Server(*b"23514")));
+    let mut reader = snapshots(dsn, "SnapRollback", 2);
+    let ct = Cancellation::new();
+    assert_eq!(reader.history(id, &ct), Ok(vec![first.clone()]));
+    assert_eq!(reader.by_correlation([2; 16], &ct), Ok(None));
+    assert!(versions(dsn, "SnapRollback", "Snapshots", id).is_empty());
+    db.query(r#"ALTER TABLE "SnapRollback"."Snapshots" DROP CONSTRAINT reject_snapshot"#, &[]).unwrap();
+    save(&mut repo, &first, &second).unwrap();
+    assert_eq!(reader.count(id), Ok(2));
+    assert_eq!(versions(dsn, "SnapRollback", "Snapshots", id), vec![53]);
+}
+
+pub fn state_only_merges_deltas_and_tracks_current_tokens(dsn: &str) {
+    let id = [9; 16];
+    let ct = Cancellation::new();
+    let mut repo = state(dsn, "CurrentState");
+    repo.migrate().unwrap();
+    repo.migrate().unwrap();
+    assert_eq!(repo.history(id, &ct), Ok(Vec::new()));
+    let empty = Model::empty(id);
+    let first = change(&empty, 42, 1, 10);
+    let second = change(&first, 53, 2, 20);
+    let unchanged = change(&second, 91, 3, 20);
+    assert!(commit(&second, &unchanged, Rules::skip(), Rules::skip()).changes().is_empty());
+    save(&mut repo, &empty, &first).unwrap();
+    save(&mut repo, &first, &second).unwrap();
+    save(&mut repo, &second, &unchanged).unwrap();
+    assert_eq!(save(&mut repo, &first, &change(&first, 121, 4, 40)), Err(Error::Conflict));
+    let mut reader = state(dsn, "CurrentState");
+    assert_eq!(reader.count(id), Ok(0));
+    assert!(versions(dsn, "CurrentState", "DomainEvents", id).is_empty());
+    assert!(versions(dsn, "CurrentState", "Snapshots", id).is_empty());
+    assert_eq!(versions(dsn, "CurrentState", "AggregateStates", id), vec![91]);
+    assert_eq!(reader.history(id, &ct), Ok(vec![unchanged.clone()]));
+    assert_eq!(reader.through(id, 90, &ct), Ok(None));
+    assert_eq!(reader.through(id, 91, &ct), Ok(Some(unchanged.clone())));
+    for token in [1, 2, 4] { assert_eq!(reader.by_correlation([token; 16], &ct), Ok(None)); }
+    assert_eq!(reader.by_correlation([3; 16], &ct), Ok(Some(unchanged.clone())));
+    let other = Model::empty([10; 16]);
+    let duplicate = change(&other, 71, 3, 50);
+    save(&mut repo, &other, &duplicate).unwrap();
+    assert_eq!(reader.by_correlation([3; 16], &ct), Err(StoreError::AmbiguousToken));
+    save(&mut repo, &duplicate, &change(&duplicate, 72, 5, 60)).unwrap();
+    assert_eq!(reader.by_correlation([3; 16], &ct), Ok(Some(unchanged)));
+    cancelled(&mut reader, id, &ct);
+}
+
+pub fn state_only_rejects_invalid_and_corrupt_data(dsn: &str) {
+    let id = [11; 16];
+    let ct = Cancellation::new();
+    let mut repo = state(dsn, "InvalidState");
+    repo.migrate().unwrap();
+    let empty = Model::empty(id);
+    let first = change(&empty, 42, 1, 10);
+    let next = change(&first, 53, 2, 20);
+    save(&mut repo, &empty, &first).unwrap();
+    let invalid = next.clone().with("name", Some(Scalar::Text("a\0b".to_string())));
+    assert_eq!(save(&mut repo, &first, &invalid), Err(Error::Server(*b"22P05")));
+    let mut reader = state(dsn, "InvalidState");
+    assert_eq!(reader.through(id, i64::MAX, &ct), Ok(Some(first.clone())));
+    assert_eq!(reader.by_correlation([2; 16], &ct), Ok(None));
+    save(&mut repo, &first, &next).unwrap();
+    assert_eq!(reader.by_correlation([2; 16], &ct), Ok(Some(next.clone())));
+    client(dsn).query(r#"UPDATE "InvalidState"."AggregateStates" SET "AggregateJson" = '{}'"#, &[]).unwrap();
+    assert_eq!(reader.through(id, i64::MAX, &ct), Err(StoreError::Backend(Error::InvalidData)));
+    assert_eq!(reader.history(id, &ct), Err(StoreError::Backend(Error::InvalidData)));
+    assert_eq!(save(&mut repo, &next, &change(&next, 91, 3, 30)), Err(Error::InvalidData));
+    assert_eq!(versions(dsn, "InvalidState", "AggregateStates", id), vec![53]);
+}
