@@ -3,11 +3,15 @@
 set -euo pipefail
 if [[ $# != 1 || ! -x "$1" ]]; then echo 'Expected a hosted Rattle binary' >&2; exit 2; fi
 bin=$(pg_config --bindir)
-for tool in initdb pg_ctl; do test -x "$bin/$tool"; done
+for tool in initdb pg_ctl; do
+    if [[ ! -x "$bin/$tool" ]]; then echo "PostgreSQL server tool missing: $bin/$tool" >&2; exit 1; fi
+done
 umask 077
 work=$(mktemp -d /tmp/dtf-pg.XXXXXXXX)
 data="$work/data"
 "$bin/initdb" -D "$data" --username=dtf_ci --encoding=UTF8 --locale=C --auth-local=trust --auth-host=reject >/dev/null
 trap '"$bin/pg_ctl" -D "$data" -m fast -w stop' EXIT
 "$bin/pg_ctl" -D "$data" -o "-h '' -k $work -p 5432" -l "$work/server.log" -w start
-env -i DTF_TEST_PG_SOCKET="$work" "$1"
+env -i DTF_TEST_PG_SOCKET="$work" "$1" | tee "$work/check.log"
+grep -Eq '^PostgreSQL server_version_num=[1-9][0-9]+$' "$work/check.log"
+grep -Fxq 'PostgreSQL boundary OK: two connections, nullable text, JSONB, rollback, commit, SQLSTATE 23505' "$work/check.log"
