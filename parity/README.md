@@ -2,9 +2,11 @@
 
 Срез [DigiTFactory.Libraries](https://github.com/Ekstrem/DigiTFactory.Libraries/blob/86813b39ba50c00189b926cfbf6f0d57c764bc05/Docs/qg/README.md) `86813b3`. Счёт по исходникам, не отчёт о запуске .NET. 103 Fact и 14 Theory (43 InlineData и 2 × 3 Formats). Для InlineData указан номер исходной строки.
 
-**64 из 152 сценариев имеют связь с Rattle.** Нативных тестов в библиотеке: 68. Связь фиксирует проверяемое поведение, а не тождество API. Несколько проверок могут находиться в одном тесте. У InMemory есть синхронный API и отдельный путь с фоновыми записью и проекцией; ожидание Completion блокирует вызывающий поток. Ошибки выражены через Result/Option вместо исключений. Проверки .NET-эталонов не засчитаны.
+**70 из 152 сценариев имеют связь с Rattle.** Нативных тестов в библиотеке: 80. Связь фиксирует проверяемое поведение, а не тождество API. Несколько проверок могут находиться в одном тесте. У InMemory есть синхронный API и отдельный путь с фоновыми записью и проекцией; ожидание Completion блокирует вызывающий поток. Ошибки выражены через Result/Option вместо исключений. Проверки .NET-эталонов не засчитаны.
 
 Устаревшие сценарии Hive.Employee сопоставлены с [миграционным стендом](../testing/src/migration.rt), не с публичными конструкторами результатов. Стенд запрещает подмену исхода и воспроизводит проверку неизменённой модели. Test1 проверяет выбор операции по имени, а не сохранение сотрудника.
+
+В EventBus.Serialization сравнивается [формат сообщений](../transport/src/lib.rt), а не работа брокеров. [Межъязыковой тест](../compat/transport.py) использует исходные .NET-сериализаторы Kafka и Postgres. DTO шины не заменяет запись Event Store.
 
 Отдельно [компиляционные проверки](contracts.py): 18 примеров клиента. В строках «компилятор» допуск означает компиляцию корректного API, отказ — ожидаемую причину в отмеченной строке. Это проверка конкретных ограничений типов, не перенос Roslyn один к одному. При пропуске стадии компилятор проверяет число аргументов, но не имя пропущенной стадии.
 
@@ -16,7 +18,7 @@
 | CommandRepository.Postgres.Tests | 4 | 0 | 4 |
 | CrossCutting.Tests | 6 | 0 | 6 |
 | EventBus.InMemory.Tests | 3 | 3 | 0 |
-| EventBus.Serialization.Tests | 6 | 0 | 6 |
+| EventBus.Serialization.Tests | 6 | 6 | 0 |
 | Hive.Employee.Tests | 15 | 15 | 0 |
 | ReadRepository.Postgres.Tests | 1 | 0 | 1 |
 | Testing.Tests | 4 | 4 | 0 |
@@ -277,12 +279,12 @@
 
 | Сценарий .NET | Нативная проверка |
 |---|---|
-| [`KafkaSerialize_FullVos_PreservesAllPayloadFields`](https://github.com/Ekstrem/DigiTFactory.Libraries/blob/86813b39ba50c00189b926cfbf6f0d57c764bc05/Examples/EventBus.Serialization.Tests/EventBusSerializationTests.cs#L241) | Открыто |
-| [`PostgresToEnvelope_FullVos_PreservesAllPayloadFields`](https://github.com/Ekstrem/DigiTFactory.Libraries/blob/86813b39ba50c00189b926cfbf6f0d57c764bc05/Examples/EventBus.Serialization.Tests/EventBusSerializationTests.cs#L257) | Открыто |
-| [`KafkaRoundtrip_PreservesEnvelopeAndPayload`](https://github.com/Ekstrem/DigiTFactory.Libraries/blob/86813b39ba50c00189b926cfbf6f0d57c764bc05/Examples/EventBus.Serialization.Tests/EventBusSerializationTests.cs#L277) | Открыто |
-| [`EmptyVoDictionary_ProducesEmptyJsonObject`](https://github.com/Ekstrem/DigiTFactory.Libraries/blob/86813b39ba50c00189b926cfbf6f0d57c764bc05/Examples/EventBus.Serialization.Tests/EventBusSerializationTests.cs#L296) | Открыто |
-| [`KafkaDeserialize_MalformedJson_Throws`](https://github.com/Ekstrem/DigiTFactory.Libraries/blob/86813b39ba50c00189b926cfbf6f0d57c764bc05/Examples/EventBus.Serialization.Tests/EventBusSerializationTests.cs#L310) | Открыто |
-| [`KafkaSerialize_CamelCasesOuterEnvelope`](https://github.com/Ekstrem/DigiTFactory.Libraries/blob/86813b39ba50c00189b926cfbf6f0d57c764bc05/Examples/EventBus.Serialization.Tests/EventBusSerializationTests.cs#L317) | Открыто |
+| [`KafkaSerialize_FullVos_PreservesAllPayloadFields`](https://github.com/Ekstrem/DigiTFactory.Libraries/blob/86813b39ba50c00189b926cfbf6f0d57c764bc05/Examples/EventBus.Serialization.Tests/EventBusSerializationTests.cs#L241) | [`transport::kafka_serialization_preserves_all_vo_fields_as_a_json_string`](../transport/src/tests.rt#L20) |
+| [`PostgresToEnvelope_FullVos_PreservesAllPayloadFields`](https://github.com/Ekstrem/DigiTFactory.Libraries/blob/86813b39ba50c00189b926cfbf6f0d57c764bc05/Examples/EventBus.Serialization.Tests/EventBusSerializationTests.cs#L257) | [`transport::postgres_to_envelope_preserves_metadata_and_full_payload`](../transport/src/tests.rt#L45) |
+| [`KafkaRoundtrip_PreservesEnvelopeAndPayload`](https://github.com/Ekstrem/DigiTFactory.Libraries/blob/86813b39ba50c00189b926cfbf6f0d57c764bc05/Examples/EventBus.Serialization.Tests/EventBusSerializationTests.cs#L277) | [`transport::kafka_round_trip_preserves_envelope_and_typed_values`](../transport/src/tests.rt#L54) |
+| [`EmptyVoDictionary_ProducesEmptyJsonObject`](https://github.com/Ekstrem/DigiTFactory.Libraries/blob/86813b39ba50c00189b926cfbf6f0d57c764bc05/Examples/EventBus.Serialization.Tests/EventBusSerializationTests.cs#L296) | [`transport::empty_delta_produces_an_empty_object_string`](../transport/src/tests.rt#L63) |
+| [`KafkaDeserialize_MalformedJson_Throws`](https://github.com/Ekstrem/DigiTFactory.Libraries/blob/86813b39ba50c00189b926cfbf6f0d57c764bc05/Examples/EventBus.Serialization.Tests/EventBusSerializationTests.cs#L310) | [`transport::kafka_malformed_input_and_duplicate_members_are_rejected`](../transport/src/tests.rt#L71) |
+| [`KafkaSerialize_CamelCasesOuterEnvelope`](https://github.com/Ekstrem/DigiTFactory.Libraries/blob/86813b39ba50c00189b926cfbf6f0d57c764bc05/Examples/EventBus.Serialization.Tests/EventBusSerializationTests.cs#L317) | [`transport::kafka_outer_fields_use_camel_case_not_pascal_case`](../transport/src/tests.rt#L82) |
 
 ### Hive.Employee.Tests
 

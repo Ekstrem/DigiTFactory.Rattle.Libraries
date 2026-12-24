@@ -1,0 +1,30 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test")
+
+DEPS = [
+    "@rattle//library/std",
+    "//seedworks:dtf_seedworks",
+    "//serialization:dtf_serialization",
+]
+
+rattle_library(
+    name = "dtf_transport",
+    srcs = glob(["src/*.rt"], exclude = ["src/probe.rt"]),
+    deps = DEPS,
+    visibility = ["//visibility:public"],
+)
+
+rattle_test(
+    name = "transport_test",
+    crate = ":dtf_transport",
+    proved = False,
+    size = "small",
+)
+
+rattle_binary(
+    name = "transport_probe",
+    root = "src/probe.rt",
+    srcs = ["src/probe.rt", "src/fixtures.rt"],
+    deps = DEPS + [":dtf_transport"],
+    proved = False,
+    testonly = True,
+)

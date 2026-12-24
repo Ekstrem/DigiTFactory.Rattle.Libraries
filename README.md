@@ -92,13 +92,31 @@ python3 compat/interop.py compat/dotnet/bin/Release/net8.0/Reference.dll bazel-b
 
 Последняя команда вызывает обе программы: [Rattle](compat/rattle/src/main.rt) читает свежий вывод .NET и проверяет каждый конкретный тип и значение, затем самостоятельно сериализует заново построенные словари. [.NET](compat/dotnet/Program.cs) читает результат и сверяет семантику. Шесть отрицательных контролей подставляют корректный конверт с неверными значениями и требуют отказа **с указанием подменённого случая** в обоих направлениях.
 
+## Конверт шины Kafka и Postgres
+
+[dtf_transport](transport/src/lib.rt) переносит **формат**, а не подключение к Kafka или PostgreSQL. Его конверт нельзя записывать вместо дельты в Event Store.
+
+1. `Envelope::from_event(event, created_at, encode)` принимает ссылку на **принятое** событие, момент отправки UTC (`2025-03-04T05:06:07.1234567Z`) и функцию `&V → Result<Json, Error>`. Поля DTO соответствуют `Postgres.ToEnvelope`. `version` — прежняя версия, `commandVersion` — новая, а `createdAt` не заменяет ни одну из них.
+2. `serialize()` даёт сообщение Kafka. `changedValueObjectsJson` — **строка** с JSON-объектом, ключи дельты не меняют регистр, а свойства VO кодирует адаптер. Пустая дельта даёт строку `"{}"`. Пустой объект или null **вместо VO** отклоняются. Отдельные свойства внутри VO могут быть null.
+3. `Envelope::deserialize` проверяет 11 полей и форму вложенного JSON. В отличие от стандартных настроек .NET, отклоняет неизвестные и пропущенные поля, повторы, значения `result` помимо `Success` и `WithWarnings`, время не в UTC-формате `DateTime` с суффиксом `Z`. `decode_values(decode)` проверяет имя контекста и вызывает декодер каждой пары `(ключ, Json)`. Имен типов здесь нет: обрабатывай только известные ключи и проверяй все вложенные свойства. Не создавай новое событие при получении сообщения.
+
+[guid](serialization/src/guid.rt) работает с байтами в порядке текстовой записи `8-4-4-4-12`. Для границы с `Guid.ToByteArray()` используй `from_dotnet_bytes` при чтении и `to_dotnet_bytes` при записи. Не переставляй байты повторно для UUID в текстовом виде.
+
+Для [двусторонней проверки](compat/transport.py) нужны исходники [DigiTFactory.Libraries на 86813b3](https://github.com/Ekstrem/DigiTFactory.Libraries/tree/86813b39ba50c00189b926cfbf6f0d57c764bc05) рядом с этим репозиторием. [Эталон](compat/event-dotnet/Program.cs) компилирует оба исходных сериализатора; заменяет только две независимые метки `UtcNow` после проверки UTC. [Клиент Rattle](transport/src/probe.rt) сверяет полное и пустое сообщения, затем строит собственные. Проверяются вложенные коллекции, nullable, Unicode, Int64 без округления и 30 подмен значений с отказом в ожидаемом случае.
+
+```sh
+dotnet build -c Release compat/event-dotnet/Reference.csproj
+bazel build //transport:transport_probe
+python3 compat/transport.py compat/event-dotnet/bin/Release/net8.0/Reference.dll bazel-bin/transport/transport_probe
+```
+
 ## Сборка
 
 Нужны Linux x86-64 с AVX2, Bazelisk как `bazel` и соседняя копия upstream `../rattle` на `3237c1496bb7566637d2bacf51c67d8c984d4e56`. Собери компилятор [по инструкции upstream](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/README.md#building-from-source). Ожидаемый путь: `../rattle/rattle/build/rattle`. Из корня этой библиотеки:
 
 ```sh
-bazel build --output_groups=code //seedworks:dtf_seedworks //eventbus:dtf_eventbus //testing:dtf_testing //serialization:dtf_serialization
-bazel test --test_output=all //seedworks:seedworks_test //eventbus:eventbus_test //testing:testing_test //serialization:serialization_test
+bazel build --output_groups=code //seedworks:dtf_seedworks //eventbus:dtf_eventbus //testing:dtf_testing //serialization:dtf_serialization //transport:dtf_transport
+bazel test --test_output=all //seedworks:seedworks_test //eventbus:eventbus_test //testing:testing_test //serialization:serialization_test //transport:transport_test
 ```
 
 Обе команды **без доказательств**. Тесты запускай в одноразовой изолированной среде. Для отдельной попытки проверки доказательств библиотеки убери `--output_groups=code`. Стандартная проверка безопасности сама по себе не доказывает бизнес-правила.

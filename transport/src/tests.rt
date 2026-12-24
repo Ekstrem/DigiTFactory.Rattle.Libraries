@@ -1,0 +1,140 @@
+use crate::{Envelope, Error, fixtures::{self, Field, decode, encode, make, matches_expected, values}};
+use dtf_seedworks::{Model, Outcome, Rules, commit};
+use dtf_serialization::{Scalar, json::{self, Json, JsonError}};
+use std::collections::BTreeMap;
+
+fn outer(full: bool) -> BTreeMap<String, Json> {
+    match json::parse(&make(full).serialize().unwrap()).unwrap() {
+        Json::Object(fields) => fields,
+        _ => panic!("expected a transport object"),
+    }
+}
+
+fn change(key: &str, value: Json) -> Result<Envelope, Error> {
+    let mut fields = outer(true);
+    fields.insert(key.to_string(), value);
+    Envelope::deserialize(&json::stringify(&Json::Object(fields)).unwrap())
+}
+
+#[test]
+fn kafka_serialization_preserves_all_vo_fields_as_a_json_string() {
+    let mut fields = outer(true);
+    assert_eq!(fields.remove("aggregateId"), Some(Json::String(fixtures::ID.to_string())));
+    assert_eq!(fields.remove("version"), Some(Json::Number("42".to_string())));
+    assert_eq!(fields.remove("commandVersion"), Some(Json::Number("50".to_string())));
+    assert_eq!(fields.remove("correlationToken"), Some(Json::String(fixtures::TOKEN.to_string())));
+    assert_eq!(fields.remove("boundedContext"), Some(Json::String("TestBc".to_string())));
+    assert_eq!(fields.remove("commandName"), Some(Json::String("TestCommand".to_string())));
+    assert_eq!(fields.remove("subjectName"), Some(Json::String("test-subject".to_string())));
+    assert_eq!(fields.remove("reason"), Some(Json::String("test reason".to_string())));
+    assert_eq!(fields.remove("result"), Some(Json::String("WithWarnings".to_string())));
+    assert_eq!(fields.remove("createdAt"), Some(Json::String(fixtures::CREATED.to_string())));
+    let wire = match fields.remove("changedValueObjectsJson") {
+        Some(Json::String(s)) => s, _ => panic!("payload must be a string"),
+    };
+    assert!(fields.is_empty());
+    let mut payload = crate::payload(&wire).unwrap();
+    assert_eq!(payload.len(), 6);
+    for (name, expected) in values(true) {
+        assert_eq!(decode(&name, payload.remove(&name).unwrap()).unwrap(), expected.unwrap());
+    }
+    assert!(payload.is_empty());
+}
+
+#[test]
+fn postgres_to_envelope_preserves_metadata_and_full_payload() {
+    let event = make(true);
+    assert!(matches_expected(&event, true));
+    assert_eq!(event.result(), Outcome::WithWarnings);
+    assert_eq!(event.decode_values(decode).unwrap(), values(true));
+    assert_eq!(crate::payload(event.changed_value_objects_json()).unwrap().len(), 6);
+}
+
+#[test]
+fn kafka_round_trip_preserves_envelope_and_typed_values() {
+    let generated = make(true);
+    let wire = generated.serialize().unwrap();
+    let decoded = Envelope::deserialize(&wire).unwrap();
+    assert!(decoded == generated);
+    assert!(matches_expected(&decoded, true));
+}
+
+#[test]
+fn empty_delta_produces_an_empty_object_string() {
+    let event = make(false);
+    assert!(matches_expected(&event, false));
+    assert_eq!(event.changed_value_objects_json(), "{}");
+    assert_eq!(outer(false).remove("changedValueObjectsJson"), Some(Json::String("{}".to_string())));
+}
+
+#[test]
+fn kafka_malformed_input_and_duplicate_members_are_rejected() {
+    assert!(matches!(Envelope::deserialize("not json"), Err(Error::Json(JsonError::Syntax))));
+    assert!(matches!(Envelope::deserialize(r#"{"a":1,"a":2}"#), Err(Error::Json(JsonError::DuplicateKey))));
+    for bad in ["null", "[]", "{}", "{", "0"] { assert!(Envelope::deserialize(bad).is_err()); }
+    for bad in ["{", "[]", r#"{"x":null}"#, r#"{"x":{}}"#, r#"{"x":1}"#, r#"{"x":{"a":1,"a":2}}"#] {
+        assert!(change("changedValueObjectsJson", Json::String(bad.to_string())).is_err());
+    }
+    assert!(change("changedValueObjectsJson", Json::Object(BTreeMap::new())).is_err());
+}
+
+#[test]
+fn kafka_outer_fields_use_camel_case_not_pascal_case() {
+    let fields = outer(true);
+    for key in ["aggregateId", "commandVersion", "changedValueObjectsJson"] { assert!(fields.contains_key(key)); }
+    for key in ["AggregateId", "CommandVersion", "ChangedValueObjectsJson"] { assert!(!fields.contains_key(key)); }
+    assert!(matches!(change("AggregateId", Json::Null), Err(Error::UnknownField)));
+}
+
+#[test]
+fn strict_versions_guid_and_outcome_prevent_silent_coercion() {
+    for number in ["1.0", "1e3", "9223372036854775808", "-9223372036854775809"] {
+        assert!(matches!(change("version", Json::Number(number.to_string())), Err(Error::Malformed)));
+    }
+    assert!(matches!(change("commandVersion", Json::String("50".to_string())), Err(Error::Malformed)));
+    let extreme = change("version", Json::Number(i64::MIN.to_string())).unwrap();
+    assert_eq!(extreme.version(), i64::MIN);
+    for key in ["aggregateId", "correlationToken"] {
+        assert!(matches!(change(key, Json::String("no-id".to_string())), Err(Error::InvalidGuid)));
+    }
+    for result in ["Exception", "success", "Accepted"] {
+        assert!(matches!(change("result", Json::String(result.to_string())), Err(Error::InvalidOutcome)));
+    }
+}
+
+#[test]
+fn utc_accepts_real_dotnet_dates_and_rejects_invalid_ticks() {
+    for valid in ["0001-01-01T00:00:00Z", "2000-02-29T23:59:59.1Z", "9999-12-31T23:59:59.9999999Z"] {
+        assert_eq!(change("createdAt", Json::String(valid.to_string())).unwrap().created_at(), valid);
+    }
+    for bad in ["0000-01-01T00:00:00Z", "1900-02-29T00:00:00Z", "2025-02-29T00:00:00Z",
+        "2024-04-31T00:00:00Z", "2025-01-01T00:00:00.Z", "2025-01-01T00:00:00.12345678Z",
+        "2025-01-01T24:00:00Z", "2025-01-01T00:00:00+02:00", "2025-01-01T00:00:00.ЖZ"] {
+        assert!(matches!(change("createdAt", Json::String(bad.to_string())), Err(Error::InvalidTimestamp)));
+    }
+}
+
+#[test]
+fn wrong_context_unknown_vo_and_missing_nested_fields_fail_closed() {
+    let result = make(true).decode_values::<Scalar>(|_, _| panic!("wrong context must not call decoder"));
+    assert_eq!(result, Err(Error::WrongContext));
+    let bad = change("changedValueObjectsJson", Json::String(r#"{"Alien":{"x":1}}"#.to_string())).unwrap();
+    assert_eq!(bad.decode_values(decode), Err(Error::UnknownField));
+    let partial = r#"{"CollectionVo":{"items":[],"child":{"name":"inner"}}}"#;
+    let bad = change("changedValueObjectsJson", Json::String(partial.to_string())).unwrap();
+    assert_eq!(bad.decode_values(decode), Err(Error::InvalidPayload));
+}
+
+#[test]
+fn transport_rejects_null_vo_and_a_lossy_encoder_but_allows_nullable_members() {
+    let old = Model::empty([0; 16]).with("A", Some(Field::Ints(1, 2, None)));
+    let clear = old.clone().with("A", None);
+    let result = commit(&old, &clear, Rules::skip(), Rules::skip());
+    assert!(matches!(Envelope::from_event(result.event().unwrap(), fixtures::CREATED, encode),
+        Err(Error::InvalidPayload)));
+    let result = commit(&clear, &old, Rules::skip(), Rules::skip());
+    let event = result.event().unwrap();
+    assert!(matches!(Envelope::from_event(event, fixtures::CREATED, |_| Ok(Json::Object(BTreeMap::new()))),
+        Err(Error::InvalidPayload)));
+    assert!(Envelope::from_event(event, fixtures::CREATED, encode).is_ok());
+}

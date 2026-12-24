@@ -1,0 +1,48 @@
+//! Textual GUIDs use canonical field order. The first three fields in legacy
+//! .NET Guid.ToByteArray() are little-endian; convert explicitly at that boundary.
+use dtf_seedworks::Guid;
+
+fn nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Accept only the 8-4-4-4-12 representation; do not impose UUID version bits.
+pub fn parse(input: &str) -> Option<Guid> {
+    let bytes = input.as_bytes();
+    if bytes.len() != 36 { return None; }
+    let mut value = [0; 16];
+    let mut pos = 0;
+    for i in 0..16 {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            if bytes[pos] != b'-' { return None; }
+            pos += 1;
+        }
+        value[i] = (nibble(bytes[pos])? << 4) | nibble(bytes[pos + 1])?;
+        pos += 2;
+    }
+    Some(value)
+}
+
+pub fn format(value: Guid) -> String {
+    let digits = b"0123456789abcdef";
+    let mut output = String::new();
+    for i in 0..16 {
+        if matches!(i, 4 | 6 | 8 | 10) { output.push('-'); }
+        let b = value[i] as usize;
+        output.push(digits[b >> 4] as char);
+        output.push(digits[b & 15] as char);
+    }
+    output
+}
+
+pub fn to_dotnet_bytes(id: Guid) -> [u8; 16] {
+    [id[3], id[2], id[1], id[0], id[5], id[4], id[7], id[6],
+     id[8], id[9], id[10], id[11], id[12], id[13], id[14], id[15]]
+}
+
+pub fn from_dotnet_bytes(bytes: [u8; 16]) -> Guid { to_dotnet_bytes(bytes) }

@@ -1,0 +1,28 @@
+#![dialect(Rust)]
+
+//! Read the actual .NET Kafka output and emit freshly constructed Rattle events.
+use dtf_transport::{Envelope, Error};
+use dtf_serialization::json::{self, Json};
+mod fixtures;
+
+fn main() {
+    let path = std::env::args().nth(1).expect("expected .NET events");
+    let input = std::fs::read_to_string(path.as_str()).unwrap();
+    let items = match json::parse(&input).unwrap() {
+        Json::Array(events) if events.len() == 2 => events,
+        _ => panic!("expected two transport events"),
+    };
+    let mut output = Vec::new();
+    for (i, label) in [(0, "full"), (1, "empty")] {
+        let full = i == 0;
+        let wire = json::stringify(&items[i]).unwrap();
+        let valid = match Envelope::deserialize(&wire) {
+            Ok(event) => fixtures::matches_expected(&event, full),
+            Err(_) => false,
+        };
+        if !valid { panic!("Mismatch in transport/{}", label); }
+        let generated = fixtures::make(full).serialize().unwrap();
+        output.push(json::parse(&generated).unwrap());
+    }
+    println!("{}", json::stringify(&Json::Array(output)).unwrap());
+}

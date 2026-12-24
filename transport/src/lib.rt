@@ -1,0 +1,159 @@
+#![dialect(Rust)]
+
+//! The transport DTO used by the .NET Kafka and Postgres buses. Not an Event Store
+//! record, a connection to a broker, or a way to manufacture publishable events.
+use dtf_seedworks::{Command, DomainEvent, Guid, Outcome, ValueObject, Values};
+use dtf_serialization::{guid, json::{self, Json, JsonError}};
+use std::collections::BTreeMap;
+
+mod utc;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Json(JsonError), Malformed, InvalidGuid, InvalidTimestamp, InvalidOutcome,
+    InvalidPayload, WrongContext, UnknownField,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct Envelope {
+    aggregate_id: Guid,
+    version: i64,
+    command: Command,
+    bounded_context: String,
+    changed_value_objects_json: String,
+    result: Outcome,
+    reason: String,
+    created_at: String,
+}
+
+fn object(value: Json) -> Result<BTreeMap<String, Json>, Error> {
+    match value {
+        Json::Object(fields) => Ok(fields),
+        _ => Err(Error::Malformed),
+    }
+}
+
+fn payload(text: &str) -> Result<BTreeMap<String, Json>, Error> {
+    let values = object(json::parse(text).map_err(Error::Json)?)?;
+    for entry in values.values() { check_value(entry)?; }
+    Ok(values)
+}
+
+fn check_value(value: &Json) -> Result<(), Error> {
+    match value {
+        Json::Object(fields) if !fields.is_empty() => Ok(()),
+        _ => Err(Error::InvalidPayload),
+    }
+}
+
+fn string(fields: &mut BTreeMap<String, Json>, key: &str) -> Result<String, Error> {
+    match fields.remove(key) {
+        Some(Json::String(value)) => Ok(value),
+        _ => Err(Error::Malformed),
+    }
+}
+
+fn integer(fields: &mut BTreeMap<String, Json>, key: &str) -> Result<i64, Error> {
+    match fields.remove(key) {
+        Some(Json::Number(value)) => value.parse::<i64>().map_err(|_| Error::Malformed),
+        _ => Err(Error::Malformed),
+    }
+}
+
+impl Envelope {
+    pub fn aggregate_id(&self) -> Guid { self.aggregate_id }
+    pub fn version(&self) -> i64 { self.version }
+    pub fn command(&self) -> &Command { &self.command }
+    pub fn bounded_context(&self) -> &str { &self.bounded_context }
+    pub fn changed_value_objects_json(&self) -> &str { &self.changed_value_objects_json }
+    pub fn result(&self) -> Outcome { self.result }
+    pub fn reason(&self) -> &str { &self.reason }
+    pub fn created_at(&self) -> &str { &self.created_at }
+
+    /// Equivalent to Postgres.ToEnvelope. Use an explicit UTC instant provided by
+    /// the adapter; it is not either of the two stream versions.
+    pub fn from_event<V: ValueObject>(event: &DomainEvent<V>, created_at: &str,
+        encode: impl Fn(&V) -> Result<Json, Error>,
+    ) -> Result<Self, Error> {
+        if !utc::valid(created_at) { return Err(Error::InvalidTimestamp); }
+        let mut values = BTreeMap::new();
+        for (key, slot) in event.changes() {
+            let value = encode(slot.as_ref().ok_or(Error::InvalidPayload)?)?;
+            check_value(&value)?;
+            values.insert(key.clone(), value);
+        }
+        Ok(Self {
+            aggregate_id: event.id(), version: event.version(), command: event.command().clone(),
+            bounded_context: event.context().name.to_string(), result: event.outcome(),
+            reason: event.reason().to_string(), created_at: created_at.to_string(),
+            changed_value_objects_json: json::stringify(&Json::Object(values)).map_err(Error::Json)?,
+        })
+    }
+
+    /// The bus omits type tags. A context-specific adapter must know which VO a
+    /// field represents and reject unrecognized keys and malformed member values.
+    pub fn decode_values<V: ValueObject>(&self, decode: impl Fn(&str, Json) -> Result<V, Error>)
+        -> Result<Values<V>, Error>
+    {
+        if self.bounded_context != V::context().name { return Err(Error::WrongContext); }
+        let mut values = Values::new();
+        for (key, member) in payload(&self.changed_value_objects_json)? {
+            let value = decode(&key, member)?;
+            values.insert(key, Some(value));
+        }
+        Ok(values)
+    }
+
+    /// Kafka JSON: the inner object must remain a JSON *string* on the wire.
+    pub fn serialize(&self) -> Result<String, Error> {
+        let mut fields = BTreeMap::new();
+        let result = match self.result {
+            Outcome::Success => "Success",
+            Outcome::WithWarnings => "WithWarnings",
+            Outcome::Exception => return Err(Error::InvalidOutcome),
+        };
+        fields.insert("aggregateId".to_string(), Json::String(guid::format(self.aggregate_id)));
+        fields.insert("version".to_string(), Json::Number(self.version.to_string()));
+        fields.insert("correlationToken".to_string(), Json::String(guid::format(self.command.correlation_token)));
+        fields.insert("boundedContext".to_string(), Json::String(self.bounded_context.clone()));
+        fields.insert("commandName".to_string(), Json::String(self.command.name.clone()));
+        fields.insert("subjectName".to_string(), Json::String(self.command.subject.clone()));
+        fields.insert("commandVersion".to_string(), Json::Number(self.command.version.to_string()));
+        fields.insert("changedValueObjectsJson".to_string(), Json::String(self.changed_value_objects_json.clone()));
+        fields.insert("result".to_string(), Json::String(result.to_string()));
+        fields.insert("reason".to_string(), Json::String(self.reason.clone()));
+        fields.insert("createdAt".to_string(), Json::String(self.created_at.clone()));
+        json::stringify(&Json::Object(fields)).map_err(Error::Json)
+    }
+
+    pub fn deserialize(text: &str) -> Result<Self, Error> {
+        let mut fields = object(json::parse(text).map_err(Error::Json)?)?;
+        let aggregate_id = guid::parse(&string(&mut fields, "aggregateId")?).ok_or(Error::InvalidGuid)?;
+        let version = integer(&mut fields, "version")?;
+        let token = guid::parse(&string(&mut fields, "correlationToken")?).ok_or(Error::InvalidGuid)?;
+        let bounded_context = string(&mut fields, "boundedContext")?;
+        let command = Command {
+            correlation_token: token,
+            name: string(&mut fields, "commandName")?, subject: string(&mut fields, "subjectName")?,
+            version: integer(&mut fields, "commandVersion")?,
+        };
+        let result = match string(&mut fields, "result")?.as_str() {
+            "Success" => Outcome::Success,
+            "WithWarnings" => Outcome::WithWarnings,
+            _ => return Err(Error::InvalidOutcome),
+        };
+        let reason = string(&mut fields, "reason")?;
+        let created_at = string(&mut fields, "createdAt")?;
+        if !utc::valid(&created_at) { return Err(Error::InvalidTimestamp); }
+        let changed_value_objects_json = string(&mut fields, "changedValueObjectsJson")?;
+        if !fields.is_empty() { return Err(Error::UnknownField); }
+        payload(&changed_value_objects_json)?;
+        Ok(Self { aggregate_id, version, command, bounded_context, changed_value_objects_json,
+            result, reason, created_at })
+    }
+}
+
+#[cfg(test)]
+mod fixtures;
+#[cfg(test)]
+mod tests;

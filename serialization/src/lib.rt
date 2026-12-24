@@ -5,6 +5,7 @@ use dtf_seedworks::{ValueObject, Values};
 use std::collections::BTreeMap;
 
 mod base64;
+pub mod guid;
 pub mod json;
 mod msgpack;
 mod protobuf;

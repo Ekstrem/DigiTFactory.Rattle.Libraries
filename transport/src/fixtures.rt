@@ -1,0 +1,174 @@
+//! Test-only context shared by the external interoperability client and native tests.
+use crate::{Envelope, Error};
+use dtf_seedworks::{Check, Command, Context, Guid, Model, Outcome, Rules, ValueObject, Values, commit};
+use dtf_serialization::{guid, json::Json};
+use std::collections::BTreeMap;
+
+pub const CREATED: &str = "2025-03-04T05:06:07.1234567Z";
+pub const ID: &str = "10000000-0000-0000-0000-000000000001";
+pub const TOKEN: &str = "20000000-0000-0000-0000-000000000002";
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Field {
+    Text(String, String, String),
+    Ints(i64, i64, Option<i64>),
+    Flags(bool, bool),
+    Ids(Guid, Option<Guid>),
+    Collection(Vec<String>, String, i32),
+    Dictionary(BTreeMap<String, String>),
+}
+
+impl ValueObject for Field {
+    fn context() -> Context { Context { name: "TestBc", microservice_version: 1 } }
+}
+
+pub fn values(full: bool) -> Values<Field> {
+    let mut entries = Values::new();
+    if full {
+        entries.insert("StringVo".to_string(), Some(Field::Text("hello".to_string(),
+            "Привет, мир!".to_string(), "😀🚀🔥".to_string())));
+        entries.insert("Int64Vo".to_string(), Some(Field::Ints(42, i64::MAX, None)));
+        entries.insert("BoolVo".to_string(), Some(Field::Flags(true, false)));
+        let id = guid::parse("a1a1a1a1-b2b2-c3c3-d4d4-e5e5e5e5e5e5").unwrap();
+        entries.insert("GuidVo".to_string(), Some(Field::Ids(id, None)));
+        let items = vec!["one".to_string(), "two".to_string(), "three".to_string()];
+        entries.insert("CollectionVo".to_string(), Some(Field::Collection(items, "inner".to_string(), 7)));
+        let mut map = BTreeMap::new();
+        map.insert("key1".to_string(), "value1".to_string());
+        map.insert("ключ2".to_string(), "значение2".to_string());
+        entries.insert("DictionaryVo".to_string(), Some(Field::Dictionary(map)));
+    }
+    entries
+}
+
+type Fields = BTreeMap<String, Json>;
+
+pub fn encode(value: &Field) -> Result<Json, Error> {
+    let mut out = Fields::new();
+    match value {
+        Field::Text(simple, cyrillic, emoji) => {
+            out.insert("simple".to_string(), Json::String(simple.clone()));
+            out.insert("cyrillic".to_string(), Json::String(cyrillic.clone()));
+            out.insert("emoji".to_string(), Json::String(emoji.clone()));
+        }
+        Field::Ints(small, large, nullable) => {
+            out.insert("small".to_string(), Json::Number(small.to_string()));
+            out.insert("large".to_string(), Json::Number(large.to_string()));
+            out.insert("nullable".to_string(), match nullable {
+                Some(n) => Json::Number(n.to_string()), None => Json::Null,
+            });
+        }
+        Field::Flags(a, b) => {
+            out.insert("flagTrue".to_string(), Json::Bool(*a));
+            out.insert("flagFalse".to_string(), Json::Bool(*b));
+        }
+        Field::Ids(id, other) => {
+            out.insert("id".to_string(), Json::String(guid::format(*id)));
+            out.insert("optionalId".to_string(), match other {
+                Some(n) => Json::String(guid::format(*n)), None => Json::Null,
+            });
+        }
+        Field::Collection(items, name, depth) => {
+            let mut array = Vec::new();
+            for item in items { array.push(Json::String(item.clone())); }
+            let mut child = Fields::new();
+            child.insert("name".to_string(), Json::String(name.clone()));
+            child.insert("depth".to_string(), Json::Number(depth.to_string()));
+            out.insert("items".to_string(), Json::Array(array));
+            out.insert("child".to_string(), Json::Object(child));
+        }
+        Field::Dictionary(map) => {
+            let mut members = Fields::new();
+            for (key, entry) in map { members.insert(key.clone(), Json::String(entry.clone())); }
+            out.insert("map".to_string(), Json::Object(members));
+        }
+    }
+    Ok(Json::Object(out))
+}
+
+fn object(value: Json) -> Result<Fields, Error> {
+    match value { Json::Object(fields) => Ok(fields), _ => Err(Error::InvalidPayload) }
+}
+
+fn get(fields: &mut Fields, name: &str) -> Result<Json, Error> {
+    fields.remove(name).ok_or(Error::InvalidPayload)
+}
+
+fn text(value: Json) -> Result<String, Error> {
+    match value { Json::String(s) => Ok(s), _ => Err(Error::InvalidPayload) }
+}
+
+fn number(value: Json) -> Result<i64, Error> {
+    match value {
+        Json::Number(s) => s.parse::<i64>().map_err(|_| Error::InvalidPayload),
+        _ => Err(Error::InvalidPayload),
+    }
+}
+
+fn flag(value: Json) -> Result<bool, Error> {
+    match value { Json::Bool(b) => Ok(b), _ => Err(Error::InvalidPayload) }
+}
+
+fn id(value: Json) -> Result<Guid, Error> {
+    guid::parse(&text(value)?).ok_or(Error::InvalidGuid)
+}
+
+pub fn decode(key: &str, value: Json) -> Result<Field, Error> {
+    let mut fields = object(value)?;
+    let result = match key {
+        "StringVo" => Field::Text(text(get(&mut fields, "simple")?)?,
+            text(get(&mut fields, "cyrillic")?)?, text(get(&mut fields, "emoji")?)?),
+        "Int64Vo" => Field::Ints(number(get(&mut fields, "small")?)?, number(get(&mut fields, "large")?)?,
+            match get(&mut fields, "nullable")? { Json::Null => None, n => Some(number(n)?) }),
+        "BoolVo" => Field::Flags(flag(get(&mut fields, "flagTrue")?)?, flag(get(&mut fields, "flagFalse")?)?),
+        "GuidVo" => Field::Ids(id(get(&mut fields, "id")?)?,
+            match get(&mut fields, "optionalId")? { Json::Null => None, n => Some(id(n)?) }),
+        "CollectionVo" => {
+            let array = match get(&mut fields, "items")? {
+                Json::Array(items) => items, _ => return Err(Error::InvalidPayload),
+            };
+            let mut items = Vec::new();
+            for item in array { items.push(text(item)?); }
+            let mut child = object(get(&mut fields, "child")?)?;
+            let name = text(get(&mut child, "name")?)?;
+            let depth = number(get(&mut child, "depth")?)?;
+            if !child.is_empty() || depth < i32::MIN as i64 || depth > i32::MAX as i64 {
+                return Err(Error::InvalidPayload);
+            }
+            Field::Collection(items, name, depth as i32)
+        }
+        "DictionaryVo" => {
+            let mut map = BTreeMap::new();
+            for (k, v) in object(get(&mut fields, "map")?)? { map.insert(k, text(v)?); }
+            Field::Dictionary(map)
+        }
+        _ => return Err(Error::UnknownField),
+    };
+    if !fields.is_empty() { return Err(Error::UnknownField); }
+    Ok(result)
+}
+
+fn command() -> Command {
+    Command { correlation_token: guid::parse(TOKEN).unwrap(), name: "TestCommand".to_string(),
+        subject: "test-subject".to_string(), version: 50 }
+}
+
+pub fn make(full: bool) -> Envelope {
+    let id = guid::parse(ID).unwrap();
+    let old = Model::from_key(dtf_seedworks::ComplexKey::new(id, 42, [0; 16]), None, Values::new());
+    let next = Model::new(id, command(), values(full));
+    let check = |_: &Model<Field>, _: &Model<Field>| {
+        if full { Check::Warn("test reason".to_string()) } else { Check::Pass }
+    };
+    let decision = commit(&old, &next, Rules::one(&check), Rules::skip());
+    Envelope::from_event(decision.event().unwrap(), CREATED, encode).unwrap()
+}
+
+pub fn matches_expected(event: &Envelope, full: bool) -> bool {
+    let expected = if full { Outcome::WithWarnings } else { Outcome::Success };
+    let reason = if full { "test reason" } else { "" };
+    event.aggregate_id() == guid::parse(ID).unwrap() && event.version() == 42
+        && event.command() == &command() && event.bounded_context() == "TestBc"
+        && event.result() == expected && event.reason() == reason && event.created_at() == CREATED
+        && event.decode_values(decode) == Ok(values(full))
+}

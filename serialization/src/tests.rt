@@ -237,3 +237,24 @@ fn registry_when_codec_loses_type_should_reject_result() {
     let wire = r#"[{"key":"K","type":"int","payload":{"value":1}}]"#;
     assert_eq!(codec.deserialize(wire), Err(Error::WrongType));
 }
+
+#[test]
+fn guid_text_and_dotnet_bytes_have_distinct_field_order() {
+    use crate::guid;
+    let id = guid::parse("01234567-89AB-CDEF-8123-456789ABCDEF").unwrap();
+    assert_eq!(id, [1, 35, 69, 103, 137, 171, 205, 239, 129, 35, 69, 103, 137, 171, 205, 239]);
+    assert_eq!(guid::format(id), "01234567-89ab-cdef-8123-456789abcdef");
+    let dotnet = [103, 69, 35, 1, 171, 137, 239, 205, 129, 35, 69, 103, 137, 171, 205, 239];
+    assert_eq!(guid::to_dotnet_bytes(id), dotnet);
+    assert_eq!(guid::from_dotnet_bytes(dotnet), id);
+    assert_eq!(guid::parse("00000000-0000-0000-0000-000000000000"), Some([0; 16]));
+}
+
+#[test]
+fn guid_rejects_broken_delimiters_and_non_ascii_digits() {
+    for bad in ["", "0123456789abcdef8123456789abcdef", "01234567-89ab-cdef-8123-456789abcdeg",
+        "0123456-789ab-cdef-8123-456789abcdef", "01234567-89ab-cdef-8123-456789abcdЖ",
+        "{01234567-89ab-cdef-8123-456789abcdef}"] {
+        assert_eq!(crate::guid::parse(bad), None);
+    }
+}

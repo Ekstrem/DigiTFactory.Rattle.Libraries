@@ -2,4 +2,6 @@
 /.tools/
 /compat/dotnet/bin/
 /compat/dotnet/obj/
+/compat/event-dotnet/bin/
+/compat/event-dotnet/obj/
 __pycache__/
