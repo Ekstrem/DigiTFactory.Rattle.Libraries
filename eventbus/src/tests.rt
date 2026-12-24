@@ -1,0 +1,81 @@
+use crate::{InMemoryBus, Subscriber};
+use dtf_seedworks::{Command, Context, DomainEvent, EventBusProducer, Model, Rules, ValueObject, commit};
+use std::cell::Cell;
+
+#[derive(Clone, PartialEq)]
+struct Field;
+
+impl ValueObject for Field {
+    fn context() -> Context {
+        Context { name: "ITest", microservice_version: 1 }
+    }
+}
+
+fn event() -> DomainEvent<Field> {
+    let old = Model::empty([1; 16]);
+    let next = old.candidate(Command {
+        correlation_token: [2; 16], name: "Change".to_string(),
+        subject: String::new(), version: 50,
+    });
+    commit(&old, &next, Rules::skip(), Rules::skip()).event().unwrap().clone()
+}
+
+#[test]
+fn durable_first_and_dual_handler_once() {
+    let saved = Cell::new(0);
+    let projected = Cell::new(0);
+    let legacy = Cell::new(0);
+    let mut store = |_: &DomainEvent<Field>| {
+        saved.set(saved.get() + 1);
+        Ok(())
+    };
+    let mut old_path = |_: &DomainEvent<Field>| {
+        legacy.set(legacy.get() + 1);
+        Ok(())
+    };
+    let mut view = |_: &DomainEvent<Field>| {
+        assert_eq!(saved.get(), 1);
+        projected.set(projected.get() + 1);
+        Ok(())
+    };
+    let mut bus: InMemoryBus<'_, Field, i32> = InMemoryBus::new();
+    bus.subscribe(Subscriber::Observer(&mut view));
+    let id = bus.subscribe(Subscriber::Both { save: &mut store, observe: &mut old_path });
+    assert!(bus.has_durable());
+    assert!(bus.publish_durable(&event()).unwrap().is_empty());
+    assert_eq!(saved.get(), 1);
+    assert_eq!(projected.get(), 1);
+    assert_eq!(legacy.get(), 0);
+    assert!(bus.publish(&event()).is_empty());
+    assert_eq!(legacy.get(), 1);
+    assert_eq!(projected.get(), 2);
+    assert!(bus.unsubscribe(id));
+    assert!(!bus.unsubscribe(id));
+    assert!(!bus.has_durable());
+}
+
+#[test]
+fn durable_failure_stops_remaining_handlers_and_projections() {
+    let mut store = |_: &DomainEvent<Field>| Err(42);
+    let mut other = |_: &DomainEvent<Field>| -> Result<(), i32> { panic!("second store") };
+    let mut view = |_: &DomainEvent<Field>| -> Result<(), i32> { panic!("projection") };
+    let mut bus = InMemoryBus::new();
+    bus.subscribe(Subscriber::Observer(&mut view));
+    bus.subscribe(Subscriber::Durable(&mut store));
+    bus.subscribe(Subscriber::Durable(&mut other));
+    assert_eq!(bus.publish_durable(&event()), Err(42));
+}
+
+#[test]
+fn observer_errors_do_not_block_later_observers() {
+    let mut first = |_: &DomainEvent<Field>| Err(1);
+    let mut second = |_: &DomainEvent<Field>| Err(2);
+    let mut bus = InMemoryBus::new();
+    assert!(bus.publish_durable(&event()).unwrap().is_empty());
+    let a = bus.subscribe(Subscriber::Observer(&mut first));
+    let b = bus.subscribe(Subscriber::Observer(&mut second));
+    assert_eq!(bus.publish_durable(&event()).unwrap(), vec![1, 2]);
+    assert!(bus.unsubscribe(a));
+    assert_eq!(bus.publish(&event()), vec![2]);
+    assert!(bus.unsubscribe(b));
+}

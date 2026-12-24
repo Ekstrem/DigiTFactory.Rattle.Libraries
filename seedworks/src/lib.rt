@@ -6,5 +6,11 @@ mod operation;
 pub use model::{Command, ComplexKey, Context, Guid, Model, ValueObject, Values};
 pub use operation::{AggregateResult, Check, DomainEvent, Outcome, Rules, commit};
 
+/// Observer failures are diagnostics. Only a durable failure rejects delivery.
+pub trait EventBusProducer<V, E> {
+    fn publish(&mut self, event: &DomainEvent<V>) -> Vec<E>;
+    fn publish_durable(&mut self, event: &DomainEvent<V>) -> Result<Vec<E>, E>;
+}
+
 #[cfg(test)]
 mod tests;

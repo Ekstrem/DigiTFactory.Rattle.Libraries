@@ -77,9 +77,9 @@ fn all_validators_run_once_and_block_state() {
         calls.set(calls.get() + 1);
         Check::Block("first".to_string())
     };
-    let validators = Rules::one(&check)
-        .and(&|_, _| Check::Warn("ignored".to_string()))
-        .and(&|_, _| Check::Block("last".to_string()));
+    let warn = |_: &Model<Field>, _: &Model<Field>| Check::Warn("ignored".to_string());
+    let last = |_: &Model<Field>, _: &Model<Field>| Check::Block("last".to_string());
+    let validators = Rules::one(&check).and(&warn).and(&last);
     assert_eq!(calls.get(), 0);
     let result = commit(&old, &next, validators, Rules::one(&|_, _| panic!("state must not run")));
     assert_eq!(result.outcome().code(), 2);

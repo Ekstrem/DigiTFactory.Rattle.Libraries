@@ -40,11 +40,11 @@ jobs:
           chmod +x bazel rattle/rattle/build/rattle
       - name: Compile Rattle libraries without proofs
         working-directory: dtf
-        run: ../bazel build --output_groups=code //seedworks:dtf_seedworks
+        run: ../bazel build --output_groups=code //seedworks:dtf_seedworks //eventbus:dtf_eventbus
       - name: Run native Rattle tests without proofs
         working-directory: dtf
-        run: ../bazel test --test_output=all //seedworks:seedworks_test
+        run: ../bazel test --keep_going --test_output=all //seedworks:seedworks_test //eventbus:eventbus_test
       - name: Check proofs separately
         if: inputs.proofs
         working-directory: dtf
-        run: ../bazel build //seedworks:dtf_seedworks
+        run: ../bazel build //seedworks:dtf_seedworks //eventbus:dtf_eventbus

@@ -13,13 +13,19 @@ let result = commit(&old, &next, Rules::one(&can_change), Rules::one(&valid_stat
 
 `Rules::skip()` явно пропускает стадию. Предикат возвращает `Check::Pass`, `Warn` или `Block`. Ошибки команды блокируют стадию состояния. При отказе `event()` возвращает `None`; диагностика доступна через `reasons()` и `changes()`. Если ошибок нет, событие содержит ID и версию исходной модели, команду кандидата с новой версией и дельту VO. Это не запись в БД. Версии передаются явно в Unix-мс, не вычисляются в домене.
 
+## InMemory
+
+`dtf_eventbus` реализует `EventBusProducer` для одного типа контекста. Вызов `publish_durable` синхронно дожидается всех обработчиков сохранения по порядку, затем вызывает проекции. `Err` прерывает сохранение и не запускает проекции. `Ok` содержит ошибки наблюдателей для диагностики. Это не общая транзакция: если поздний подписчик отказал, ранее завершившиеся записи не откатываются.
+
+Как и в исходной библиотеке, пустой список подписчиков не является ошибкой шины: при подключении Event Store **обязательно** проверяй `has_durable()`. `publish` — только совместимость с наблюдателями, не путь записи команд. Подписчик `Both` при `publish_durable` получает только `save`. Отличия от .NET: вместо `Task` — синхронное завершение, вместо исключений обработчика — `Result`; `panic!` не перехватывается. См. [тесты доставки](eventbus/src/tests.rt).
+
 ## Сборка
 
 Нужны Linux x86-64 с AVX2, Bazelisk как `bazel` и соседняя копия upstream `../rattle` на `3237c1496bb7566637d2bacf51c67d8c984d4e56`. Собери компилятор [по инструкции upstream](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/README.md#building-from-source). Ожидаемый путь: `../rattle/rattle/build/rattle`. Из корня этой библиотеки:
 
 ```sh
-bazel build --output_groups=code //seedworks:dtf_seedworks
-bazel test --test_output=all //seedworks:seedworks_test
+bazel build --output_groups=code //seedworks:dtf_seedworks //eventbus:dtf_eventbus
+bazel test --test_output=all //seedworks:seedworks_test //eventbus:eventbus_test
 ```
 
 Обе команды **без доказательств**. Тесты запускай в одноразовой изолированной среде. Для отдельной попытки проверки доказательств библиотеки убери `--output_groups=code`. Стандартная проверка безопасности сама по себе не доказывает бизнес-правила.

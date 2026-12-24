@@ -1,0 +1,13 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "dtf_eventbus",
+    deps = ["@rattle//library/std", "//seedworks:dtf_seedworks"],
+)
+
+rattle_test(
+    name = "eventbus_test",
+    crate = ":dtf_eventbus",
+    proved = False,
+    size = "small",
+)
