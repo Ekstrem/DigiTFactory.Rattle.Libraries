@@ -1,6 +1,5 @@
 """Run the pinned .NET 10 CrossCutting suite and verify each original Fact in TRX."""
 
-import os
 import subprocess
 import sys
 from collections import Counter
@@ -45,15 +44,17 @@ def main(source):
     subprocess.run(['dotnet', 'build', project, '-c', 'Release', '-p:WarningsAsErrors=NU1603'],
                    check=True, timeout=180)
     # The original timeout test disposes its callback registration when the delay resumes.
-    # Constrain only this baseline to one logical CPU. Require both runs; never retry a failure.
-    cpu = min(os.sched_getaffinity(0))
+    # One CPU still permits interleaving. Serialize the testhost worker pool instead. Neither
+    # the separate stress probe nor the build / CLI is constrained. Both TRXs must pass.
     for index in range(2):
         with TemporaryDirectory(prefix='dtf-crosscutting-') as work:
-            subprocess.run(['taskset', '--cpu-list', str(cpu), 'dotnet', 'test', project, '-c', 'Release',
+            subprocess.run(['dotnet', 'test', project, '-c', 'Release',
+                            '--environment', 'DOTNET_ThreadPool_ForceMinWorkerThreads=1',
+                            '--environment', 'DOTNET_ThreadPool_ForceMaxWorkerThreads=1',
                             '--no-build', '--no-restore', '--results-directory', work,
                             '--logger', 'trx;LogFileName=original.trx'], check=True, timeout=90)
             check_trx(Path(work) / 'original.trx')
-            print(f'CrossCutting source OK: {len(TESTS)} original xUnit cases, none skipped; CPU {cpu}, pass {index+1}/2')
+            print(f'CrossCutting source OK: {len(TESTS)} original xUnit cases, none skipped; one worker, pass {index+1}/2')
 
 
 if __name__ == '__main__':

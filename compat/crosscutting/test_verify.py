@@ -72,15 +72,14 @@ class CrossCuttingControls(unittest.TestCase):
 
             def execute(args, check, timeout):
                 self.assertTrue(check)
-                if args[0] == 'taskset':
-                    self.assertEqual(args[1:5], ['--cpu-list', '2', 'dotnet', 'test'])
+                if args[:2] == ['dotnet', 'test']:
+                    self.assertIn('DOTNET_ThreadPool_ForceMaxWorkerThreads=1', args)
                     self.assertNotIn('--filter', args)
                     calls.append(args)
                     output = Path(args[args.index('--results-directory') + 1]) / 'original.trx'
                     output.write_bytes(trx(self.passed if len(calls) != fail_at else []).getvalue())
 
             with patch.object(verify.subprocess, 'check_output', return_value=verify.REVISION), \
-                    patch.object(verify.os, 'sched_getaffinity', create=True, return_value={4, 2}), \
                     patch.object(verify.subprocess, 'run', side_effect=execute), \
                     patch('builtins.print'), self.assertRaisesRegex(ValueError, 'Missing'):
                 verify.main(Path('source-dotnet'))
