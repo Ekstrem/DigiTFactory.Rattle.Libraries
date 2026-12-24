@@ -1,0 +1,4 @@
+#![dialect(Rust)]
+
+pub struct Program;
+pub type ApiSuite = dtf_testing::WebApplicationFactory<Program>;

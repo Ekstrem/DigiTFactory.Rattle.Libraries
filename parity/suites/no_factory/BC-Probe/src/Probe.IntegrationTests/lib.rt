@@ -1,0 +1,7 @@
+#![dialect(Rust)]
+
+pub struct ApiTests;
+
+impl ApiTests {
+    pub fn happy_path(&self) {}
+}

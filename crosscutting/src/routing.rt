@@ -1,4 +1,4 @@
-//! Registration metadata only: no dispatch, authorization or schema/parameter binding.
+//! Registration and path matching only: no dispatch, authorization or typed body binding.
 //! The caller supplies the published contract, not a profile inferred from a request.
 //! Both profiles accept absolute paths of unescaped URI-unreserved literals and whole
 //! `{name}` segments. Parameter and filter schema names use `[A-Za-z_][A-Za-z0-9_]*`.
@@ -44,6 +44,24 @@ pub enum RouteError {
     EventMismatch, WrongRole, DuplicateOperationId, DuplicateRoute,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MatchError { InvalidPath, NotFound, MethodNotAllowed, Ambiguous }
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Matched<'a, 'p> {
+    pub route: Route<'a>,
+    captures: Vec<(&'a str, &'p str)>,
+}
+
+impl<'a, 'p> Matched<'a, 'p> {
+    pub fn parameter(&self, name: &str) -> Option<&'p str> {
+        for &(key, value) in &self.captures {
+            if key == name { return Some(value); }
+        }
+        None
+    }
+}
+
 /// One active API. Keep the unmodified contract alongside its conflict key.
 pub struct Routes<'a> {
     role: Role,
@@ -54,6 +72,40 @@ impl<'a> Routes<'a> {
     pub fn new() -> Self { Self::for_role(Role::All) }
 
     pub fn for_role(role: Role) -> Self { Self { role, entries: Vec::new() } }
+
+    pub fn len(&self) -> usize { self.entries.len() }
+
+    /// Origin path only. Never decode, discard a suffix, guess an operation by
+    /// verb, or choose a handler by registration order when templates overlap.
+    pub fn resolve<'p>(&self, method: &str, path: &'p str) -> Result<Matched<'a, 'p>, MatchError> {
+        let path = path.strip_prefix('/').ok_or(MatchError::InvalidPath)?;
+        let values: Vec<&str> = path.split('/').collect();
+        if !values.iter().all(|v| literal(v)) { return Err(MatchError::InvalidPath); }
+        let mut failure = MatchError::NotFound;
+        let mut result = None;
+        for (route, _) in &self.entries {
+            let mut captures = Vec::new();
+            let mut template = route.path.split('/').skip(1);
+            let matches = values.iter().all(|&value| match template.next() {
+                Some(part) if part.starts_with('{') => {
+                    // Registration already verified each whole, unique {identifier}.
+                    captures.push((&part[1..part.len() - 1], value));
+                    true
+                }
+                Some(part) => part == value,
+                None => false,
+            });
+            if !matches || template.next().is_some() { continue; }
+            let verb = match route.method {
+                Method::Get => "GET", Method::Head => "HEAD", Method::Post => "POST",
+                Method::Put => "PUT", Method::Patch => "PATCH", Method::Delete => "DELETE",
+            };
+            if verb != method { failure = MatchError::MethodNotAllowed; continue; }
+            if result.is_some() { return Err(MatchError::Ambiguous); }
+            result = Some(Matched { route: *route, captures });
+        }
+        result.ok_or(failure)
+    }
 
     pub fn get(&self, operation_id: &str) -> Option<&Route<'a>> {
         for (route, _) in &self.entries {

@@ -15,6 +15,7 @@ from live import live_tests
 from native import ROOT, native_tests
 from shape import ORIGINS, inventory as shape_probes
 from specifications import inventory as analyzer_probes
+import suites
 
 
 REV = '86813b39ba50c00189b926cfbf6f0d57c764bc05'
@@ -108,10 +109,11 @@ def report(cases, gates, diagnostics):
     postgres = live_tests()
     probes = compiler_probes()
     clients = analyzer_probes()
-    for group in (shape_probes(), identity.inventory()):
+    for group in (shape_probes(), identity.inventory(), suites.inventory()):
         require(not (clients.keys() & group.keys()), 'Duplicate analyzer clients')
         clients.update(group)
     identity_gates = {}
+    testing_gates = {}
     for key, (_, origin) in cases.items():
         source, line = origin.rsplit('#L', 1)
         suite = Path(source).stem
@@ -120,7 +122,15 @@ def report(cases, gates, diagnostics):
             require(probe and mapped.get(key) == 'analyze::' + probe and
                     list(mapped.values()).count(mapped[key]) == 1, f'Missing or substituted identity case: {key}')
             identity_gates[key] = '619' if suite == identity.MASTER else '410'
+        elif suite in (suites.API, suites.SCOPE):
+            probe = suites.ORIGINS.get((suite, int(line)))
+            require(probe and mapped.get(key) == 'analyze::' + probe and
+                    list(mapped.values()).count(mapped[key]) == 1, f'Missing or substituted testing case: {key}')
+            expected = ('706',) if suite == suites.API else ('706', '707')
+            require(clients[probe][0] == expected, f'Wrong test gates: {key}')
+            testing_gates[key] = expected[0]
     require(len(identity_gates) == len(identity.ORIGINS) == 12, 'Identity probe count')
+    require(len(testing_gates) == len(suites.ORIGINS) == 12, 'Testing probe count')
     expected_shape = {key: 'analyze::' + ORIGINS[int(origin.split('#L')[1])] for key, (_, origin) in cases.items()
                       if '/CodeShapeAnalyzerTests.cs#L' in origin}
     require(len(expected_shape) == len(ORIGINS) == 20 and all(mapped.get(k) == v for k, v in expected_shape.items()),
@@ -189,8 +199,12 @@ def report(cases, gates, diagnostics):
         'Ещё семь клиентов QG-602/603 не увеличивают число перенесённых xUnit.', '',
         '[Идентичность](identity/__init__.py): 7 проверок имени контроллера и 5 проверок маркера контекста. '
         'Вместо атрибутов MVC и assembly используются явный impl и проект. Проверки наличия маркера и описания '
-        'не увеличивают число xUnit. [Journal](identity/BC-Journal/src) — тестовый клиент без HTTP-сервера: '
-        'регистрация маршрутов и вызовы обработчиков в памяти проверяются раздельно.', '',
+        'не увеличивают число xUnit.', '',
+        '[Проекты тестов](suites/__init__.py): четыре случая QG-706, семь исключённых потребителей и один '
+        'владелец с двумя ошибками. У первых четырёх показан исход только QG-706; в CLI дополнительно '
+        'ожидается QG-707. Ещё два примера с единственной проверкой проекций и [Journal](identity/BC-Journal/src) '
+        'не увеличивают число xUnit. Проверяются отдельно вызовы контроллеров и HTTP через loopback '
+        'с тестовыми субъектами и хранилищем в памяти.', '',
         '| Проект .NET | Случаев | Есть связь | Нет связи |', '|---|---:|---:|---:|',
     ]
     for project, total in sorted(projects.items()):
@@ -209,9 +223,12 @@ def report(cases, gates, diagnostics):
         if number in partial:
             note, *names = partial[number]
             require(len(set(names)) >= 2 and note, f'Need controls: QG-{number}')
-            if number in ('002', '003', '004', '410', '602', '603', '615', '616', '619'):
-                require({clients[name.removeprefix('analyze::')][1] for name in names if name.startswith('analyze::')}
-                        == {'допуск', 'отказ'}, f'Need positive and negative analyzer cases: QG-{number}')
+            if number in ('002', '003', '004', '410', '602', '603', '615', '616', '619', '706', '707'):
+                kinds = {clients[name.removeprefix('analyze::')][1] for name in names if name.startswith('analyze::')}
+                expected = {'допуск', 'отказ'}
+                if number in ('706', '707'):
+                    expected.add('вне области')
+                require(kinds == expected, f'Need analyzer controls {expected}: QG-{number}')
             status = 'Частично: ' + note + '. ' + ', '.join(link(name, number) for name in names)
         elif number == '618':
             checks = (ROOT / 'analyzers/test_structure.py').read_text(encoding='utf-8')
@@ -238,20 +255,21 @@ def report(cases, gates, diagnostics):
                     if project == 'Analyzers.Tests':
                         require(name.startswith(('compile::', 'analyze::')), f'Expected analyzer evidence: {key}')
                         match = re.search(r'QG(\d{3})', key)
-                        gate = identity_gates.get(key) or (match[1] if match else {
+                        gate = identity_gates.get(key) or testing_gates.get(key) or (match[1] if match else {
                             'Validator_WhenWarnings_IsValidBusinessResult': '018',
                             'PureSpecification_WhenExceptionAndWithoutDependencies_HasNoDiagnostic': '024',
                             'InputAwareValidator_WhenConstructorUsesValueObject_HasNoDiagnostic': '024',
                         }.get(key))
                         target = link(name, gate)
                         mode, probe = name.split('::', 1)
-                        allowed = (probes if mode == 'compile' else clients)[probe][1] == 'допуск'
-                        if key in identity_gates:
-                            positive = key.endswith(('_IsAllowed', '_IsIgnored'))
-                        else:
-                            positive = key in ACCEPTED or any(token in key for token in (
-                                'HasNoDiagnostic', 'DoesNotSpeculateWarning', 'IsValidBusinessResult'))
-                        require(positive == allowed, key)
+                        kind = (probes if mode == 'compile' else clients)[probe][1]
+                        positive = (key.endswith(('_IsAllowed', '_IsIgnored')) if key in identity_gates else
+                                    key in ACCEPTED or any(token in key for token in (
+                                        'HasNoDiagnostic', 'DoesNotSpeculateWarning', 'IsValidBusinessResult')))
+                        expected_kind = 'допуск' if positive else 'отказ'
+                        if key in testing_gates and key.startswith('ConsumerPairOrE2E_'):
+                            expected_kind = 'вне области'
+                        require(kind == expected_kind, key)
                     else:
                         if project == 'CrossCutting.Tests':
                             require(name.startswith('crosscutting::') and list(mapped.values()).count(name) == 1,

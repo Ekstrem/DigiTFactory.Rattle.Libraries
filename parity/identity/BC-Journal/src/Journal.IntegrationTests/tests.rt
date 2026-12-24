@@ -66,3 +66,128 @@ fn command_and_query_posts_use_distinct_ports() {
         Ok::<_, FixtureError>(live.rows().clone())
     }).unwrap();
 }
+
+use dtf_testing::{View, WebApplication, WebApplicationFactory, WebRequest, WebResponse};
+use journal_api::Api;
+use std::sync::mpsc;
+use std::time::Duration;
+
+// Transport glue only. Routing, authorization, body validation and the calls
+// to both controllers are in Journal.Api, not alternate handlers in the test.
+struct Host<'a>(Api<'a, Journal<Field>, View<Field, i32>, FixtureError>);
+
+impl WebApplication for Host<'_> {
+    fn handle(&mut self, req: &WebRequest) -> WebResponse {
+        let response = self.0.handle(&req.method, &req.path, req.authorization.as_deref(), &req.body);
+        WebResponse { status: response.status, body: response.body }
+    }
+}
+
+fn authenticate(header: &str) -> Option<(&'static str, &'static str)> {
+    match header {
+        "Bearer writer" => Some(("Anne", "Record")),
+        "Bearer reader" => Some(("Robin", "Find")),
+        _ => None,
+    }
+}
+
+const RECORD: &str = "/api/v1/commands/records/01010101-0101-0101-0101-010101010101";
+const FIND: &str = "/api/v1/queries/records/01010101-0101-0101-0101-010101010101";
+const WRITE: &str = "Bearer writer";
+const READ: &str = "Bearer reader";
+const NEW: &[u8] = br#"{"amount":17,"expected":0}"#;
+const FILTER: &[u8] = br#"{"minimum":17}"#;
+
+fn expect_failure(client: &mut WebApplicationFactory<Host<'_>>, method: &str, path: &str,
+    auth: Option<&str>, body: &[u8], status: u16)
+{
+    let response = client.request(method, path, auth, body).unwrap();
+    assert_eq!(response.status, status);
+    assert!(response.body.is_empty());
+}
+
+fn reject_bad_requests(client: &mut WebApplicationFactory<Host<'_>>) {
+    for (path, allowed, forbidden, body) in [(RECORD, WRITE, READ, NEW), (FIND, READ, WRITE, FILTER)] {
+        expect_failure(client, "GET", path, Some(allowed), body, 405);
+        expect_failure(client, "POST", path, None, body, 401);
+        expect_failure(client, "POST", path, Some("Bearer unknown"), body, 401);
+        expect_failure(client, "POST", path, Some(forbidden), body, 403);
+        expect_failure(client, "POST", path, Some(forbidden), b"not JSON", 403);
+        for invalid in ["", "{", "null", "[]", "{}", "{\"amount\":17,\"expected\":0,\"subject\":\"Anne\"}"] {
+            expect_failure(client, "POST", path, Some(allowed), invalid.as_bytes(), 400);
+        }
+        expect_failure(client, "POST", path, Some(allowed), &[255], 400);
+    }
+    for bad in [r#"{"amount":17,"expected":0,"subject":"Mallory"}"#, r#"{"amount":1,"expected":-1}"#,
+        r#"{"amount":2147483648,"expected":0}"#, r#"{"amount":17,"expected":"0"}"#,
+        r#"{"amount":12,"amount":17,"expected":0}"#, r#"{"amount":17,"id":1}"#] {
+        expect_failure(client, "POST", RECORD, Some(WRITE), bad.as_bytes(), 400);
+    }
+    for bad in [r#"{"minimum":1,"owner":"Anne"}"#, r#"{"minimum":1.0}"#, r#"{"minimum":null}"#] {
+        expect_failure(client, "POST", FIND, Some(READ), bad.as_bytes(), 400);
+    }
+    expect_failure(client, "POST", "/api/v1/queries/records/abc", Some(READ), FILTER, 400);
+    expect_failure(client, "POST", "/api/v1/commands/records/00000000-0000-0000-0000-000000000000",
+        Some(WRITE), NEW, 400);
+    expect_failure(client, "POST", "/api/v1/unknown", Some(WRITE), NEW, 404);
+}
+
+#[test]
+fn http_record_and_find_enforce_grants_and_preserve_read_only_state() {
+    let registry = routes().unwrap();
+    assert_eq!(registry.len(), 2);
+    assert_eq!(registry.resolve("POST", RECORD).unwrap().route, Write::route());
+    assert_eq!(registry.resolve("POST", FIND).unwrap().route, Read::route());
+    let id = [1; 16];
+    let store = Arc::new(Mutex::new(Journal::<Field>::new()));
+    let view = Arc::new(Mutex::new(amounts()));
+    let writer = store.clone();
+    let worker = view.clone();
+    let (sent, applied) = mpsc::channel();
+    let queue = CommandQueue::start(4,
+        move |e: &DomainEvent<Field>| writer.lock().unwrap().append(e),
+        move |e| {
+            worker.lock().unwrap().apply(e)?;
+            sent.send(e.command().version).unwrap();
+            Ok(())
+        },
+        |_, _| panic!("projection failed"),
+    ).unwrap();
+    let mut stamp = 41u8;
+    {
+        let mut clock = || { stamp += 1; ([stamp; 16], stamp as i64) };
+        let api = Api::new(&queue, &*store, &*view, authenticate, &mut clock,
+            |error| *error == FixtureError::VersionConflict).unwrap();
+        let mut client = WebApplicationFactory::new(Host(api));
+        reject_bad_requests(&mut client);
+        assert_eq!(store.lock().unwrap().len(), 0);
+        assert!(view.lock().unwrap().rows().is_empty());
+
+        let result = client.request("POST", RECORD, Some(WRITE), NEW).unwrap();
+        assert_eq!(result.status, 200);
+        assert_eq!(result.body, br#"{"version":42}"#.to_vec());
+        let saved = store.lock().unwrap().load(id).unwrap();
+        assert_eq!(saved.command(), &Command { subject: "Anne".to_string(), name: "Record".to_string(),
+            version: 42, correlation_token: [42; 16] });
+        // A successful HTTP write is not a projection barrier.
+        assert_eq!(applied.recv_timeout(Duration::from_secs(5)).unwrap(), 42);
+        let before = view.lock().unwrap().rows().clone();
+        assert_eq!(before.len(), 1);
+        assert_eq!(before.get(&id), Some(&(42, 17)));
+
+        let found = client.request("POST", FIND, Some(READ), FILTER).unwrap();
+        assert_eq!(found.status, 200);
+        assert_eq!(found.body, br#"{"amount":17,"version":42}"#.to_vec());
+        expect_failure(&mut client, "POST", FIND, Some(READ), br#"{"minimum":18}"#, 404);
+        expect_failure(&mut client, "POST", RECORD, Some(WRITE), br#"{"amount":0,"expected":42}"#, 400);
+        expect_failure(&mut client, "POST", RECORD, Some(WRITE), NEW, 409);
+        expect_failure(&mut client, "POST", RECORD, Some(WRITE), br#"{"amount":5,"expected":99}"#, 409);
+        assert_eq!(store.lock().unwrap().load(id), Some(saved));
+        assert_eq!(view.lock().unwrap().rows(), &before);
+    }
+    queue.shutdown();
+    assert_eq!(stamp, 45); // No metadata created on any query, binding or authorization failure.
+    assert_eq!(store.lock().unwrap().len(), 1);
+    assert!(matches!(applied.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+    assert_eq!(view.lock().unwrap().rows().get(&id), Some(&(42, 17)));
+}

@@ -1,0 +1,174 @@
+//! One HTTP/1.1 exchange per loopback connection, only between the two ends of
+//! this fixture. No external targets, persistent connections, TLS or real secrets.
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::thread;
+use std::time::Duration;
+
+const TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_HEADER: usize = 8192;
+const MAX_BODY: usize = 1024 * 1024;
+
+pub trait WebApplication {
+    fn handle(&mut self, request: &WebRequest) -> WebResponse;
+}
+
+pub struct WebRequest {
+    pub method: String,
+    pub path: String,
+    pub authorization: Option<String>,
+    pub body: Vec<u8>,
+}
+
+pub struct WebResponse {
+    pub status: u16,
+    pub body: Vec<u8>,
+}
+
+/// Never include headers, payloads or underlying OS diagnostics in fixture errors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WebError { InvalidRequest, InvalidResponse, InvalidFrame, PeerMismatch, Io, Worker }
+
+impl From<io::Error> for WebError {
+    fn from(_: io::Error) -> Self { WebError::Io }
+}
+
+pub struct WebApplicationFactory<A> {
+    app: A,
+}
+
+impl<A> WebApplicationFactory<A> {
+    pub fn new(app: A) -> Self { Self { app } }
+    pub fn app(&self) -> &A { &self.app }
+    pub fn app_mut(&mut self) -> &mut A { &mut self.app }
+    pub fn into_inner(self) -> A { self.app }
+
+    /// Methods are uppercase ASCII; paths are origin-form, including any query.
+    /// Pass the entire synthetic Authorization value. Bodies are opaque (up to 1 MiB).
+    /// Application failures such as HTTP 403 are responses, not transport errors.
+    pub fn request(&mut self, method: &str, path: &str, authorization: Option<&str>, body: &[u8])
+        -> Result<WebResponse, WebError> where A: WebApplication
+    {
+        validate_request(method, path, authorization, body.len())?;
+        let (client, server) = loopback()?;
+        let address = server.local_addr()?;
+        let head = request_head(address, method, path, authorization, body.len());
+        // Only client I/O crosses threads. The app can borrow non-Send test state.
+        thread::scope(|scope| {
+            let worker = thread::Builder::new().spawn_scoped(scope, move || {
+                send(&client, &head, body)?;
+                read_response(client)
+            })?;
+            // serve owns the socket: even an early error closes it before join.
+            let served = serve(&mut self.app, server, address);
+            let response = worker.join().map_err(|_| WebError::Worker)?;
+            served?;
+            response
+        })
+    }
+}
+
+fn loopback() -> Result<(TcpStream, TcpStream), WebError> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let address = listener.local_addr()?;
+    let client = TcpStream::connect_timeout(&address, TIMEOUT)?;
+    let (server, peer) = listener.accept()?;
+    if peer != client.local_addr()? || server.local_addr()? != client.peer_addr()? {
+        return Err(WebError::PeerMismatch);
+    }
+    for socket in [&client, &server] {
+        socket.set_read_timeout(Some(TIMEOUT))?;
+        socket.set_write_timeout(Some(TIMEOUT))?;
+    }
+    Ok((client, server))
+}
+
+fn send(mut socket: &TcpStream, head: &str, body: &[u8]) -> Result<(), WebError> {
+    socket.write_all(head.as_bytes())?;
+    socket.write_all(body)?;
+    socket.shutdown(Shutdown::Write)?;
+    Ok(())
+}
+
+// Both senders half-close. Bounded EOF lets us reject surplus bytes as well as
+// truncation; neither the allocation nor the read limit trusts Content-Length.
+fn read_frame(input: impl Read) -> Result<(String, Vec<u8>), WebError> {
+    let mut bytes = Vec::new();
+    input.take((MAX_HEADER + MAX_BODY + 1) as u64).read_to_end(&mut bytes)?;
+    let end = bytes[..bytes.len().min(MAX_HEADER)].windows(4)
+        .position(|part| part == b"\r\n\r\n").ok_or(WebError::InvalidFrame)? + 4;
+    if bytes.len() - end > MAX_BODY { return Err(WebError::InvalidFrame); }
+    let head = std::str::from_utf8(&bytes[..end]).map_err(|_| WebError::InvalidFrame)?.to_string();
+    bytes.drain(..end);
+    Ok((head, bytes))
+}
+
+fn validate_request(method: &str, path: &str, authorization: Option<&str>, size: usize)
+    -> Result<(), WebError>
+{
+    if size > MAX_BODY || method.is_empty() || method.len() > 32
+        || !method.bytes().all(|b| b.is_ascii_uppercase())
+        || path.len() > 4096 || !path.starts_with('/') || path.starts_with("//")
+        || !path.bytes().all(|b| b.is_ascii_graphic() && b != b'#' && b != b'\\') {
+        return Err(WebError::InvalidRequest);
+    }
+    if let Some(value) = authorization {
+        if value.is_empty() || value.len() > 2048 || value.trim() != value
+            || !value.bytes().all(|b| b.is_ascii_graphic() || b == b' ') {
+            return Err(WebError::InvalidRequest);
+        }
+    }
+    Ok(())
+}
+
+fn request_head(address: SocketAddr, method: &str, path: &str, authorization: Option<&str>, size: usize)
+    -> String
+{
+    let mut head = format!("{} {} HTTP/1.1\r\nHost: {}\r\n", method, path, address);
+    if let Some(value) = authorization { head.push_str(&format!("Authorization: {}\r\n", value)); }
+    head.push_str(&format!("Content-Length: {}\r\nConnection: close\r\n\r\n", size));
+    head
+}
+
+pub(super) fn read_request(input: impl Read, address: SocketAddr) -> Result<WebRequest, WebError> {
+    let (head, body) = read_frame(input)?;
+    let mut lines = head.split("\r\n");
+    let (method, path) = lines.next().and_then(|line| line.strip_suffix(" HTTP/1.1"))
+        .and_then(|target| target.split_once(' ')).ok_or(WebError::InvalidFrame)?;
+    let authorization = lines.find_map(|line| line.strip_prefix("Authorization: "));
+    validate_request(method, path, authorization, body.len())?;
+    // Accept only our canonical header block, including Host, exact byte count,
+    // order and CRLF. This excludes duplicate fields, folding and chunked bodies.
+    if head != request_head(address, method, path, authorization, body.len()) {
+        return Err(WebError::InvalidFrame);
+    }
+    Ok(WebRequest { method: method.to_string(), path: path.to_string(),
+        authorization: authorization.map(str::to_string), body })
+}
+
+fn response_head(status: u16, size: usize) -> Result<String, WebError> {
+    if !(200..=599).contains(&status) || size > MAX_BODY
+        || (matches!(status, 204 | 205 | 304) && size != 0) {
+        return Err(WebError::InvalidResponse);
+    }
+    let mut head = format!("HTTP/1.1 {} \r\n", status);
+    if !matches!(status, 204 | 304) { head.push_str(&format!("Content-Length: {}\r\n", size)); }
+    head.push_str("Connection: close\r\n\r\n");
+    Ok(head)
+}
+
+fn serve(app: &mut impl WebApplication, server: TcpStream, address: SocketAddr) -> Result<(), WebError> {
+    let request = read_request(&server, address)?;
+    let response = app.handle(&request);
+    if request.method == "HEAD" && !response.body.is_empty() { return Err(WebError::InvalidResponse); }
+    let head = response_head(response.status, response.body.len())?;
+    send(&server, &head, &response.body)
+}
+
+pub(super) fn read_response(input: impl Read) -> Result<WebResponse, WebError> {
+    let (head, body) = read_frame(input)?;
+    let status = head.strip_prefix("HTTP/1.1 ").and_then(|line| line.split_once(' '))
+        .and_then(|(code, _)| code.parse::<u16>().ok()).ok_or(WebError::InvalidFrame)?;
+    if head != response_head(status, body.len())? { return Err(WebError::InvalidFrame); }
+    Ok(WebResponse { status, body })
+}

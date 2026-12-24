@@ -1,0 +1,13 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# One compilation per analyzer input. No test discovery or runtime coverage claimed.
+[
+    rattle_library(
+        name = "suite_" + root.split("/")[0],
+        root = root,
+        srcs = [root],
+        deps = ["@rattle//library/std", "//testing:dtf_testing"],
+        testonly = True,
+    )
+    for root in glob(["*/BC-*/src/**/lib.rt"])
+]

@@ -79,7 +79,7 @@ jobs:
       - name: Compile analyzer clients and check diagnostics, project layout and identities
         working-directory: dtf
         run: |
-          ../bazel build --output_groups=code //parity/specifications:specification_clients //parity/shape:all //parity/compile:accepted //parity/identity/...
+          ../bazel build --output_groups=code //parity/specifications:specification_clients //parity/shape:all //parity/compile:accepted //parity/identity/... //parity/suites:all
           /usr/bin/python3.12 -m venv "$RUNNER_TEMP/analysis"
           py="$RUNNER_TEMP/analysis/bin/python"
           "$py" -m pip install --only-binary=:all: --require-hashes -r analyzers/requirements.txt
@@ -89,7 +89,8 @@ jobs:
           "$py" -m analyzers --require-context --require-operations "$service/src/Journal.Domain"
           "$py" -m analyzers --require-controller "$service/src/Journal.Api"
           "$py" -m analyzers "$service/src"
-          "$py" -m unittest -v analyzers.test_domain analyzers.test_crosscutting analyzers.test_materialization analyzers.test_identity analyzers.test_structure
+          "$py" -m analyzers.testing --require-owner "$service/src/Journal.IntegrationTests"
+          "$py" -m unittest -v analyzers.test_domain analyzers.test_crosscutting analyzers.test_materialization analyzers.test_identity analyzers.test_structure analyzers.test_testing analyzers.test_suites
       - name: Run native Rattle tests without proofs
         working-directory: dtf
         shell: bash

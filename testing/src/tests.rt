@@ -513,3 +513,112 @@ fn employee_scope_resolves_create_and_change_second_name() {
     assert!(scope.handle("Create", &short).unwrap().event().is_some());
     assert!(matches!(scope.handle("create", &short), Err(MigrationError::UnknownOperation)));
 }
+
+use crate::{WebApplication, WebApplicationFactory, WebError, WebRequest, WebResponse};
+use std::cell::Cell;
+
+// A borrowed Cell makes this application neither Send nor 'static.
+struct WebEcho<'a> {
+    calls: &'a Cell<usize>,
+    status: u16,
+    last: Option<(String, String, Option<String>)>,
+}
+
+impl WebApplication for WebEcho<'_> {
+    fn handle(&mut self, request: &WebRequest) -> WebResponse {
+        self.calls.set(self.calls.get() + 1);
+        self.last = Some((request.method.clone(), request.path.clone(), request.authorization.clone()));
+        WebResponse { status: self.status, body: request.body.clone() }
+    }
+}
+
+#[test]
+fn web_loopback_keeps_application_state_but_not_request_headers() {
+    let calls = Cell::new(0);
+    let mut factory = WebApplicationFactory::new(WebEcho { calls: &calls, status: 201, last: None });
+    let response = factory.request("POST", "/items?key=1", Some("Bearer writer"), br#"{"n":1}"#).unwrap();
+    assert_eq!(response.status, 201);
+    assert_eq!(response.body, br#"{"n":1}"#.to_vec());
+    assert_eq!(factory.app().last, Some(("POST".to_string(), "/items?key=1".to_string(),
+        Some("Bearer writer".to_string()))));
+    factory.app_mut().status = 204;
+    let next = factory.request("GET", "/items", None, &[]).unwrap();
+    assert_eq!(next.status, 204);
+    assert!(next.body.is_empty());
+    assert_eq!(factory.into_inner().last, Some(("GET".to_string(), "/items".to_string(), None)));
+    assert_eq!(calls.get(), 2);
+}
+
+#[test]
+fn web_loopback_preserves_malformed_json_binary_and_http_failures() {
+    let calls = Cell::new(0);
+    let mut factory = WebApplicationFactory::new(WebEcho { calls: &calls, status: 400, last: None });
+    let malformed = b"{\"n\":\r\n\r\n\0\xff";
+    let response = factory.request("POST", "/items", None, malformed).unwrap();
+    assert_eq!(response.status, 400);
+    assert_eq!(response.body, malformed.to_vec());
+    factory.app_mut().status = 503;
+    let large = vec![0xa5; 1024 * 1024];
+    let response = factory.request("PUT", "/items", None, &large).unwrap();
+    assert_eq!(response.status, 503);
+    assert_eq!(response.body, large);
+    assert_eq!(calls.get(), 2);
+}
+
+#[test]
+fn web_invalid_inputs_never_reach_the_application_or_leak_into_errors() {
+    let calls = Cell::new(0);
+    let mut factory = WebApplicationFactory::new(WebEcho { calls: &calls, status: 200, last: None });
+    for (method, path, auth) in [
+        ("", "/", None), ("G ET", "/", None), ("GET\r\nHost:", "/", None),
+        ("GET", "relative", None), ("GET", "//host", None), ("GET", "/a b", None),
+        ("GET", "/a\nX: b", None), ("GET", "/", Some("Bearer writer\r\nContent-Length: 1")),
+        ("POST", "/", Some("Bearer\0writer")), ("POST", "/", Some("Bearer\twriter")),
+    ] {
+        let error = factory.request(method, path, auth, b"sample").err().unwrap();
+        assert_eq!(format!("{:?}", error), "InvalidRequest");
+    }
+    let large = vec![0; 1024 * 1024 + 1];
+    assert!(matches!(factory.request("PUT", "/", None, &large), Err(WebError::InvalidRequest)));
+    assert!(factory.request("GET", &"/a".repeat(3000), None, &[]).is_err());
+    assert!(factory.request("GET", "/", Some(&"a".repeat(2049)), &[]).is_err());
+    assert_eq!(calls.get(), 0);
+}
+
+#[test]
+fn web_invalid_responses_close_the_connection_and_allow_a_new_request() {
+    let calls = Cell::new(0);
+    let mut factory = WebApplicationFactory::new(WebEcho { calls: &calls, status: 200, last: None });
+    for status in [100, 204, 304, 600] {
+        factory.app_mut().status = status;
+        assert!(matches!(factory.request("GET", "/", None, b"x"), Err(WebError::InvalidResponse)));
+    }
+    factory.app_mut().status = 200;
+    assert_eq!(factory.request("GET", "/", None, b"ok").unwrap().body, b"ok".to_vec());
+    assert_eq!(calls.get(), 5);
+}
+
+#[test]
+fn web_wire_requires_exact_framing_on_both_sides() {
+    use crate::web::{read_request, read_response};
+    let address = "127.0.0.1:8080".parse().unwrap();
+    let request = "POST / HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n";
+    let response = "HTTP/1.1 200 \r\n";
+    let correct = "Content-Length: 1\r\nConnection: close\r\n\r\nx";
+    assert_eq!(read_request(format!("{}{}", request, correct).as_bytes(), address).unwrap().body, b"x".to_vec());
+    assert_eq!(read_response(format!("{}{}", response, correct).as_bytes()).unwrap().body, b"x".to_vec());
+    for invalid in [
+        "Connection: close\r\n\r\nx",
+        "Content-Length: 1\r\nConnection: close\r\n\r\n",
+        "Content-Length: 1\r\nConnection: close\r\n\r\nxy",
+        "Content-Length: 1\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx",
+        "Transfer-Encoding: chunked\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx",
+        "Content-Length: 1\nConnection: close\n\nx",
+        "Content-Length: 1\r\nConnection: keep-alive\r\n\r\nx",
+    ] {
+        assert!(read_request(format!("{}{}", request, invalid).as_bytes(), address).is_err());
+        assert!(read_response(format!("{}{}", response, invalid).as_bytes()).is_err());
+    }
+    let wrong = format!("{}{}", request, correct).replace(":8080", ":8081");
+    assert!(read_request(wrong.as_bytes(), address).is_err());
+}

@@ -7,6 +7,7 @@ rattle_library(
     deps = [
         "@rattle//library/std",
         "//seedworks:dtf_seedworks",
+        "//serialization:dtf_serialization",
         "//crosscutting:dtf_crosscutting",
         "//eventbus:dtf_eventbus",
         "//parity/identity/BC-Journal/src/Journal.Application:journal_application",

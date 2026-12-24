@@ -14,7 +14,8 @@ python -m analyzers.structure parity/identity/BC-Journal
 python -m analyzers --require-context --require-operations parity/identity/BC-Journal/src/Journal.Domain
 python -m analyzers --require-controller parity/identity/BC-Journal/src/Journal.Api
 python -m analyzers parity/identity/BC-Journal/src
-python -m unittest -v analyzers.test_domain analyzers.test_crosscutting analyzers.test_materialization analyzers.test_identity analyzers.test_structure
+python -m analyzers.testing --require-owner --json parity/identity/BC-Journal/src/Journal.IntegrationTests
+python -m unittest -v analyzers.test_domain analyzers.test_crosscutting analyzers.test_materialization analyzers.test_identity analyzers.test_structure analyzers.test_testing analyzers.test_suites
 ```
 
 Для сервиса передай свои файлы или каталоги. Без `--suite` (или `--suite all`) действуют `domain`, `crosscutting`, `identity`. Структура — отдельная команда. Проверяй состав домена и API по отдельности: иначе пример из тестов может заполнить пробел в продуктовом слое. Каталог обходится рекурсивно, включая тесты. В тестах самой платформы есть намеренные нарушения. Компилируй клиент независимо. `--json` сохраняет в stdout по каждому файлу списки `operations`, `diagnostics` и `gaps`, при наличии — `excluded`, `contexts`, `descriptions`, `controllers`. Строки и столбцы считаются от единицы, столбцы — в байтах UTF-8. Коды выхода:
@@ -34,6 +35,17 @@ python -m unittest -v analyzers.test_domain analyzers.test_crosscutting analyzer
 * **QG-410**: `impl dtf_crosscutting::routing::ApiController` вместо признаков MVC. Сам суффикс `Controller` не признак. Допускаются `CommandController`, `QueryController` и исходные исключения `Internal*`, `Program`, `*Application`, `*Extensions`. Для прикладных контроллеров придерживайся более узкого `Internal*Controller`. Метод, роль и путь не выводятся из имени: см. [регистрацию профиля](../crosscutting/src/routing.rt).
 
 Поддерживаются прямые пути, обычные импорты и алиасы, `dtf_seedworks::*`, `dtf_crosscutting::routing::*`, простые локальные `type` для контроллеров. Нет раскрытия макросов, полноценного разрешения между файлами, проверки активной конфигурации, HTTP-диспетчеризации и прав. Не используй `--project` на разных проектах одновременно.
+
+## Тесты сервиса (`python -m analyzers.testing PROJECT_DIR`)
+
+Передавай корень **одного** тестового проекта, не всего `src`. Область действия — точное совпадение `BC-X/src/X.IntegrationTests/` в пути исходника, включая регистр. `X` состоит из букв и десятичных цифр (как `Char.IsLetterOrDigit` в исходнике); для совместимости с QG-618 также разрешён ASCII-префикс `[A-Za-z][A-Za-z0-9_]*`. Учитываются разделители Windows и Linux. `--project NAME` задаёт логическое имя вместо имени папки, не позволяя переименовать канонический проект для обхода проверки.
+
+Контрактные тесты и E2E потребителя не обязаны доказывать поведение чужого API. Вне области `owner=false`, код 0 **без анализа содержимого**, а не подтверждение покрытия. Для CI владельца всегда добавляй `--require-owner`: пропуск станет ошибкой входа (2). Ссылки, вложенные пакеты, отсутствие `.rt`, пустые исходники владельца и ошибки разбора не считаются прохождением. Проверка не исполняет BUILD и не определяет, вошли ли все просмотренные файлы в цель.
+
+* **QG-706**: требуется использование типа `dtf_testing::WebApplicationFactory` или конструктора `WebApplicationFactory::new`. Одного `use`, комментария, строки или одноимённого постороннего типа недостаточно. В отличие от проверки имени в Roslyn, здесь нужен распознаваемый путь библиотечного типа. Это не доказательство запуска HTTP-запроса.
+* **QG-707**: требуются оба прямых вызова `ProjectionCheck::Rebuild.verify(…)` и `ProjectionCheck::Redelivery.verify(…)` либо `verify_by`; разрешены разные файлы. Отсутствие одного или обоих даёт одну ошибку QG707. Сравнение полей, stale и конфликт версий проверяй в исполняемых тестах отдельно.
+
+`--json` возвращает имя проекта, `owner`, `api`, `rebuild`, `redelivery` и `diagnostics` на весь проект, без фиктивной строки. Учитываются локальные импорты, `use … as …`, `dtf_testing::*`. Не учитываются помеченные как сгенерированные файлы, вызовы внутри макросов, межфайловые реэкспорты и произвольная диспетчеризация. Условная компиляция и достижимость не моделируются. Требуй отдельно `bazel test` и точное подтверждение каждого сценария в логе.
 
 ## Спецификации (`--suite domain`)
 
@@ -58,5 +70,7 @@ python -m unittest -v analyzers.test_domain analyzers.test_crosscutting analyzer
 `bazel build --output_groups=code //parity/shape:all` отдельно компилирует [27 примеров](../parity/shape/__init__.py). [Проверка CLI](test_crosscutting.py) ожидает ровно 19 диагностик по файлам и позициям, включая десять ошибок в одном файле, и одно исключение сгенерированного файла.
 
 `bazel build --output_groups=code //parity/identity/...` включает [15 клиентских случаев](../parity/identity/__init__.py): 12 связей xUnit и ещё три для наличия описания и маркера. [Тест CLI](test_identity.py) сверяет распознавание, исключения и шесть ожидаемых отказов. `bazel test --test_output=all //parity/identity/BC-Journal/src/Journal.Domain.Tests:domain_test //parity/identity/BC-Journal/src/Journal.IntegrationTests:integration_test` запускает дополнительные нативные тесты клиентских пакетов, без доказательств.
+
+`bazel build --output_groups=code //parity/suites:all` компилирует 14 изолированных клиентов. [Проверка CLI](test_suites.py) сверяет все флаги и диагностики, включая [Journal](../parity/identity/BC-Journal/src/Journal.IntegrationTests/tests.rt) как пятнадцатый проект. У четырёх случаев `ApiSuitePresenceAnalyzerTests` в .NET запускался только QG-706. В Rattle проверяется также ожидаемая ошибка QG707 у каждого из четырёх. Семь клиентов без собственной проекции исключены, а у пустого владельца обязательны обе ошибки. Ещё два примера проверяют, что одного сравнения недостаточно. У Journal отдельно требуется запуск обеих проверок проекции и двух маршрутов по TCP.
 
 `python3 compat/analyzers/verify.py ../DigiTFactory.Libraries` требует SDK .NET 10 и закреплённый исходник. [Сверка TRX](../compat/analyzers/verify.py) запускает **весь** `Analyzers.Tests` без фильтра и проверяет 105 записей для десяти классов: 64 Fact и 41 InlineData. В том числе [отдельно проверенные 20 случаев CodeShape](https://github.com/Ekstrem/DigiTFactory.Rattle.Libraries/actions/runs/51674714411). Имена вычисляются из закреплённого исходника по правилам [xUnit 2.9.3](https://github.com/xunit/assert.xunit/blob/3603bc6083cfd3cba20071b840bf04c4380eec33/Sdk/ArgumentFormatter.cs): после экранирования выдаются первые 50 символов строки и при усечении добавляется `···`. Если два ожидаемых имени неразличимы, проверка останавливается. Это проверка первоисточника, не дополнительные тесты Rattle.

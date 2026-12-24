@@ -1,0 +1,95 @@
+use super::{Read, Search, Write, routes};
+use dtf_crosscutting::http::Response;
+use dtf_crosscutting::routing::{MatchError, RouteError, Routes};
+use dtf_eventbus::{CommandQueue, DeliveryError};
+use dtf_seedworks::{Cancellation, Command, Guid, ModelRepository, Outcome, ReadRepository, StoreError};
+use dtf_serialization::{guid, json::{self, Json}};
+use journal_contracts::Record;
+use journal_domain::Field;
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+/// Single-grant test identities: (subject, permitted operation). No JWT implementation here.
+type Authenticate = fn(&str) -> Option<(&'static str, &'static str)>;
+
+pub struct Program<'a, W, R, E> {
+    routes: Routes<'static>,
+    queue: &'a CommandQueue<Field, E>,
+    store: &'a Mutex<W>,
+    view: &'a Mutex<R>,
+    authenticate: Authenticate,
+    stamp: &'a mut dyn FnMut() -> (Guid, i64),
+    conflict: fn(&E) -> bool,
+}
+
+impl<'a, W, R, E> Program<'a, W, R, E>
+where W: ModelRepository<Field, E>, R: ReadRepository<i32, E>, E: Send + 'static {
+    pub fn new(queue: &'a CommandQueue<Field, E>, store: &'a Mutex<W>, view: &'a Mutex<R>,
+        authenticate: Authenticate, stamp: &'a mut dyn FnMut() -> (Guid, i64), conflict: fn(&E) -> bool)
+        -> Result<Self, RouteError>
+    {
+        Ok(Self { routes: routes()?, queue, store, view, authenticate, stamp, conflict })
+    }
+
+    pub fn handle(&mut self, method: &str, path: &str, authorization: Option<&str>, body: &[u8]) -> Response {
+        match self.dispatch(method, path, authorization, body) {
+            Ok(data) => Response { status: 200, body: data.into_bytes() },
+            Err(status) => Response { status, body: Vec::new() },
+        }
+    }
+
+    fn dispatch(&mut self, method: &str, path: &str, authorization: Option<&str>, body: &[u8]) -> Result<String, u16> {
+        let target = self.routes.resolve(method, path).map_err(|error| match error {
+            MatchError::InvalidPath => 400u16,
+            MatchError::NotFound => 404,
+            MatchError::MethodNotAllowed => 405,
+            MatchError::Ambiguous => 500,
+        })?;
+        let (subject, grant) = authorization.and_then(self.authenticate).ok_or(401u16)?;
+        let operation = target.route.operation_id;
+        if grant != operation { return Err(403); }
+        let id = target.parameter("id").and_then(guid::parse).ok_or(400u16)?;
+        if id == [0; 16] { return Err(400); }
+        let text = std::str::from_utf8(body).map_err(|_| 400u16)?;
+        let fields = match json::parse(text) {
+            Ok(Json::Object(fields)) => fields,
+            _ => return Err(400),
+        };
+        let ct = Cancellation::new();
+        match operation {
+            "Record" => {
+                if fields.len() != 2 { return Err(400); }
+                let expected = number(&fields, "expected")?.parse::<i64>().map_err(|_| 400u16)?;
+                let amount = number(&fields, "amount")?.parse::<i32>().map_err(|_| 400u16)?;
+                if expected < 0 { return Err(400); }
+                let (correlation_token, version) = (self.stamp)();
+                let command = Command { name: operation.to_string(), subject: subject.to_string(),
+                    correlation_token, version };
+                let input = Record { id, expected, amount };
+                match Write.post(self.queue, self.store, input, command, &ct) {
+                    Ok(receipt) if receipt.result.outcome() == Outcome::Exception => Err(400),
+                    Ok(_) => Ok(format!("{{\"version\":{}}}", version)),
+                    Err(DeliveryError::Load(StoreError::Conflict)) => Err(409),
+                    Err(DeliveryError::Durable(error)) if (self.conflict)(&error) => Err(409),
+                    Err(_) => Err(500),
+                }
+            }
+            "Find" => {
+                if fields.len() != 1 { return Err(400); }
+                let minimum = number(&fields, "minimum")?.parse::<i32>().map_err(|_| 400u16)?;
+                let mut reader = self.view.lock().map_err(|_| 500u16)?;
+                let row = Read.post(&mut *reader, id, Search { minimum }, &ct)
+                    .map_err(|_| 500u16)?.ok_or(404u16)?;
+                Ok(format!("{{\"amount\":{},\"version\":{}}}", row.data, row.version))
+            }
+            _ => Err(500),
+        }
+    }
+}
+
+fn number<'a>(fields: &'a BTreeMap<String, Json>, key: &str) -> Result<&'a str, u16> {
+    match fields.get(&key.to_string()) {
+        Some(Json::Number(n)) => Ok(n.as_str()),
+        _ => Err(400),
+    }
+}

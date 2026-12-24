@@ -537,3 +537,45 @@ fn routes_enforce_deployment_roles_for_both_posts() {
     reader.register(&QueryController, search).unwrap();
     events.register(&InternalEventController, event).unwrap();
 }
+
+#[test]
+fn matching_keeps_methods_and_borrowed_parameters_distinct() {
+    use crate::routing::MatchError;
+    let mut routes = Routes::new();
+    let path = "/records/{id}/tags/{tag}";
+    let get = Route { operation_id: "Read", method: Method::Get, path, profile: Profile::Legacy };
+    let post = Route { operation_id: "Write", method: Method::Post, ..get };
+    routes.register(&QueryController, get).unwrap();
+    routes.register(&CommandController, post).unwrap();
+    assert_eq!(routes.len(), 2);
+    let target = "/records/Ab-3/tags/_.~";
+    let read = routes.resolve("GET", target).unwrap();
+    assert_eq!(read.route, get);
+    assert_eq!(read.parameter("id"), Some("Ab-3"));
+    assert_eq!(read.parameter("tag"), Some("_.~"));
+    assert_eq!(read.parameter("ID"), None);
+    assert_eq!(routes.resolve("POST", target).unwrap().route, post);
+    for method in ["HEAD", "get", "PUT", "OPTIONS"] {
+        assert_eq!(routes.resolve(method, target), Err(MatchError::MethodNotAllowed));
+    }
+    for path in ["/Records/Ab-3/tags/x", "/records/Ab-3/tags", "/records/Ab-3/tags/x/extra"] {
+        assert_eq!(routes.resolve("GET", path), Err(MatchError::NotFound));
+    }
+}
+
+#[test]
+fn matching_rejects_noncanonical_paths_and_ambiguous_routes_in_both_orders() {
+    use crate::routing::MatchError;
+    let first = Route { operation_id: "Read", method: Method::Get, path: "/items/{id}", profile: Profile::Legacy };
+    let second = Route { operation_id: "Latest", path: "/items/latest", ..first };
+    for order in [[first, second], [second, first]] {
+        let mut routes = Routes::new();
+        for entry in order { routes.register(&QueryController, entry).unwrap(); }
+        assert_eq!(routes.resolve("GET", "/items/latest"), Err(MatchError::Ambiguous));
+        assert_eq!(routes.resolve("GET", "/items/123").unwrap().route, first);
+        for bad in ["", "/", "items/1", "//items/1", "/items/", "/items/.", "/items/..", "/items/%2F",
+            "/items/{id}", "/items/1?x=y", "/items/1#x", "/items/a b", "/items/a\\b"] {
+            assert_eq!(routes.resolve("GET", bad), Err(MatchError::InvalidPath));
+        }
+    }
+}

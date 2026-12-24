@@ -1,0 +1,9 @@
+#![dialect(Rust)]
+
+use dtf_testing::WebApplicationFactory;
+
+pub struct Program;
+
+pub fn setup() {
+    let _suite = WebApplicationFactory::new(Program);
+}

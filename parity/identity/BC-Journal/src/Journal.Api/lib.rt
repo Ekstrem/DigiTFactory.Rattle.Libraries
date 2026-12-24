@@ -1,11 +1,13 @@
 #![dialect(Rust)]
 
-//! In-process fixture for registered operations, not a TCP listener or an authorization layer.
+//! Journal fixture: the test supplies a clock, identities, repositories and transport.
 use dtf_crosscutting::routing::{RouteError, Routes};
 
 mod CommandController;
 mod QueryController;
 mod Filter;
+mod Program;
+pub use Program::Program as Api;
 pub use CommandController::CommandController as Write;
 pub use QueryController::QueryController as Read;
 pub use Filter::Filter as Search;

@@ -2,6 +2,8 @@
 
 //! In-process fixtures for event-sourcing tests, not durable storage.
 pub mod migration;
+pub mod web;
+pub use web::{WebApplication, WebApplicationFactory, WebError, WebRequest, WebResponse};
 
 use dtf_seedworks::{Cancellation, DomainEvent, EventWriter, Guid, Model, ModelRepository,
     Page, ReadModelStore, ReadRepository, Row, StoreError, ValueObject};
