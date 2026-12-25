@@ -174,12 +174,14 @@ class Structure(unittest.TestCase):
         self.assertEqual((result.returncode, result.stderr), (1, ''))
         report = json.loads(result.stdout)
         self.assertEqual(report['root'], self.root.as_posix())
+        canonical = HELP.replace('86813b39ba50c00189b926cfbf6f0d57c764bc05', 'master')
+        message = 'Missing required layer projects: Journal.Domain.Tests'
         self.assertEqual(report['diagnostics'], [{
             'path': 'src', 'id': 'QG618', 'severity': 'error', 'rule': 'required-layers',
-            'message': 'Missing required layer projects: Journal.Domain.Tests', 'help': HELP}])
+            'message': message, 'help': HELP, 'help_uri': canonical, 'formatted': message + ' | QG: ' + canonical}])
         text = cli(self.root)
         self.assertEqual(text.returncode, 1)
-        for value in (str(self.src), 'error QG618', 'Journal.Domain.Tests', HELP):
+        for value in (str(self.src), 'error QG618', 'Journal.Domain.Tests', HELP, message + ' | QG: ' + canonical):
             self.assertIn(value, text.stdout)
         project(self.root, 'Journal.Domain.Tests')
         ok = cli('--json', self.root)

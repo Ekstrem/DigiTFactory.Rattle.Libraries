@@ -11,6 +11,7 @@ from xml.etree import ElementTree as ET
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'parity'))
 from check import REV as REVISION, archived_inventory, source_archive
+from descriptors import compare_roslyn, verify_catalog
 
 
 ASSEMBLY = 'DigiTFactory.Libraries.Analyzers.Tests'
@@ -117,6 +118,21 @@ def check_trx(path, tests):
         raise ValueError('TRX counters disagree with the passing cases')
 
 
+def verify_descriptors(source, directory, work):
+    with source_archive(source) as archive:
+        _, gates, diagnostics = archived_inventory(archive)
+    verify_catalog(gates, diagnostics, REVISION)
+    reader = Path(__file__).resolve().with_name('Descriptors.csproj')
+    output = Path(work) / 'reader'
+    subprocess.run(['dotnet', 'build', reader, '-c', 'Release', '-warnaserror',
+                    f'-p:AnalyzerBin={directory}', f'-p:BaseIntermediateOutputPath={Path(work) / "obj"}/',
+                    '-o', output], check=True, timeout=120)
+    raw = subprocess.check_output(['dotnet', output / 'Descriptors.dll', directory], timeout=60)
+    compare_roslyn(json.loads(raw), diagnostics)
+    print('Descriptors OK: 57 original + Api and Master = 59 Roslyn IDs; '
+          'assembly, class, severity, HelpLinkUri and message suffix verified')
+
+
 def main(source):
     revision = subprocess.check_output(['git', '-C', source, 'rev-parse', 'HEAD'], text=True, timeout=10)
     if revision.strip() != REVISION:
@@ -130,6 +146,7 @@ def main(source):
         subprocess.run(['dotnet', 'test', project, '-c', 'Release', '--no-build', '--no-restore',
                         '--results-directory', work, '--logger', 'trx;LogFileName=original.trx'], check=True, timeout=300)
         check_trx(Path(work) / 'original.trx', tests)
+        verify_descriptors(source, project.parent / 'bin/Release/net10.0', work)
     print(f'Analyzers source OK: {len(tests)} original xUnit cases, none skipped; '
           f'CodeShapeAnalyzerTests: {len(TESTS)}; each TRX name and execution verified')
 

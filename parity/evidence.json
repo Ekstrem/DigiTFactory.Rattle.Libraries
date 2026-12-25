@@ -1,5 +1,6 @@
 {
   "tests": {
+    "EveryAnalyzerDiagnostic_ContainsCanonicalQGHelpLink": "catalog::canonical_help",
     "GenericWebApplicationFactory_WhenUnqualified_HasNoDiagnostic": "analyze::unqualified",
     "GenericWebApplicationFactory_WhenQualified_HasNoDiagnostic": "analyze::qualified",
     "WebApplicationFactory_WhenIdentifierName_HasNoDiagnostic": "analyze::identifier",

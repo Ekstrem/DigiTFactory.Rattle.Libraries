@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 from native import ROOT
+from analyzers.catalog import descriptor, diagnostic
 
 
 SRC = Path(__file__).resolve().parent / 'compile/src'
@@ -89,13 +90,11 @@ def correct_failure(name, code, output):
             and len(diagnostics) == len(re.findall(r'^error:', output, re.M))
             and all(path == expected and int(line) == location(name)
                     and re.search(REJECT[name][1], reason)
-                     for reason, path, line, _ in diagnostics))
+                    for reason, path, line, _ in diagnostics))
 
 
 def help_link(gate):
-    section = {'0': '01-domain', '1': '02-domainservices', '3': '04-storage'}[gate[0]]
-    return ('https://github.com/Ekstrem/DigiTFactory.Libraries/blob/'
-            f'86813b39ba50c00189b926cfbf6f0d57c764bc05/Docs/qg/{section}.md#qg-{gate}')
+    return descriptor('QG' + gate).pinned_uri
 
 
 def run(bazel):
@@ -108,7 +107,8 @@ def run(bazel):
         build = subprocess.run([*args, f'//parity/compile:{name}'], cwd=ROOT, text=True,
                                stderr=subprocess.STDOUT, stdout=subprocess.PIPE)
         if not correct_failure(name, build.returncode, build.stdout):
-            print(f'Unexpected result for {name} (exit {build.returncode}); {help_link(gate)}:\n{build.stdout}', flush=True)
+            item = diagnostic('QG' + gate, f'Unexpected result for {name} (exit {build.returncode})')
+            print(f'{item["formatted"]} ({item["help"]}):\n{build.stdout}', flush=True)
             failed.append(name)
         else:
             print(f'QG-{gate}: rejected {name} at line {location(name)} as expected; {help_link(gate)}', flush=True)

@@ -11,6 +11,7 @@ from pathlib import Path
 
 from contracts import inventory as compiler_probes
 import decisions
+import descriptors
 import identity
 from live import live_tests
 from native import ROOT, native_tests
@@ -106,6 +107,10 @@ def archived_inventory(archive):
 def report(cases, gates, diagnostics):
     evidence = json.loads((HERE / 'evidence.json').read_text(encoding='utf-8'))
     mapped, partial = evidence['tests'], evidence['partial_gates']
+    descriptors.verify_catalog(gates, diagnostics, REV)
+    require(cases.get(descriptors.CASE) == descriptors.ORIGIN and
+            mapped.get(descriptors.CASE) == descriptors.PROBE and list(mapped.values()).count(descriptors.PROBE) == 1,
+            'Missing or substituted diagnostic help case')
     native = native_tests()
     postgres = live_tests()
     probes = compiler_probes()
@@ -154,8 +159,13 @@ def report(cases, gates, diagnostics):
                       if '/CodeShapeAnalyzerTests.cs#L' in origin}
     require(len(expected_shape) == len(ORIGINS) == 20 and all(mapped.get(k) == v for k, v in expected_shape.items()),
             'Missing or substituted CodeShape analyzer case')
-    require(set(mapped) <= set(cases), f'Unknown scenarios: {set(mapped) - set(cases)}')
+    require(set(mapped) == set(cases), f'Missing or unknown scenarios: {set(mapped) ^ set(cases)}')
     require(set(partial) <= set(gates), 'Unknown QG')
+    require(not set(partial) & {'001', '107', '604', '617', '618', '701'}, 'Cannot replace CI gates with case links')
+    workflow = (ROOT / '.github/workflows/rattle.yml').read_text(encoding='utf-8')
+    require('parity/test_descriptors.py ../source-dotnet' in workflow and 'compat/analyzers/verify.py ../source-dotnet' in workflow
+            and 'def test_every_analyzer_diagnostic_contains_canonical_qg_help_link(' in
+            (HERE / 'test_descriptors.py').read_text(encoding='utf-8'), 'Missing diagnostic help checks')
 
     def link(name, gate=None):
         if name.startswith(('compile::', 'analyze::', 'joint::')):
@@ -190,7 +200,7 @@ def report(cases, gates, diagnostics):
         'В EventBus.Serialization сравнивается [формат сообщений](../transport/src/lib.rt), а не работа '
         'брокеров. [Межъязыковой тест](../compat/transport.py) использует исходные .NET-сериализаторы Kafka '
         'и Postgres. DTO шины не заменяет запись Event Store.', '',
-        f'Отдельно [PostgreSQL](live.py): {len(postgres)} сценариев в hosted-программе, не `#[test]`. '
+        f'Отдельно [PostgreSQL](live.py): число сценариев в hosted-программе — {len(postgres)}. Это не `#[test]`. '
         'В CI требуются [отдельный сервер](../postgres/live.sh), успешный выход и каждый маркер ровно один раз. '
         'Вместо выбора сборки миграций EF проверяется однократная настройка функции миграции по умолчанию '
         'или от потребителя и фактическое создание объектов БД. [Отрицательные контроли](test_live.py).', '',
@@ -204,14 +214,18 @@ def report(cases, gates, diagnostics):
         'В CI [шесть исходных Fact вызываются напрямую](../compat/crosscutting/verify.py), не через VSTest. '
         '[VSTest: 5/6](https://github.com/Ekstrem/DigiTFactory.Rattle.Libraries/actions/runs/51669493082), '
         'таймаут при ожидании уведомления об отмене на строке 53. Повторить с `--vstest`.', '',
-        f'Отдельно [компиляционные проверки](contracts.py): {len(probes)} примеров клиента. '
+        f'Отдельно [компиляционные проверки](contracts.py): число примеров клиента — {len(probes)}. '
         'В строках «компилятор» допуск означает компиляцию корректного API, отказ — ожидаемую причину '
         'в отмеченной строке. Это проверка конкретных ограничений типов, не перенос Roslyn один к одному. '
         'У плоского commit проверяется число аргументов, у типизированной цепочки — доступность метода на конкретной стадии.', '',
         f'[Статический анализ](../analyzers/README.md): число примеров — {len(clients)}. Все обязаны компилироваться Rattle. '
         'Допуск и отказ здесь проверяет анализатор по точным диагностикам и матрицам стадий. Отдельно у '
         f'{len(joint)} отрицательных клиентов компилятора требуются [диагностики до сборки](../analyzers/test_construction.py), '
-        'в том числе два повтора с явным WithoutValidation и различие между агрегатом и декоратором.', '',
+        'в том числе повтор правила перед WithoutValidation и различие между агрегатом и декоратором.', '',
+        '[Каталог диагностик](../analyzers/catalog.py): проверяются каноническая ссылка и её наличие в тексте '
+        'для 57 исходных диагностик семи сборок, дополнительно для Api и Master. CI [читает дескрипторы из DLL]'
+        '(../compat/analyzers/Program.cs) и [сравнивает](descriptors.py) также класс, ID, сборку и уровень. '
+        'Каталог не означает, что все проверки реализованы. На число компилируемых клиентов не влияет.', '',
         '[Результаты и публикация](decisions/src/lib.rt): аналоги проверяют поведение, а не идентичность API CLR. '
         'Вместо наследования проверено, что закрытый AggregateResult нельзя реализовать как trait. Успех и предупреждение '
         'дают событие в соответствующей ветви DecisionRef, отказ — только причины. Вместо cast — принудительное '
@@ -256,13 +270,33 @@ def report(cases, gates, diagnostics):
                     expected.add('вне области')
                 require(kinds == expected, f'Need analyzer controls {expected}: QG-{number}')
             status = 'Частично: ' + note + '. ' + ', '.join(link(name, number) for name in names)
+        elif number in ('001', '107'):
+            layer = 'Domain' if number == '001' else 'DomainServices'
+            build = f'identity/BC-Journal/src/Journal.{layer}/BUILD.bazel'
+            checks = (ROOT / 'analyzers/test_dependencies.py').read_text(encoding='utf-8')
+            require((HERE / build).is_file() and (ROOT / 'analyzers/dependencies.py').is_file() and
+                    'def check_journal(' in checks and 'def test_forbidden_edges_each_once_even_for_flattened_selects(' in checks
+                    and all(command in workflow for command in ('query --output=streamed_jsonproto',
+                            '-m analyzers.dependencies ', '-m analyzers.test_dependencies ')), 'Missing dependency controls')
+            note = ('core/std и SeedWorks' if number == '001' else
+                    'свои Domain и InternalContracts, core/std, SeedWorks и EventBus. В .NET Runner исключает только Api, Application и Storage')
+            status = (f'Частично: [прямые зависимости](../analyzers/dependencies.py) [Journal.{layer}]({build}): {note}. '
+                      '[Подмены выгрузки](../analyzers/test_dependencies.py). Не проверяет транзитивный граф и происхождение модулей')
+        elif number == '617':
+            require((ROOT / 'analyzers/package.py').is_file() and (HERE / 'runtime.py').is_file() and
+                    'def test_actual_runtime_is_clean_and_injection_blocks_the_entire_batch(' in
+                    (HERE / 'test_package.py').read_text(encoding='utf-8') and all(cmd in workflow for cmd in
+                    ('parity/test_package.py', 'parity/runtime.py', '-m analyzers.package ', 'check_library_package.py',
+                     'working-directory: packaged')), 'Missing QG-617 controls')
+            status = ('Частично: [ZIP семи библиотек](runtime.py), [контроль путей](../analyzers/package.py), '
+                      '[вставка анализатора](test_package.py) и сборка распакованного модуля в CI. Не публикация и не независимый релиз инструментов')
         elif number == '618':
             checks = (ROOT / 'analyzers/test_structure.py').read_text(encoding='utf-8')
             require((ROOT / 'analyzers/structure.py').is_file() and all(f'def test_{name}(' in checks for name in
                     ('each_required_layer_is_mandatory', 'foreign_layer_cannot_complete_context',
                      'links_cannot_supply_a_project_or_source')), 'Missing QG-618 controls')
             status = ('Частично: [структура](../analyzers/structure.py) и [отрицательные проверки](../analyzers/test_structure.py). '
-                      'Восемь [пакетов Journal](identity/BC-Journal/src) собираются отдельно. Состав целей из BUILD не выводится')
+                      'Восемь [пакетов Journal](identity/BC-Journal/src) собираются отдельно. Нет сверки всех исходников с целями Bazel')
         elif number in ('604', '701'):
             what = 'сборка и наличие каждого теста в логе' if number == '604' else 'предупреждение для имён с менее чем двумя `_`'
             status = f'Частично: {what}, только для текущих библиотек. [CI](native.py), [контроли](test_native.py)'
@@ -271,14 +305,16 @@ def report(cases, gates, diagnostics):
         lines.append(f'| [QG-{number}]({UPSTREAM}/{path}#qg-{number}) {severity} | {rule} | {codes or "—"} | {status} |')
     lines.extend(['', '## Сценарии .NET → Rattle'])
     for project in sorted(projects):
-        header = 'Компилятор или статический анализ' if project == 'Analyzers.Tests' else 'Нативная проверка'
+        header = 'Компилятор, статический анализ или каталог' if project == 'Analyzers.Tests' else 'Нативная проверка'
         lines.extend(['', f'### {project}', '', f'| Сценарий .NET | {header} |', '|---|---|'])
         for key, (owner, origin) in cases.items():
             if owner == project:
                 target = 'Открыто'
                 if key in mapped:
                     name = mapped[key]
-                    if project == 'Analyzers.Tests':
+                    if key == descriptors.CASE:
+                        target = '[каталог: ссылки и тексты 57 + 2 диагностик](test_descriptors.py)'
+                    elif project == 'Analyzers.Tests':
                         require(name.startswith(('compile::', 'analyze::', 'joint::')), f'Expected analyzer evidence: {key}')
                         match = re.search(r'QG(\d{3})', key)
                         gate = identity_gates.get(key) or testing_gates.get(key) or decision_gates.get(key) or (match[1] if match else {

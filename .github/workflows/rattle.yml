@@ -54,8 +54,20 @@ jobs:
           python3 parity/test_native.py -v
           python3 parity/test_contracts.py -v
           python3 parity/test_live.py -v
+          python3 parity/test_descriptors.py ../source-dotnet -v
+          python3 parity/test_package.py -v
           python3 compat/crosscutting/test_verify.py -v
           python3 compat/analyzers/test_verify.py -v
+      - name: Check the runtime source package separately from analyzer tooling (QG-617)
+        working-directory: dtf
+        run: |
+          archive="$RUNNER_TEMP/runtime.zip"
+          python3 parity/runtime.py "$archive"
+          python3 -m analyzers.package "$archive"
+          python3 ../source-dotnet/tools/check_library_package.py --selftest
+          python3 ../source-dotnet/tools/check_library_package.py "$archive"
+          mkdir ../packaged
+          python3 -m zipfile -e "$archive" ../packaged
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: anthropics/rattle
@@ -87,11 +99,14 @@ jobs:
           "$py" -m analyzers --suite services parity/compile/src/accepted.rt
           service=parity/identity/BC-Journal
           "$py" -m analyzers.structure "$service"
+          ../bazel query --output=streamed_jsonproto "//$service/src/..." > "$RUNNER_TEMP/journal.jsonl"
+          "$py" -m analyzers.dependencies "$service" "$RUNNER_TEMP/journal.jsonl" --json
+          "$py" -m analyzers.test_dependencies "$service" "$RUNNER_TEMP/journal.jsonl"
           "$py" -m analyzers --require-context --require-operations "$service/src/Journal.Domain"
           "$py" -m analyzers --require-controller "$service/src/Journal.Api"
           "$py" -m analyzers "$service/src"
           "$py" -m analyzers.testing --require-owner "$service/src/Journal.IntegrationTests"
-          "$py" -m unittest -v analyzers.test_domain analyzers.test_crosscutting analyzers.test_materialization analyzers.test_identity analyzers.test_structure analyzers.test_testing analyzers.test_suites analyzers.test_construction analyzers.test_publication
+          "$py" -m unittest -v analyzers.test_domain analyzers.test_crosscutting analyzers.test_materialization analyzers.test_identity analyzers.test_structure analyzers.test_testing analyzers.test_suites analyzers.test_construction analyzers.test_publication analyzers.test_catalog analyzers.test_dependencies
       - name: Run native Rattle tests without proofs
         working-directory: dtf
         shell: bash
@@ -143,9 +158,14 @@ jobs:
         run: |
           echo '::warning::CrossCutting uses direct Fact invocation. Standard VSTest timeout callback failed at line 53 (runs 51669493082 and 51670114739).'
           python3 compat/crosscutting/verify.py ../source-dotnet
-      - name: Verify all 105 original Roslyn cases including each InlineData variant
+      - name: Verify 105 original Roslyn cases and read all 59 descriptors from their assemblies
         working-directory: dtf
         run: python3 compat/analyzers/verify.py ../source-dotnet
+      - name: Compile all seven libraries from the isolated ZIP without analyzer files
+        working-directory: packaged
+        run: |
+          ../bazel --batch build --output_groups=code $LIBRARIES
+          ../bazel --batch build //postgres:live
       - name: Check proofs separately
         if: inputs.proofs
         working-directory: dtf

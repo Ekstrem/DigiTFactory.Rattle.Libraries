@@ -12,11 +12,14 @@ python -m analyzers --suite domain --require-operations parity/compile/src/accep
 python -m analyzers --suite services parity/compile/src/accepted.rt
 python -m analyzers --suite crosscutting parity/shape/src/companion
 python -m analyzers.structure parity/identity/BC-Journal
+../bazel query --output=streamed_jsonproto '//parity/identity/BC-Journal/src/...' > .tools/journal.jsonl &&
+  python -m analyzers.dependencies parity/identity/BC-Journal .tools/journal.jsonl --json &&
+  python -m analyzers.test_dependencies parity/identity/BC-Journal .tools/journal.jsonl
 python -m analyzers --require-context --require-operations parity/identity/BC-Journal/src/Journal.Domain
 python -m analyzers --require-controller parity/identity/BC-Journal/src/Journal.Api
 python -m analyzers parity/identity/BC-Journal/src
 python -m analyzers.testing --require-owner --json parity/identity/BC-Journal/src/Journal.IntegrationTests
-python -m unittest -v analyzers.test_domain analyzers.test_crosscutting analyzers.test_materialization analyzers.test_identity analyzers.test_structure analyzers.test_testing analyzers.test_suites analyzers.test_construction analyzers.test_publication
+python -m unittest -v analyzers.test_domain analyzers.test_crosscutting analyzers.test_materialization analyzers.test_identity analyzers.test_structure analyzers.test_testing analyzers.test_suites analyzers.test_construction analyzers.test_publication analyzers.test_catalog analyzers.test_dependencies
 ```
 
 Для сервиса передай свои файлы или каталоги. Без `--suite` (или `--suite all`) действуют `domain`, `services`, `crosscutting`, `identity`. Структура — отдельная команда. Проверяй состав домена и API по отдельности: иначе пример из тестов может заполнить пробел в продуктовом слое. Каталог обходится рекурсивно, включая тесты. В тестах самой платформы есть намеренные нарушения. Компилируй клиент независимо. `--json` сохраняет в stdout по каждому файлу списки `operations`, `diagnostics` и `gaps`, при наличии — `excluded`, `contexts`, `descriptions`, `controllers`. Строки и столбцы считаются от единицы, столбцы — в байтах UTF-8. Коды выхода:
@@ -25,9 +28,22 @@ python -m unittest -v analyzers.test_domain analyzers.test_crosscutting analyzer
 * `1` — ошибка QG, включая идентификатор, место, причину и ссылку на норму;
 * `2` — ошибка входа, неполное разрешение операции, контроллера или контекста, отсутствие операций при `--require-operations` либо контроллеров при `--require-controller`. Не засчитывать как ожидаемую ошибку QG.
 
+## Ссылки и уровни
+
+`message` в JSON — причина без ссылки, `formatted` — видимый текст с суффиксом ` | QG: <help_uri>`. `help_uri` совпадает с канонической ссылкой Roslyn на `master`, а совместимое поле `help` закреплено на ревизии сравнения. Для воспроизводимого чтения используй `help`. `QG210W` и `QG210` имеют один якорь `#qg-210`, но это warning и error соответственно. [Каталог](catalog.py) не включает правила в анализ автоматически и не гарантирует доступность URL по сети.
+
+В CI [считыватель .NET 10](../compat/analyzers/Program.cs) получает `SupportedDiagnostics` из сборки тестов после проверки TRX. [Сравнение](../parity/descriptors.py) требует точного совпадения сборки, типа, ID, уровня, `HelpLinkUri` и суффикса `MessageFormat`, а не идентичности причин на разных языках. Это 57 диагностик из семи сборок исходного Fact плюс QG410 и QG619 из Api и Master. [Контроли](../parity/test_descriptors.py) проверяют пропуски и подмены, [тест CLI](test_catalog.py) — конечные сообщения действующих проверок.
+
 ## Структура проекта и идентичность
 
 `python -m analyzers.structure ROOT [--json]` работает без Tree-sitter. Для **QG-618** в `ROOT/src` нужен единый префикс проекта и восемь слоёв `Api`, `Application`, `Domain`, `DomainServices`, `InternalContracts`, `Storage`, `Domain.Tests`, `IntegrationTests`. Для каждого нужен собственный `BUILD.bazel` или `BUILD` и хотя бы один `.rt` внутри. Дополнительные слои того же контекста разрешены. Пустая папка, файл `.rt` прямо под `src`, другой контекст и ссылки в дереве не подменяют проект. Проверка не исполняет BUILD и не подтверждает, что `.rt` входит в цель. При ошибке доступа — код 2, при нарушениях — 1. В JSON `projects` и `diagnostics` с путями относительно ROOT. [Контрпримеры](test_structure.py).
+
+Для **QG-001/107** передай [проверке зависимостей](dependencies.py) тот же `ROOT` и свежую полную выгрузку `bazel query` из корня модуля, как выше. Используй доверенный checkout: Python читает JSONL, **сам Bazel загружает BUILD**. Не продолжай при ошибке query и не используй `--keep_going`. Один проект соответствует одному пакету. Проверяются `_library`/`_binary` закреплённого Rattle, `deps` и ссылки на сгенерированные `shims`. Вспомогательные цели и `NAME.tests` исключены по структуре макроса; одно лишь `testonly=True` продуктовую цель не исключает. Сломанная пара целей, неизвестный пакет, пропущенная локальная ссылка или отсутствие ожидаемого атрибута — код 2, а не нарушение архитектуры.
+
+* Domain: только Rattle core/std и `dtf_seedworks`. DomainServices: дополнительно `dtf_eventbus` и продуктовые цели своих Domain/InternalContracts. Для зависимостей платформы ожидаются локальные метки или `@digitfactory`/`@@digitfactory+`, для стандартной библиотеки — `@rattle`/`@@rattle+` и точные пути. [Runner .NET](https://github.com/Ekstrem/DigiTFactory.Libraries/blob/86813b39ba50c00189b926cfbf6f0d57c764bc05/Analyzers.Runner/Program.cs#L125-L167) для DomainServices запрещает только Api, Application и Storage. Здесь действует разрешительный список, как в таблице, с явными исключениями для портов платформы.
+* `query` объединяет ветви `select`, не показывает транзитивный граф и реально выбранную конфигурацию. Проверка не раскрывает alias, не доказывает происхождение метки или файла JSONL и не обнаружит удаление из выгрузки целой пары целей без входящих ссылок, если пакет не пуст. [Отдельный прогон Journal](test_dependencies.py) сверяет точные три и шесть прямых зависимостей, затем подменяет четыре ребра и удаляет цель или атрибут в памяти. Это не шесть компиляций изменённых проектов.
+
+Для **QG-617** используй `python parity/runtime.py .tools/runtime.zip` из чистого checkout, затем `python -m analyzers.package .tools/runtime.zip [другой.zip ...]`. Сборщик берёт только отслеживаемые файлы семи библиотек из HEAD, конфигурацию Bazel и лицензию, не перезаписывает существующий файл. Проверка читает список записей без распаковки, отклоняет компонент `analyzers` в пути независимо от регистра, вложенности и разделителей, а ссылки и неоднозначные пути считает ошибками входа. Это не аудит содержимого, не проверка подписи и не разрешение на распаковку недоверенных данных. CI применяет также исходный скрипт .NET к этому ZIP и собирает модуль отдельно. [Контрпримеры](../parity/test_package.py).
 
 `--suite identity` проверяет исходный текст, а не модель типов компилятора. Как и в `crosscutting`, файл с начальным заголовком `// <auto-generated />` исключён.
 

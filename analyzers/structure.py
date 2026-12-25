@@ -7,9 +7,9 @@ import stat
 import sys
 from pathlib import Path
 
+from .catalog import diagnostic
 
-HELP = ('https://github.com/Ekstrem/DigiTFactory.Libraries/blob/'
-        '86813b39ba50c00189b926cfbf6f0d57c764bc05/Docs/qg/07-crosscutting.md#qg-618')
+
 REQUIRED = ('Api', 'Application', 'Domain', 'DomainServices', 'InternalContracts',
             'Storage', 'Domain.Tests', 'IntegrationTests')
 
@@ -58,8 +58,7 @@ def analyze(root: Path) -> dict:
     report = {'root': root.as_posix(), 'projects': [], 'diagnostics': diagnostics}
 
     def reject(path, rule, message):
-        diagnostics.append({'path': path.relative_to(root).as_posix(), 'id': 'QG618', 'severity': 'error',
-                            'rule': rule, 'message': message, 'help': HELP})
+        diagnostics.append(diagnostic('QG618', message, path=path.relative_to(root).as_posix(), rule=rule))
 
     try:
         info = src.lstat()
@@ -117,7 +116,7 @@ def main(argv=None):
     elif report['diagnostics']:
         for item in report['diagnostics']:
             print(f'{args.root / item["path"]}: {item["severity"]} {item["id"]}: '
-                  f'{item["rule"]}: {item["message"]} ({item["help"]})')
+                  f'{item["rule"]}: {item["formatted"]} ({item["help"]})')
     else:
         print(f'{args.root}: QG618 passed ({len(report["projects"])} Rattle projects)')
     return int(bool(report['diagnostics']))

@@ -76,7 +76,7 @@ def main(argv=None):
                     print(f'{path}:{row["line"]}:{row["column"]}: {group}: {row["name"]}')
             for item in result['diagnostics']:
                 print(f'{path}:{item["line"]}:{item["column"]}: {item["severity"]} {item["id"]}: '
-                      f'{item["rule"]}: {item["message"]} ({item["help"]})')
+                      f'{item["rule"]}: {item["formatted"]} ({item["help"]})')
             for gap in result['gaps']:
                 print(f'{path}:{gap["line"]}:{gap["column"]}: incomplete: {gap["reason"]}', file=sys.stderr)
     if args.require_operations and not any(r['operations'] for r in report.values()):

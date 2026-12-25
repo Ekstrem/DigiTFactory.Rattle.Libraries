@@ -3,12 +3,11 @@
 import re
 
 from . import materialization
+from .catalog import diagnostic
 from .syntax import (COMMENTS, bare, binding, children, field, module, parents,
                      path, position, qualified, text, walk)
 
 
-HELP = ('https://github.com/Ekstrem/DigiTFactory.Libraries/blob/'
-        '86813b39ba50c00189b926cfbf6f0d57c764bc05/Docs/qg/07-crosscutting.md#qg-')
 METADATA = {'AbstractAggregateFactory', 'DynamicAggregateRoot', 'DynamicAnemicModel',
             'DynamicValueObject', 'DynamicBoundedContextScope', 'DynamicCollectionValueObject',
             'MetadataBusinessOperation', 'ModelMerger'}
@@ -29,8 +28,7 @@ def generated(source):
 
 
 def error(gate, at, rule, message):
-    return {**position(at), 'id': 'QG' + gate, 'severity': 'error', 'rule': rule,
-            'message': message, 'help': HELP + gate}
+    return diagnostic('QG' + gate, message, rule=rule, **position(at))
 
 
 def top_level(node):

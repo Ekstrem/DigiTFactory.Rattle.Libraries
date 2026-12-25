@@ -1,11 +1,10 @@
 """Direct operation returns, typed stages, result construction and notifier scope."""
 
+from .catalog import diagnostic
 from .syntax import (SCOPES, bare, binding, children, field, follow, local, mutable,
                      parents, path, position, qualified, text, walk)
 
 
-HELP = ('https://github.com/Ekstrem/DigiTFactory.Libraries/blob/'
-        '86813b39ba50c00189b926cfbf6f0d57c764bc05/Docs/qg/')
 RESULT = 'dtf_seedworks::AggregateResult'
 NOTIFIER = 'dtf_seedworks::ResultNotifier'
 FLAT = 'dtf_seedworks::commit'
@@ -199,18 +198,16 @@ def notifier_diagnostics(source):
         name = qualified(item)
         interfaces = implemented.get(name, set())
         if NOTIFIER not in interfaces or not any(i.endswith('Aggregate') for i in interfaces):
-            yield {**position(field(item, 'name')), 'id': 'QG103', 'severity': 'error', 'operation': name,
-                   'rule': 'Notifier', 'message': 'Notifier must implement *Aggregate and dtf_seedworks::ResultNotifier',
-                   'help': HELP + '02-domainservices.md#qg-103'}
+            yield diagnostic('QG103', 'Notifier must implement *Aggregate and dtf_seedworks::ResultNotifier',
+                             operation=name, rule='Notifier', **position(field(item, 'name')))
 
 
 def diagnostics(source, domain_project, hidden):
     implemented = traits(source)
 
     def problem(code, node, op, reason):
-        return {**position(node), 'id': 'QG' + code, 'severity': 'error', 'operation': op, 'stage': 'result',
-                'rule': 'AggregateOperation' if code == '017' else 'AggregateResult', 'message': op + ': ' + reason,
-                'help': HELP + '01-domain.md#qg-' + code}
+        return diagnostic('QG' + code, op + ': ' + reason, operation=op, stage='result',
+                          rule='AggregateOperation' if code == '017' else 'AggregateResult', **position(node))
 
     for node in walk(source.tree.root_node):
         if node.type == 'impl_item' and result_type(source, field(node, 'trait')):

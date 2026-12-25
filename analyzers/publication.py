@@ -1,13 +1,12 @@
 """QG-112: trace a forced AggregateResult::event() to a known producer in one file."""
 
+from .catalog import diagnostic
 from .construction import STAGED, TERMINALS, direct_root, root_kind
 from .syntax import constraints, local
 from .syntax import (SCOPES, Source, bare, binding, children, field, follow, mutable,
                      parents, path, position, qualified, text)
 
 
-HELP = ('https://github.com/Ekstrem/DigiTFactory.Libraries/blob/'
-        '86813b39ba50c00189b926cfbf6f0d57c764bc05/Docs/qg/02-domainservices.md#qg-112')
 RESULT = 'dtf_seedworks::AggregateResult'
 PRODUCER = 'dtf_seedworks::EventBusProducer'
 MEMORY = 'dtf_eventbus::InMemoryBus'
@@ -161,7 +160,6 @@ def diagnostics(source: Source):
         if len(args) != arity or _origin(source, args[-1]) != 'forced':
             continue
         owner = next((p for p in parents(call) if p.type == 'function_item'), None)
-        yield {**position(args[-1]), 'id': 'QG112', 'severity': 'error', 'help': HELP,
-               'operation': qualified(owner) if owner is not None else '<module>', 'rule': method,
-               'message': 'Do not force AggregateResult::event() for publication; '
-                          'match Some(event) and publish only that event.'}
+        yield diagnostic('QG112', 'Do not force AggregateResult::event() for publication; '
+                         'match Some(event) and publish only that event.', rule=method,
+                         operation=qualified(owner) if owner is not None else '<module>', **position(args[-1]))

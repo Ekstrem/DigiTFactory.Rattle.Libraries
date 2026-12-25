@@ -1,12 +1,10 @@
 """QG-017/023/024/025 for flat and staged SeedWorks operations in one file."""
 
-from . import construction
+from . import catalog, construction
 from .syntax import (Source, bare, binding, children, field, follow, mutable, parents,
                      path, position, qualified, text, walk)
 
 
-HELP = ('https://github.com/Ekstrem/DigiTFactory.Libraries/blob/'
-        '86813b39ba50c00189b926cfbf6f0d57c764bc05/Docs/qg/01-domain.md#qg-')
 INFRASTRUCTURE = (
     'std::fs', 'std::io', 'std::net', 'std::process', 'std::env', 'std::thread',
     'std::sync', 'std::cell', 'core::cell', 'core::sync', 'std::time::SystemTime', 'std::time::Instant',
@@ -104,8 +102,7 @@ def matrix(row):
 
 
 def diagnostic(number, node, operation, rule, stage, message):
-    return {**position(node), 'id': f'QG{number}', 'severity': 'error', 'operation': operation,
-            'rule': rule, 'stage': stage, 'message': message, 'help': HELP + number}
+    return catalog.diagnostic('QG' + number, message, operation=operation, rule=rule, stage=stage, **position(node))
 
 
 def analyze(data):

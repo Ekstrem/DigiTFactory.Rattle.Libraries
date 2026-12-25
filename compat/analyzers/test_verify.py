@@ -148,14 +148,18 @@ class AnalyzerControls(unittest.TestCase):
                 output.write_bytes(ET.tostring(trx(verify.TESTS if mode == 'good' else verify.TESTS[:-1])))
 
         for mode in ('good', 'absent', 'partial'):
-            with patch.object(verify.subprocess, 'check_output', return_value=verify.REVISION + '\n'), \
+            with patch.object(verify, 'verify_descriptors') as metadata, \
+                    patch.object(verify.subprocess, 'check_output', return_value=verify.REVISION + '\n'), \
                     patch.object(verify.subprocess, 'run', side_effect=execute), patch('builtins.print') as marker:
                 if mode == 'good':
                     verify.main(Path('source-dotnet'))
+                    metadata.assert_called_once()
+                    self.assertEqual(metadata.call_args.args[1], Path('source-dotnet/Examples/Analyzers.Tests/bin/Release/net10.0'))
                     marker.assert_called_once()
                 else:
                     with self.assertRaises((ValueError, FileNotFoundError)):
                         verify.main(Path('source-dotnet'))
+                    metadata.assert_not_called()
                     marker.assert_not_called()
 
 

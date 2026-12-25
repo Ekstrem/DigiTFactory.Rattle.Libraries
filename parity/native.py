@@ -6,6 +6,8 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))  # Scripts under parity/ also run directly with python -S.
+from analyzers.catalog import diagnostic
 
 
 def native_tests():
@@ -36,7 +38,8 @@ def check_log(text, expected):
         r'(?m)^\s*ok[ \t]+dtf_(\w+)::tests::(\w+)\s*$', text)}
     missing = set(expected) - passed
     if not expected or missing:
-        raise ValueError(f'QG-604: no successful native result for {sorted(missing)}')
+        error = diagnostic('QG604', f'no successful native result for {sorted(missing)}')
+        raise ValueError('QG-604: ' + error['formatted'])
     # Same threshold and severity as TestNamingAnalyzer. Inspect executed tests only.
     return sorted(name for name in passed if name.split('::')[-1].count('_') < 2)
 
@@ -45,5 +48,6 @@ if __name__ == '__main__':
     tests = native_tests()
     warnings = check_log(Path(sys.argv[1]).read_text(encoding='utf-8'), tests)
     for name in warnings:
-        print(f'::warning title=QG-701::{name}: expected at least two underscores')
+        item = diagnostic('QG701', f'{name}: expected at least two underscores')
+        print(f'::{item["severity"]} title=QG-701::{item["formatted"]}')
     print(f'QG-604: {len(tests)} native tests accounted for; QG-701: {len(warnings)} naming warnings')

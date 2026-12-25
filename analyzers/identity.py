@@ -4,14 +4,13 @@ import re
 from collections import defaultdict
 from pathlib import Path
 
+from .catalog import diagnostic
 from .structure import project_name
 from .syntax import children, field, path, position, qualified, walk
 
 
 CONTEXT = 'dtf_seedworks::BoundedContext'
 API = 'dtf_crosscutting::routing::ApiController'
-DOCS = ('https://github.com/Ekstrem/DigiTFactory.Libraries/blob/'
-        '86813b39ba50c00189b926cfbf6f0d57c764bc05/Docs/qg/')
 
 
 def hints(filename, project):
@@ -74,10 +73,9 @@ def inspect(source, filename, project, report):
             continue
         if (name != 'I' + expected or (folder and folder.casefold() != expected.casefold()) or
                 (derived and derived.split('.')[0].casefold() != expected.casefold())):
-            report['diagnostics'].append({**position(at), 'id': 'QG619', 'severity': 'error', 'rule': name,
-                'message': f"Context '{name}' does not match '{expected}': project={service}, "
-                           f"src={derived}, BC={folder}; expected I{expected} in BC-{expected}",
-                'help': DOCS + '07-crosscutting.md#qg-619'})
+            report['diagnostics'].append(diagnostic('QG619',
+                f"Context '{name}' does not match '{expected}': project={service}, "
+                f"src={derived}, BC={folder}; expected I{expected} in BC-{expected}", rule=name, **position(at)))
 
     declarations = {qualified(n): field(n, 'name') for n in nodes
                     if n.type in ('struct_item', 'enum_item', 'union_item')}
@@ -114,9 +112,9 @@ def inspect(source, filename, project, report):
         if (name in ('CommandController', 'QueryController', 'Program') or name.startswith('Internal')
                 or name.endswith(('Application', 'Extensions'))):
             continue
-        report['diagnostics'].append({**position(at), 'id': 'QG410', 'severity': 'error', 'rule': name,
-            'message': f"API controller '{name}': expected CommandController, QueryController or Internal*",
-            'help': DOCS + '05-api.md#qg-410'})
+        report['diagnostics'].append(diagnostic('QG410',
+            f"API controller '{name}': expected CommandController, QueryController or Internal*",
+            rule=name, **position(at)))
 
 
 def require_context(reports):
@@ -124,12 +122,11 @@ def require_context(reports):
     first = next(iter(reports.values()))
     markers = [m['name'] for r in reports.values() for m in r.get('contexts', ())]
     if len(markers) != 1:
-        first['diagnostics'].append({'id': 'QG002', 'severity': 'error', 'line': 1, 'column': 1,
-            'rule': 'BoundedContext', 'message': f'Expected exactly one IContext marker, found {len(markers)}',
-            'help': DOCS + '01-domain.md#qg-002'})
+        first['diagnostics'].append(diagnostic('QG002', f'Expected exactly one IContext marker, found {len(markers)}',
+                                               line=1, column=1, rule='BoundedContext'))
     descriptions = [d for r in reports.values() for d in r.get('descriptions', ())]
     if not descriptions or (len(markers) == 1 and not any(markers[0] in d['traits'] for d in descriptions)):
-        first['diagnostics'].append({'id': 'QG003', 'severity': 'error', 'line': 1, 'column': 1,
-            'rule': 'description', 'message': 'Expected BoundedContext::description and the marker impl on the same type and file',
-            'help': DOCS + '01-domain.md#qg-003'})
+        first['diagnostics'].append(diagnostic('QG003',
+            'Expected BoundedContext::description and the marker impl on the same type and file',
+            line=1, column=1, rule='description'))
     first['diagnostics'].sort(key=lambda d: (d['line'], d['column'], d['id']))

@@ -8,7 +8,8 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
-from .crosscutting import HELP, NAMED, generated
+from .catalog import diagnostic
+from .crosscutting import NAMED, generated
 from .structure import _linked, project_name
 from .syntax import Source, bare, binding, field, join, parents, path, text, walk
 
@@ -157,8 +158,7 @@ def analyze(root: Path, project=None) -> dict:
         raise ValueError('Empty .rt sources in the test project')
 
     def missing(gate, message):
-        diagnostics.append({'id': 'QG' + gate, 'severity': 'error', 'message': f'{project}: {message}',
-                            'help': HELP + gate})
+        diagnostics.append(diagnostic('QG' + gate, f'{project}: {message}'))
 
     if not report['api']:
         missing('706', 'Add a self-hosted API suite using dtf_testing::WebApplicationFactory')
@@ -188,7 +188,7 @@ def main(argv=None):
         print(f'{project}: QG706/QG707 syntax checks passed')
     else:
         for item in report['diagnostics']:
-            print(f'error {item["id"]}: {item["message"]} ({item["help"]})')
+            print(f'{item["severity"]} {item["id"]}: {item["formatted"]} ({item["help"]})')
     if args.require_owner and not report['owner']:
         print(f'{project}: expected BC-X/src/X.IntegrationTests (--require-owner)', file=sys.stderr)
         return 2
