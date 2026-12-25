@@ -213,7 +213,16 @@ class Graph:
                     if symbol.rpartition('::')[2] in names:
                         yield symbol, True
                 continue
-            if node.type in ('async_block', 'closure_expression'):
+            if node.type == 'closure_expression':
+                # Only SeedWorks' two immediate FnOnce calls are transparent. No
+                # general closure inference, nested deferred body or alias trust.
+                args = node.parent
+                target = field(args.parent, 'function') if args.type == 'arguments' else None
+                if not (text(target) in ('::dtf_seedworks::handle_command', '::dtf_seedworks::handle_query')
+                        and len(children(args)) == 2 and children(args)[1] == node
+                        and not any(c.type == 'async' for c in node.children)):
+                    uncertain = True
+            elif node.type == 'async_block':
                 uncertain = True
             if node.type == 'let_declaration':
                 # The new binding is not itself a reference to the imported function.

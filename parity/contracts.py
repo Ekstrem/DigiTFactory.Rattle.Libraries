@@ -20,6 +20,10 @@ def unavailable(owner, method):
     return rf'(?=.*\b{owner}\b)(?=.*\b{method}\b).*(?:no method|not found|no .*member|no .*method|unknown method)'
 
 
+def missing_trait(client, trait):
+    return rf"^`{client}` doesn't implement `{trait}`$"
+
+
 REJECT = {
     'mutate_model': ('011', r'^`&mut Model<Scalar>` has no visible field `values`$'),
     'validator_as_assertion': ('016', r"^`CommandOnly` doesn't implement `BusinessOperationAssertion<Scalar>`$"),
@@ -42,6 +46,14 @@ REJECT = {
     'unchecked_durable': ('112', EVENT),
     'rejected_publish': ('112', r'expected .*DomainEvent.*, found .*\[String\]'),
     'manual_event': ('112', MANUAL), 'manual_local': ('112', MANUAL),
+    'command_without_request': ('201', missing_trait('SaveCommand', 'Request')),
+    'query_without_request': ('201', missing_trait('FindQuery', 'Request')),
+    'request_without_command_role': ('201', missing_trait('PlainCommand', 'CommandRequest')),
+    'request_without_query_role': ('201', missing_trait('PlainQuery', 'QueryRequest')),
+    'query_as_command': ('201', missing_trait('FindQuery', 'CommandRequest')),
+    'command_as_query': ('201', missing_trait('SaveCommand', 'QueryRequest')),
+    'wrong_command_response': ('201', r'^expected `i32`, found `bool`$'),
+    'wrong_query_response': ('201', r'^expected `bool`, found `i32`$'),
     'raw_changes': ('311', r'expected .*Json.*, found .*(?:BTreeMap|Values)'),
 }
 ACCEPT = {
@@ -52,7 +64,9 @@ ACCEPT = {
     'captured_input': ('017',), 'other_constructor': ('023',),
     'warning_validator': ('018',),
     'register_observer': ('105',),
-    'typed_publish': ('112',), 'checked_publish': ('112',), 'typed_storage': ('311',),
+    'typed_publish': ('112',), 'checked_publish': ('112',),
+    'typed_command': ('201',), 'typed_query': ('201',),
+    'typed_storage': ('311',),
 }
 
 

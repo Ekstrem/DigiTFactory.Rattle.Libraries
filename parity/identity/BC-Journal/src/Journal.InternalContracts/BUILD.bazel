@@ -3,7 +3,15 @@ load("@rattle//bazel:rules.bzl", "rattle_library")
 rattle_library(
     name = "journal_contracts",
     root = "Record.rt",
-    srcs = ["Record.rt"],
+    srcs = [
+        "AmountDeltaEvent.rt",
+        "Find.rt",
+        "Found.rt",
+        "JournalContext.rt",
+        "Record.rt",
+        "RecordReadModel.rt",
+        "Recorded.rt",
+    ],
     deps = ["@rattle//library/std", "//seedworks:dtf_seedworks"],
     testonly = True,
     visibility = ["//visibility:public"],

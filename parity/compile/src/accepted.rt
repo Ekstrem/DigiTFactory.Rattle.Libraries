@@ -99,3 +99,25 @@ pub fn register_observer(queue: &CommandQueue<Scalar, ()>, repo: &mut dyn ModelR
 {
     let _provider = AggregateProvider::new(queue, repo, listener);
 }
+
+use dtf_seedworks::{CommandRequest, QueryRequest, Request, handle_command, handle_query};
+
+struct SaveCommand(i32);
+impl Request for SaveCommand { type Response = i32; }
+impl CommandRequest for SaveCommand {}
+
+pub fn typed_command(amount: i32, rejection: String) -> Result<i32, String> {
+    handle_command(SaveCommand(amount), move |input| {
+        if input.0 > 0 { Ok(input.0) } else { Err(rejection) }
+    })
+}
+
+struct FindQuery(String);
+impl Request for FindQuery { type Response = bool; }
+impl QueryRequest for FindQuery {}
+
+fn find(input: FindQuery) -> Result<bool, ()> { Ok(!input.0.is_empty()) }
+
+pub fn typed_query(key: String) -> Result<bool, ()> {
+    handle_query(FindQuery(key), find)
+}

@@ -1,0 +1,17 @@
+use dtf_seedworks::{HasVersion, ReadModel, Row, VersionedReadModel};
+use super::JournalContext::JournalContext;
+
+/// The public selection of the view. Row.id is its lookup key, not a response column.
+pub struct RecordReadModel { pub amount: i32, pub version: i64 }
+
+impl ReadModel<JournalContext> for RecordReadModel {}
+impl HasVersion<i64> for RecordReadModel {
+    fn version(&self) -> i64 { self.version }
+}
+impl VersionedReadModel<JournalContext> for RecordReadModel {}
+
+impl From<Row<i32>> for RecordReadModel {
+    fn from(row: Row<i32>) -> Self {
+        Self { amount: row.data, version: row.version }
+    }
+}

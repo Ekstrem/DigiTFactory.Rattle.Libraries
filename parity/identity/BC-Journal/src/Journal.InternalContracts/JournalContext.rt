@@ -1,0 +1,7 @@
+use dtf_seedworks::{BoundedContext, Context};
+
+pub struct JournalContext;
+
+impl BoundedContext for JournalContext {
+    fn description() -> Context { Context { name: "Journal", microservice_version: 1 } }
+}

@@ -5,7 +5,7 @@ use dtf_crosscutting::routing::{MatchError, RouteError, Routes};
 use dtf_eventbus::{CommandQueue, DeliveryError};
 use dtf_seedworks::{AggregateResult, Cancellation, Command, Guid, ModelRepository, Outcome, ReadRepository, StoreError};
 use dtf_serialization::{guid, json::{self, Json}};
-use journal_contracts::Record;
+use journal_contracts::{Find::Find, Found::Found, Record, RecordReadModel::RecordReadModel, Recorded::Recorded};
 use journal_domain::Field;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -56,6 +56,7 @@ where W: ModelRepository<Field, E>, R: ReadRepository<i32, E>, E: Send + 'static
             MatchError::Ambiguous => 500,
         })?;
         let (subject, grant) = authorization.and_then(self.authenticate).ok_or(401u16)?;
+        if subject.trim().is_empty() { return Err(401); }
         let operation = target.route.operation_id;
         if grant != operation { return Err(403); }
         let id = target.parameter("id").and_then(guid::parse).ok_or(400u16)?;
@@ -76,21 +77,27 @@ where W: ModelRepository<Field, E>, R: ReadRepository<i32, E>, E: Send + 'static
                 let command = Command { name: operation.to_string(), subject: subject.to_string(),
                     correlation_token, version };
                 let input = Record { id, expected, amount };
-                match Write.post(self.queue, self.store, self.listener, input, command, &ct) {
-                    Ok(receipt) if receipt.result.outcome() == Outcome::Exception => Err(400),
-                    Ok(_) => Ok(format!("{{\"version\":{}}}", version)),
-                    Err(DeliveryError::Load(StoreError::Conflict)) => Err(409),
-                    Err(DeliveryError::Durable(error)) if (self.conflict)(&error) => Err(409),
-                    Err(_) => Err(500),
-                }
+                let reply = ::dtf_seedworks::handle_command(input, |input| {
+                    match Write.post(self.queue, self.store, self.listener, input, command, &ct) {
+                        Ok(receipt) if receipt.result.outcome() == Outcome::Exception => Err(400u16),
+                        Ok(receipt) => Ok(Recorded { version: receipt.result.candidate().key().version }),
+                        Err(DeliveryError::Load(StoreError::Conflict)) => Err(409),
+                        Err(DeliveryError::Durable(error)) if (self.conflict)(&error) => Err(409),
+                        Err(_) => Err(500),
+                    }
+                })?;
+                Ok(format!("{{\"version\":{}}}", reply.version))
             }
             "Find" => {
                 if fields.len() != 1 { return Err(400); }
                 let minimum = number(&fields, "minimum")?.parse::<i32>().map_err(|_| 400u16)?;
-                let mut reader = self.view.lock().map_err(|_| 500u16)?;
-                let row = Read.post(&mut *reader, id, Search { minimum }, &ct)
-                    .map_err(|_| 500u16)?.ok_or(404u16)?;
-                Ok(format!("{{\"amount\":{},\"version\":{}}}", row.data, row.version))
+                let reply = ::dtf_seedworks::handle_query(Find { id, minimum }, |input| {
+                    let mut reader = self.view.lock().map_err(|_| 500u16)?;
+                    let row = Read.post(&mut *reader, input.id, Search { minimum: input.minimum }, &ct)
+                        .map_err(|_| 500u16)?.ok_or(404u16)?;
+                    Ok::<Found, u16>(Found::from(RecordReadModel::from(row)))
+                })?;
+                Ok(format!("{{\"amount\":{},\"version\":{}}}", reply.amount, reply.version))
             }
             _ => Err(500),
         }

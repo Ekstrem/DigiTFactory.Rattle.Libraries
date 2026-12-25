@@ -1,0 +1,7 @@
+use dtf_seedworks::{Guid, QueryRequest, Request};
+use super::Found::Found;
+
+pub struct Find { pub id: Guid, pub minimum: i32 }
+
+impl Request for Find { type Response = Found; }
+impl QueryRequest for Find {}

@@ -1,0 +1,9 @@
+use super::RecordReadModel::RecordReadModel;
+
+pub struct Found { pub amount: i32, pub version: i64 }
+
+impl From<RecordReadModel> for Found {
+    fn from(row: RecordReadModel) -> Self {
+        Self { amount: row.amount, version: row.version }
+    }
+}

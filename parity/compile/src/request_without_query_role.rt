@@ -1,0 +1,9 @@
+#![dialect(Rust)]
+use dtf_seedworks::{Request, handle_query};
+
+struct PlainQuery;
+impl Request for PlainQuery { type Response = bool; }
+
+pub fn find() -> Result<bool, ()> {
+    handle_query(PlainQuery, |_| Ok(true)) // reject
+}

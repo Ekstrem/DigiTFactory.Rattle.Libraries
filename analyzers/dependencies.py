@@ -1,8 +1,12 @@
-"""Check direct product dependencies (QG-001/107) in a Bazel 9 streamed_jsonproto dump.
+"""Check direct product dependencies (QG-001/107/502) in a Bazel 9 streamed_jsonproto dump.
 
 From the Bazel module root, using a fresh dump from a successful query:
     bazel query --output=streamed_jsonproto '//parity/identity/BC-Journal/src/...' > query.jsonl
     python -m analyzers.dependencies parity/identity/BC-Journal query.jsonl --json
+
+Domain (QG001) and InternalContracts (QG502) allow only Rattle core/std and
+SeedWorks. DomainServices (QG107) also allows EventBus and product targets
+of this service's Domain and InternalContracts.
 
 Keep the default attributes and flattened selects (union of all possible deps).
 One package per QG-618 project, under MODULE.bazel. The checker never loads
@@ -22,11 +26,11 @@ from .catalog import diagnostic
 
 RATTLE = ('@rattle', '@@rattle+')
 PLATFORM = ('', '@digitfactory', '@@digitfactory+')
-DOMAIN = ({repo + '//library/' + lib + ':' + lib for repo in RATTLE for lib in ('core', 'std')}
-          | {repo + '//seedworks:dtf_seedworks' for repo in PLATFORM})
-SERVICES = DOMAIN | {repo + '//eventbus:dtf_eventbus' for repo in PLATFORM}
+RUNTIME = {repo + '//library/' + lib + ':' + lib for repo in RATTLE for lib in ('core', 'std')}
+MINIMAL = RUNTIME | {repo + '//seedworks:dtf_seedworks' for repo in PLATFORM}
+SERVICES = MINIMAL | {repo + '//eventbus:dtf_eventbus' for repo in PLATFORM}
 HARNESSES = {repo + '//bazel/harness:' + source for repo in RATTLE for source in ('plain.rt', 'with_io.rt')}
-GATES = {'Domain': 'QG001', 'DomainServices': 'QG107'}
+GATES = {'Domain': 'QG001', 'DomainServices': 'QG107', 'InternalContracts': 'QG502'}
 
 
 def _packages(root):
@@ -69,6 +73,12 @@ def _attribute(attrs, name, kind):
     attr = attrs.get(name, {})
     if attr.get('type') != kind or 'selectorList' in attr:
         raise ValueError(f'Expected a flattened {kind} attribute: {name}')
+    # An unexpected value field must not turn a dependency into an empty list
+    # or a generated shim into an absent optional label.
+    if kind in ('LABEL', 'LABEL_LIST'):
+        field = 'stringValue' if kind == 'LABEL' else 'stringListValue'
+        if set(attr) - {'name', 'type', field, 'explicitlySpecified', 'nodep', 'sourceAspectName'}:
+            raise ValueError(f'Invalid {name}.{field}')
     return attr
 
 
@@ -76,14 +86,14 @@ def _deps(attrs):
     deps = _attribute(attrs, 'deps', 'LABEL_LIST')
     # Protobuf omits the repeated field for an empty list, not the attribute itself.
     labels = deps.get('stringListValue', [])
-    if not isinstance(labels, list) or set(deps) - {
-            'name', 'type', 'stringListValue', 'explicitlySpecified', 'nodep', 'sourceAspectName'}:
+    if not isinstance(labels, list):
         raise ValueError('Invalid deps.stringListValue')
     return {_label(label) for label in labels}
 
 
 def _rules(lines, packages, *, roots=None):
-    seen, products, tests = set(), {}, set()
+    seen, products, tests, sources = set(), {}, set(), {}
+    harnesses = {}
     for number, line in enumerate(lines, 1):
         try:
             row = json.loads(line, object_pairs_hook=_unique, parse_constant=_invalid_constant)
@@ -109,6 +119,7 @@ def _rules(lines, packages, *, roots=None):
             attrs = _unique((a['name'], a) for a in attributes)
             deps = _deps(attrs)
             keeps = _attribute(attrs, 'keeps_tests', 'BOOLEAN').get('booleanValue')
+            source = sources[label] = _label(_attribute(attrs, 'root', 'LABEL').get('stringValue'))
             if keeps is True and kind == '_library':
                 tests.add(label)
                 continue
@@ -118,26 +129,36 @@ def _rules(lines, packages, *, roots=None):
             companion = _label(_attribute(attrs, 'with_tests', 'LABEL').get('stringValue'))
             if keeps is not False or companion != label + '.tests':
                 raise ValueError(f'Invalid Rattle crate pair: {label}')
-            source = _label(_attribute(attrs, 'root', 'LABEL').get('stringValue'))
+            # A crate with foreign code also depends on a generated Rust shim.
+            shims = _attribute(attrs, 'shims', 'LABEL') if 'shims' in attrs else {}
+            if 'stringValue' in shims or shims.get('explicitlySpecified'):
+                deps.add(_label(shims.get('stringValue')))
+            products[label] = deps
             if kind == '_binary' and source in HARNESSES:
-                products[label] = None
+                # The macro's harness depends only on core/std and NAME.tests.
+                # A harness root alone cannot exempt another product's edges.
+                tested = deps - RUNTIME
+                if not label.endswith('_harness') or len(tested) != 1:
+                    raise ValueError(f'Invalid Rattle test harness: {label}')
+                harnesses[label] = tested.pop()
                 continue
             if source.partition(':')[0] != package:
                 raise ValueError(f'Expected a package-local root for {label}')
             if roots is not None:
                 roots[label] = source.partition(':')[2]
-            # A crate with foreign code also depends on a generated Rust shim.
-            shims = _attribute(attrs, 'shims', 'LABEL') if 'shims' in attrs else {}
-            if 'stringValue' in shims:
-                deps.add(_label(shims['stringValue']))
-            products[label] = deps
         except (ValueError, RecursionError) as exc:
             raise ValueError(f'Query line {number}: {exc}') from exc
 
     unmatched = tests ^ {label + '.tests' for label in products}
     if unmatched:
         raise ValueError(f'Incomplete Rattle crate pair: {min(unmatched)}')
-    crates = {label: deps for label, deps in products.items() if deps is not None}
+    for label in products:
+        if sources[label] != sources[label + '.tests']:
+            raise ValueError(f'Mismatched Rattle crate roots: {label}')
+    for label, tested in harnesses.items():
+        if not tested.endswith('.tests') or (tested.partition(':')[0] in packages and tested not in tests):
+            raise ValueError(f'Invalid Rattle test harness: {label} -> {tested}')
+    crates = {label: deps for label, deps in products.items() if label not in harnesses}
     missing = packages.keys() - {label.partition(':')[0] for label in crates}
     if missing:
         raise ValueError('Missing Rattle crates for: ' + ', '.join(sorted(missing)))
@@ -153,7 +174,7 @@ def analyze(root: Path, lines) -> dict:
     packages = _packages(root)
     crates = _rules(lines, packages)
     local = {label for label in crates if packages[label.partition(':')[0]] in ('Domain', 'InternalContracts')}
-    allowed = {'Domain': DOMAIN, 'DomainServices': SERVICES | local}
+    allowed = {'Domain': MINIMAL, 'DomainServices': SERVICES | local, 'InternalContracts': MINIMAL}
     targets, diagnostics = {}, []
     for label, deps in sorted(crates.items()):
         package = label.partition(':')[0]
@@ -162,8 +183,8 @@ def analyze(root: Path, lines) -> dict:
             continue
         targets[label] = sorted(deps)
         for dep in sorted(deps - allowed[layer]):
-            reason = ('only Rattle core/std and SeedWorks are allowed' if layer == 'Domain' else
-                      'only local Domain/InternalContracts, Rattle core/std, SeedWorks and EventBus are allowed')
+            reason = ('only local Domain/InternalContracts, Rattle core/std, SeedWorks and EventBus are allowed'
+                      if layer == 'DomainServices' else 'only Rattle core/std and SeedWorks are allowed')
             diagnostics.append(diagnostic(GATES[layer], f'{layer} cannot depend on {dep}: {reason}',
                                           path='src/' + package.rsplit('/', 1)[1], target=label, dependency=dep))
     return {'root': root.as_posix(), 'projects': sorted(p.rsplit('/', 1)[1] for p in packages),
@@ -188,7 +209,7 @@ def main(argv=None):
         for item in report['diagnostics']:
             print(f'{item["target"]}: {item["severity"]} {item["id"]}: {item["formatted"]}')
     else:
-        print(f'{args.root}: QG001/QG107 passed ({len(report["targets"])} product targets)')
+        print(f'{args.root}: {"/".join(GATES.values())} passed ({len(report["targets"])} product targets)')
     return int(bool(report['diagnostics']))
 
 

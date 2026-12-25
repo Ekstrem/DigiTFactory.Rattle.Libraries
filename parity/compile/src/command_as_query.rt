@@ -1,0 +1,10 @@
+#![dialect(Rust)]
+use dtf_seedworks::{CommandRequest, Request, handle_query};
+
+struct SaveCommand;
+impl Request for SaveCommand { type Response = i32; }
+impl CommandRequest for SaveCommand {}
+
+pub fn find() -> Result<i32, ()> {
+    handle_query(SaveCommand, |_| Ok(1)) // reject
+}

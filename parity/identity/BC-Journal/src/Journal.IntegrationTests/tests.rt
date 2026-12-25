@@ -1,12 +1,13 @@
 use dtf_crosscutting::http::Method;
 use dtf_eventbus::{CommandQueue, DeliveryError, Projection};
-use dtf_seedworks::{AggregateResult, Cancellation, Command, DomainEvent, Outcome, Row, StoreError};
+use dtf_seedworks::{AggregateResult, BoundedContext, Cancellation, Command, DomainEvent, Model, Outcome,
+    Row, StoreError, VersionedReadModel};
 use dtf_testing::{FixtureError, Journal, ProjectionCheck};
 use journal_api::{Read, Search, Write, routes};
-use journal_contracts::Record;
+use journal_contracts::{Found::Found, JournalContext::JournalContext, Record, RecordReadModel::RecordReadModel};
 use journal_domain::Field;
 use journal_services::JournalProvider;
-use journal_storage::amounts;
+use journal_storage::{amounts, decode};
 use std::sync::{Arc, Mutex};
 
 fn metadata(version: i64, token: u8) -> Command {
@@ -67,6 +68,29 @@ fn handler_forwards_command_and_returns_the_actual_writer_error() {
     assert_eq!(received.try_recv().unwrap(), (metadata(73, 6), 0));
     assert!(matches!(received.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
     assert_eq!(store.lock().unwrap().len(), 0);
+}
+
+#[test]
+fn query_response_preserves_the_public_columns_of_the_committed_view() {
+    fn version<M: VersionedReadModel<JournalContext>>(model: &M) -> i64 { model.version() }
+    assert_eq!(JournalContext::description(), Field::description());
+    let id = [7; 16];
+    let mut view = amounts();
+    let first = journal_domain::record(&Model::empty(id), metadata(63, 1), 39);
+    let same = journal_domain::record(first.candidate(), metadata(75, 2), 39);
+    let change = first.event().unwrap();
+    let unchanged = same.event().unwrap();
+    assert_eq!(decode(change).unwrap().amount, Some(39));
+    assert_eq!(decode(unchanged).unwrap().amount, None);
+    view.apply(change).unwrap();
+    view.apply(unchanged).unwrap();
+    let row = Read.post(&mut view, id, Search { minimum: 39 }, &Cancellation::new()).unwrap().unwrap();
+    assert_eq!(row.id, id);
+    let selection = RecordReadModel::from(row);
+    assert_eq!(version(&selection), 75);
+    let reply = Found::from(selection);
+    assert_eq!((reply.amount, reply.version), (39, 75));
+    assert_eq!(view.rows().get(&id), Some(&(75, 39)));
 }
 
 #[test]
@@ -149,6 +173,8 @@ impl WebApplication for Host<'_> {
 
 fn authenticate(header: &str) -> Option<(&'static str, &'static str)> {
     match header {
+        "Bearer empty" => Some(("", "Record")),
+        "Bearer spaces" => Some((" \t", "Find")),
         "Bearer writer" => Some(("Anne", "Record")),
         "Bearer reader" => Some(("Robin", "Find")),
         _ => None,
@@ -168,6 +194,33 @@ fn expect_failure(client: &mut WebApplicationFactory<Host<'_>>, method: &str, pa
     let response = client.request(method, path, auth, body).unwrap();
     assert_eq!(response.status, status);
     assert!(response.body.is_empty());
+}
+
+#[test]
+fn http_actor_rejects_empty_identities_and_forged_body_claims_before_clock() {
+    let store = Mutex::new(Journal::<Field>::new());
+    let view = Mutex::new(amounts());
+    let queue = CommandQueue::<Field, FixtureError>::start(1,
+        |_| panic!("write"), |_| panic!("project"), |_, _| panic!("report")).unwrap();
+    {
+        let mut clock = || panic!("metadata");
+        let mut listener = |_: &AggregateResult<Field>| panic!("decision");
+        let mut probe = |_: &Cancellation| panic!("probe");
+        let api = Api::new(&queue, &store, &view, &mut listener, authenticate, &mut clock, |_| false, &mut probe).unwrap();
+        let mut client = WebApplicationFactory::new(Host(api));
+        expect_failure(&mut client, "POST", RECORD, Some("Bearer empty"), NEW, 401);
+        expect_failure(&mut client, "POST", FIND, Some("Bearer spaces"), FILTER, 401);
+        for key in ["subject", "sub", "actor", "ownerId", "clientId", "ClientId", "client_id", "\\u0073ub"] {
+            let forged = format!("{{\"amount\":17,\"expected\":0,\"{}\":\"Mallory\"}}", key);
+            expect_failure(&mut client, "POST", RECORD, Some(WRITE), forged.as_bytes(), 400);
+            expect_failure(&mut client, "POST", RECORD, None, forged.as_bytes(), 401);
+            let substituted = format!("{{\"amount\":17,\"{}\":0}}", key);
+            expect_failure(&mut client, "POST", RECORD, Some(WRITE), substituted.as_bytes(), 400);
+        }
+    }
+    queue.shutdown();
+    assert_eq!(store.lock().unwrap().len(), 0);
+    assert!(view.lock().unwrap().rows().is_empty());
 }
 
 fn reject_bad_requests(client: &mut WebApplicationFactory<Host<'_>>) {

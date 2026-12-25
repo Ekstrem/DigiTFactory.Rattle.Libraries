@@ -10,12 +10,14 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from contracts import inventory as compiler_probes
+import actors
 import adapters
 import aggregates
 import application
 import completion
 import decisions
 import descriptors
+import dto
 import factories
 import field_ports
 import handler_logic
@@ -140,9 +142,14 @@ def report(cases, gates, diagnostics):
     decorators, buses = notifiers.inventory(), adapters.inventory()
     fields, paths = field_ports.inventory(), reachability.inventory()
     handlers, logic, readers = application.inventory(), handler_logic.inventory(), query_ports.inventory()
+    contracts, principals = dto.inventory(), actors.inventory()
+    typed = {key: kind for key, (numbers, kind, _) in probes.items() if '201' in numbers}
+    require(Counter(typed.values()) == {'допуск': 2, 'отказ': 8}
+            and all(partial.get('201', [])[1:].count('compile::' + key) == 1 for key in typed),
+            'Missing request/response compiler controls')
     for group in (shape_probes(), identity.inventory(), suites.inventory(), decisions.inventory(),
                   resilience.inventory(), delivery, types, members, models, results, rules, modules, registration, ports,
-                  decorators, buses, fields, paths, handlers, logic, readers):
+                  decorators, buses, fields, paths, handlers, logic, readers, contracts, principals):
         require(not (clients.keys() & group.keys()), 'Duplicate analyzer clients')
         clients.update(group)
     identity_gates = {}
@@ -195,7 +202,7 @@ def report(cases, gates, diagnostics):
             'Missing or substituted CodeShape analyzer case')
     require(set(mapped) == set(cases), f'Missing or unknown scenarios: {set(mapped) ^ set(cases)}')
     require(set(partial) <= set(gates), 'Unknown QG')
-    require(not set(partial) & {'001', '107', '604', '617', '618', '701'}, 'Cannot replace CI gates with case links')
+    require(not set(partial) & {'001', '107', '502', '604', '617', '618', '701'}, 'Cannot replace CI gates with case links')
     workflow = (ROOT / '.github/workflows/rattle.yml').read_text(encoding='utf-8')
     require(all(s in workflow for s in ('//parity/resilience:resilience_clients', 'analyzers.test_resilience',
             '//parity/completion:completion_clients', 'analyzers.test_completion',
@@ -214,6 +221,11 @@ def report(cases, gates, diagnostics):
             '//parity/application:handler_clients', 'analyzers.test_application',
             '//parity/handler_logic:logic_clients', 'analyzers.test_handler_logic',
             '//parity/query_ports:query_clients', 'analyzers.test_query_ports',
+            '//parity/dto:dto_clients', '//parity/actors:actor_clients', 'analyzers.test_dto', 'analyzers.test_actor',
+            'parity/test_contracts.py', 'parity/contracts.py ../bazel',
+            '-m analyzers.dto "$service/src/Journal.InternalContracts/Record.rt" --command Record=Recorded '
+            '--query Find=Found:RecordReadModel --columns RecordReadModel=amount:i32,version:i64 --event AmountDeltaEvent --deny-warnings',
+            '-m analyzers.actor "$service/src/Journal.Api/Program.rt" --entry Program::dispatch',
             '-m analyzers.reachability "$service" "$RUNNER_TEMP/journal.jsonl" --entry journal_api::Api::handle '
             '--require journal_services::JournalProvider::new --require journal_services::JournalProvider::record '
             '--require journal_services::provider::submit',
@@ -268,16 +280,22 @@ def report(cases, gates, diagnostics):
             ('notifiers', decorators, {'допуск': 5, 'отказ': 12}), ('adapters', buses, {'допуск': 10, 'отказ': 15}),
             ('field_ports', fields, {'допуск': 2, 'отказ': 6}),
             ('application', handlers, {'допуск': 6, 'отказ': 22, 'предупреждение': 1}),
+            ('dto', contracts, {'допуск': 4, 'отказ': 9, 'предупреждение': 12}),
+            ('actors', principals, {'допуск': 4, 'отказ': 12}),
             ('handler_logic', logic, {'допуск': 10, 'отказ': 25}), ('query_ports', readers, {'допуск': 15, 'отказ': 20}),
             ('reachability', paths, {'допуск': 5, 'предупреждение': 7, 'не определено': 2})):
+        suite = 'actor' if package == 'actors' else package
         require(Counter(kind for _, kind, _ in cases_for_gate.values()) == expected
                 and (HERE / package / 'BUILD.bazel').is_file()
-                and (ROOT / 'analyzers' / f'test_{package}.py').is_file(), f'Missing {package} clients or tests')
+                and (ROOT / 'analyzers' / f'test_{suite}.py').is_file(), f'Missing {package} clients or tests')
     for key, (numbers, _, _) in {**registration, **ports, **decorators, **buses, **fields, **paths,
-                                 **handlers, **logic, **readers}.items():
+                                 **handlers, **logic, **readers, **contracts, **principals}.items():
         for number in numbers:
             require(partial.get(number, [])[1:].count('analyze::' + key) == 1, f'Missing QG-{number} witness: {key}')
     for name, numbers in (
+            ('query_response_preserves_the_public_columns_of_the_committed_view', ('205', '501')),
+            ('http_actor_rejects_empty_identities_and_forged_body_claims_before_clock', ('209',)),
+            ('http_record_and_find_enforce_grants_and_preserve_read_only_state', ('201', '205', '206', '209')),
             ('handler_propagates_load_and_admission_cancellation_separately', ('202', '210')),
             ('handler_forwards_command_and_returns_the_actual_writer_error', ('202', '210')),
             ('command_and_query_posts_use_distinct_ports', ('202', '204', '211', '212'))):
@@ -300,6 +318,8 @@ def report(cases, gates, diagnostics):
             and 'journal_integration_tests::http_record_and_find_enforce_grants_and_preserve_read_only_state'
             in partial.get('105', [])[1:], 'Missing provider execution witnesses')
     for number, required in {
+        '201': ['seedworks::command_request_consumes_input_once_and_preserves_a_failed_write',
+                'seedworks::query_request_distinguishes_no_row_from_read_failure'],
         '016': ['compile::typed_rules', 'joint::assertion_as_validator', 'joint::validator_as_assertion'],
         '018': ['compile::typed_rules', 'joint::success_for_typed_failure',
                 'seedworks::typed_command_block_collects_other_command_errors_and_skips_assertions',
@@ -384,6 +404,12 @@ def report(cases, gates, diagnostics):
         'всех десяти анализаторов Application; это не xUnit и не проверка JWT или MediatR. '
         '[JournalProvider](identity/BC-Journal/src/Journal.DomainServices/JournalProvider.rt) освобождает блокировку до '
         'ожидания ответа. CI требует три пути: создание провайдера, обработка команды, делегирование в submit.', '',
+        f'[Контракты](dto): {len(contracts)} примеров для [проверки DTO](../analyzers/dto.py), включая перестановку '
+        'однотипных полей, и [источник actor](actors): ' + str(len(principals)) + ' примеров. '
+        '[SeedWorks](../seedworks/src/request.rt) связывает запрос с единственным типом ответа, а роль проверяется '
+        'при явном вызове обработчика. В Journal тестовый порт аутентификации не проверяет JWT. '
+        '[Выборка](identity/BC-Journal/src/Journal.InternalContracts/RecordReadModel.rt) содержит amount и version, '
+        'а Id служит ключом пути. Проверка не извлекает реальную схему БД.', '',
         f'[Подтверждение записи](completion/__init__.py): основные клиенты QG-110/111/612 — {len(delivery)}. '
         '[18 компиляций Roslyn](../compat/analyzers/CompletionControls.cs) подтверждают: исходный QG110 '
         'ищет вызов GetAggregateAsync по имени и не замечает потери completion. Для QG-111 в исходнике нет '
@@ -469,10 +495,10 @@ def report(cases, gates, diagnostics):
             if number in ('002', '003', '004', '005', '006', '007', '010', '011', '012', '013', '014', '015',
                           '016', '017', '020', '023', '024', '025',
                           '101', '102', '103', '104', '105', '106', '108', '109', '110', '111', '112',
-                          '202', '203', '204', '210', '211', '212', '213', '410', '602', '603',
+                          '201', '202', '203', '204', '205', '206', '209', '210', '211', '212', '213', '410', '501', '602', '603',
                           '609', '610', '611', '612', '613', '614', '615', '616', '619', '706', '707'):
                 kinds = {clients[name.removeprefix('analyze::')][1] for name in names if name.startswith('analyze::')}
-                expected = {'допуск', 'предупреждение' if number in ('108', '110') else 'отказ'}
+                expected = {'допуск', 'предупреждение' if number in ('108', '110', '205', '206', '501') else 'отказ'}
                 if number == '108':
                     expected.add('не определено')
                 if number == '210':
@@ -481,15 +507,17 @@ def report(cases, gates, diagnostics):
                     expected.add('вне области')
                 require(kinds == expected, f'Need analyzer controls {expected}: QG-{number}')
             status = 'Частично: ' + note + '. ' + ', '.join(link(name, number) for name in names)
-        elif number in ('001', '107'):
-            layer = 'Domain' if number == '001' else 'DomainServices'
+        elif number in ('001', '107', '502'):
+            layer = {'001': 'Domain', '107': 'DomainServices', '502': 'InternalContracts'}[number]
             build = f'identity/BC-Journal/src/Journal.{layer}/BUILD.bazel'
             checks = (ROOT / 'analyzers/test_dependencies.py').read_text(encoding='utf-8')
             require((HERE / build).is_file() and (ROOT / 'analyzers/dependencies.py').is_file() and
                     'def check_journal(' in checks and 'def test_forbidden_edges_each_once_even_for_flattened_selects(' in checks
                     and all(command in workflow for command in ('query --output=streamed_jsonproto',
                             '-m analyzers.dependencies ', '-m analyzers.test_dependencies ')), 'Missing dependency controls')
-            note = ('core/std и SeedWorks' if number == '001' else
+            require('def test_contracts_cli_rejects_every_non_minimal_edge_with_exact_help(' in checks,
+                    'Missing InternalContracts graph controls')
+            note = ('core/std и SeedWorks' if number != '107' else
                     'свои Domain и InternalContracts, core/std, SeedWorks и EventBus. В .NET Runner исключает только Api, Application и Storage')
             status = (f'Частично: [прямые зависимости](../analyzers/dependencies.py) [Journal.{layer}]({build}): {note}. '
                       '[Подмены выгрузки](../analyzers/test_dependencies.py). Не проверяет транзитивный граф и происхождение модулей')

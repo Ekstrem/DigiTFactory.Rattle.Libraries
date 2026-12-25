@@ -31,9 +31,33 @@ class CompilerControls(unittest.TestCase):
 
     def test_each_gate_has_both_controls(self):
         controls = inventory()
-        for gate in ('011', '016', '017', '018', '023', '105', '112', '311'):
+        for gate in ('011', '016', '017', '018', '023', '105', '112', '201', '311'):
             self.assertEqual({kind for gates, kind, _ in controls.values() if gate in gates},
                              {'допуск', 'отказ'})
+
+    def test_request_refusals_do_not_substitute_the_type_role_or_response(self):
+        reasons = {
+            'command_without_request': "`SaveCommand` doesn't implement `Request`",
+            'query_without_request': "`FindQuery` doesn't implement `Request`",
+            'request_without_command_role': "`PlainCommand` doesn't implement `CommandRequest`",
+            'request_without_query_role': "`PlainQuery` doesn't implement `QueryRequest`",
+            'query_as_command': "`FindQuery` doesn't implement `CommandRequest`",
+            'command_as_query': "`SaveCommand` doesn't implement `QueryRequest`",
+            'wrong_command_response': 'expected `i32`, found `bool`',
+            'wrong_query_response': 'expected `bool`, found `i32`',
+        }
+        controls = {name: kind for name, (gates, kind, _) in inventory().items() if '201' in gates}
+        self.assertEqual(controls, {'typed_command': 'допуск', 'typed_query': 'допуск',
+                                    **dict.fromkeys(reasons, 'отказ')})
+        self.assertTrue(help_link('201').endswith('/03-application.md#qg-201'))
+        for name, reason in reasons.items():
+            with self.subTest(name=name):
+                at = f' --> parity/compile/src/{name}.rt:{location(name)}:12\n'
+                for other in reasons.values():
+                    log = f'error: {other}\n{at}'
+                    self.assertEqual(correct_failure(name, 1, log), reason == other, other)
+                for bad in (reason.replace('`', ''), 'unexpected ' + reason, reason + ' elsewhere'):
+                    self.assertFalse(correct_failure(name, 1, f'error: {bad}\n{at}'))
 
     def test_missing_listener_requires_a_three_argument_constructor(self):
         name = 'missing_observer'

@@ -1,0 +1,9 @@
+#![dialect(Rust)]
+use dtf_seedworks::{Request, handle_command};
+
+struct PlainCommand;
+impl Request for PlainCommand { type Response = i32; }
+
+pub fn save() -> Result<i32, ()> {
+    handle_command(PlainCommand, |_| Ok(1)) // reject
+}

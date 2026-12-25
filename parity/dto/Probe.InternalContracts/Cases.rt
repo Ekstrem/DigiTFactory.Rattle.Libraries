@@ -1,0 +1,136 @@
+#![dialect(Rust)]
+
+use dtf_seedworks::{BoundedContext, CommandRequest as Write, Context, Guid as Key, QueryRequest,
+    ReadModel, Request as Message, ValueObject};
+
+pub struct ContextId;
+impl BoundedContext for ContextId {
+    fn description() -> Context { Context { name: "Probe", microservice_version: 1 } }
+}
+pub struct Ack { pub revision: i64 }
+
+pub struct Flat { pub id: Key, pub revision: i64, pub value: Option<String> }
+impl Message for Flat { type Response = Ack; }
+impl Write for Flat {}
+
+pub struct Qualified { pub revision: Option<i64>, pub id: dtf_seedworks::Guid }
+impl dtf_seedworks::Request for Qualified { type Response = Ack; }
+impl dtf_seedworks::CommandRequest for Qualified {}
+
+pub struct MissingRequest { pub n: i32 }
+
+pub struct NoRole { pub n: i32 }
+impl Message for NoRole { type Response = Ack; }
+
+pub struct OtherRole { pub n: i32 }
+impl Message for OtherRole { type Response = Ack; }
+impl QueryRequest for OtherRole {}
+
+pub struct BothRoles { pub n: i32 }
+impl Message for BothRoles { type Response = Ack; }
+impl QueryRequest for BothRoles {}
+impl Write for BothRoles {}
+
+pub struct WrongReply { pub n: i32 }
+impl Message for WrongReply { type Response = Option<Ack>; }
+impl Write for WrongReply {}
+
+#[derive(Clone, PartialEq)]
+pub struct AsValue { pub n: i32 }
+impl Message for AsValue { type Response = Ack; }
+impl Write for AsValue {}
+impl ValueObject for AsValue { fn context() -> Context { ContextId::description() } }
+
+pub struct Embedded { pub n: AsValue }
+impl Message for Embedded { type Response = Ack; }
+impl Write for Embedded {}
+
+pub struct OptionalEmbedded { pub n: Option<AsValue> }
+impl Message for OptionalEmbedded { type Response = Ack; }
+impl Write for OptionalEmbedded {}
+
+pub struct Collection { pub n: Vec<i32> }
+impl Message for Collection { type Response = Ack; }
+impl Write for Collection {}
+
+pub struct Tuple(pub i32);
+impl Message for Tuple { type Response = Ack; }
+impl Write for Tuple {}
+
+pub struct FromClient { pub client_id: Key }
+impl Message for FromClient { type Response = Ack; }
+impl Write for FromClient {}
+
+pub struct FromSubject { pub r#subject: String }
+impl Message for FromSubject { type Response = Ack; }
+impl Write for FromSubject {}
+
+pub struct FromOwner { pub owner_id: Option<Key> }
+impl Message for FromOwner { type Response = Ack; }
+impl Write for FromOwner {}
+
+pub struct ChangedEvent { pub revision: i64 }
+pub struct OpaqueEvent;
+pub struct Selection { pub low: i32, pub high: i32 }
+impl ReadModel<ContextId> for Selection {}
+pub struct Unmarked { pub low: i32, pub high: i32 }
+
+pub struct Direct { pub id: Key }
+impl Message for Direct { type Response = Pair; }
+impl QueryRequest for Direct {}
+pub struct Pair { pub high: i32, pub low: i32 }
+impl From<Selection> for Pair {
+    fn from(value: Selection) -> Self { Self { high: value.high, low: value.low } }
+}
+
+pub struct Swapped { pub id: Key }
+impl Message for Swapped { type Response = Reverse; }
+impl QueryRequest for Swapped {}
+pub struct Reverse { pub high: i32, pub low: i32 }
+impl From<Selection> for Reverse {
+    fn from(value: Selection) -> Self { Self { high: value.low, low: value.high } }
+}
+
+pub struct Extra { pub id: Key }
+impl Message for Extra { type Response = Padded; }
+impl QueryRequest for Extra {}
+pub struct Padded { pub high: i32, pub low: i32, pub stale: bool }
+impl From<Selection> for Padded {
+    fn from(value: Selection) -> Self { Self { high: value.high, low: value.low, stale: false } }
+}
+
+pub struct Missing { pub id: Key }
+impl Message for Missing { type Response = Short; }
+impl QueryRequest for Missing {}
+pub struct Short { pub low: i32 }
+impl From<Selection> for Short {
+    fn from(value: Selection) -> Self { Self { low: value.low } }
+}
+
+pub struct Nullable { pub id: Key }
+impl Message for Nullable { type Response = Maybe; }
+impl QueryRequest for Nullable {}
+pub struct Maybe { pub high: i32, pub low: Option<i32> }
+impl From<Selection> for Maybe {
+    fn from(value: Selection) -> Self { Self { high: value.high, low: Some(value.low) } }
+}
+
+pub struct Computed { pub id: Key }
+impl Message for Computed { type Response = Offset; }
+impl QueryRequest for Computed {}
+pub struct Offset { pub high: i32, pub low: i32 }
+impl From<Selection> for Offset {
+    fn from(value: Selection) -> Self { Self { high: value.high + 1, low: value.low } }
+}
+
+pub struct OtherView { pub id: Key }
+impl Message for OtherView { type Response = Limits; }
+impl QueryRequest for OtherView {}
+pub struct Limits { pub high: i32, pub low: i32 }
+impl From<Unmarked> for Limits {
+    fn from(value: Unmarked) -> Self { Self { high: value.high, low: value.low } }
+}
+
+pub struct ActorInQuery { pub actor: String }
+impl Message for ActorInQuery { type Response = Pair; }
+impl QueryRequest for ActorInQuery {}

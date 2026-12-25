@@ -1,6 +1,16 @@
 #![dialect(Rust)]
 
-use dtf_seedworks::Guid;
+use dtf_seedworks::{CommandRequest, Guid, Request};
+
+pub mod AmountDeltaEvent;
+pub mod Find;
+pub mod Found;
+pub mod JournalContext;
+pub mod RecordReadModel;
+pub mod Recorded;
 
 /// Internal command, after binding path and payload. The subject is not request data.
 pub struct Record { pub id: Guid, pub expected: i64, pub amount: i32 }
+
+impl Request for Record { type Response = Recorded::Recorded; }
+impl CommandRequest for Record {}

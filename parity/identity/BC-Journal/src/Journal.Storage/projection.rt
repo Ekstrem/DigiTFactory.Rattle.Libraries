@@ -2,6 +2,7 @@
 
 use dtf_seedworks::DomainEvent;
 use dtf_testing::{FixtureError, View};
+use journal_contracts::AmountDeltaEvent::AmountDeltaEvent;
 use journal_domain::Field;
 
 pub fn amounts() -> View<Field, i32> {
@@ -9,9 +10,15 @@ pub fn amounts() -> View<Field, i32> {
 }
 
 fn project(previous: Option<&i32>, event: &DomainEvent<Field>) -> Result<i32, FixtureError> {
-    match event.changes().get(&"Amount".to_string()) {
-        Some(Some(amount)) => Ok(amount.value()),
-        None => previous.copied().ok_or(FixtureError::InvalidDelta),
-        _ => Err(FixtureError::InvalidDelta),
-    }
+    let delta = decode(event)?;
+    delta.amount.or_else(|| previous.copied()).ok_or(FixtureError::InvalidDelta)
+}
+
+pub fn decode(event: &DomainEvent<Field>) -> Result<AmountDeltaEvent, FixtureError> {
+    let amount = match event.changes().get(&"Amount".to_string()) {
+        Some(Some(value)) => Some(value.value()),
+        None => None,
+        Some(None) => return Err(FixtureError::InvalidDelta),
+    };
+    Ok(AmountDeltaEvent { amount })
 }

@@ -1,0 +1,3 @@
+/// Decoded payload for the projection. None means omitted, never an explicit null.
+/// The DomainEvent envelope already carries stream identity and both versions.
+pub struct AmountDeltaEvent { pub amount: Option<i32> }

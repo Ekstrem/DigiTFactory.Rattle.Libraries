@@ -1,0 +1,2 @@
+/// Durable command acknowledgement, not a projection barrier.
+pub struct Recorded { pub version: i64 }

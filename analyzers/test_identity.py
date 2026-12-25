@@ -81,9 +81,9 @@ class Identity(unittest.TestCase):
         self.assertEqual([i['name'] for i in collect(rows, 'controllers')], ['CommandController', 'QueryController'])
         [marker] = collect(rows, 'contexts')
         self.assertEqual((marker['name'], marker['project'], marker['folder']), ('IJournal', 'Journal.Domain', 'Journal'))
-        [description] = collect(rows, 'descriptions')
-        self.assertEqual(description['name'], 'Amount')
-        self.assertIn('IJournal', description['traits'])
+        # InternalContracts owns its read-model context without a dependency on Domain.
+        self.assertEqual([(item['name'], item['traits']) for item in collect(rows, 'descriptions')],
+                         [('Amount', ['BoundedContext', 'IJournal', 'ValueObject']), ('JournalContext', ['BoundedContext'])])
         [operation] = collect(rows, 'operations')
         self.assertEqual(operation['command'], ['crate::AdvanceValidator::AdvanceValidator'])
         self.assertEqual(operation['state'], ['positive'])

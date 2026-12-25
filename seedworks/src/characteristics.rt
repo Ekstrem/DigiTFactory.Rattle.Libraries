@@ -13,6 +13,10 @@ pub trait CommandSubject {
 pub trait Entity<K>: ValueObject + HasKey<K> {}
 pub trait AggregateRoot: ValueObject {}
 
+/// A context owns its projection schema. No event-store identity is required here.
+pub trait ReadModel<C: crate::BoundedContext> {}
+pub trait VersionedReadModel<C: crate::BoundedContext>: ReadModel<C> + HasVersion<i64> {}
+
 /// A domain-specific wrapper may expose the same immutable view as Model.
 pub trait AnemicModel<K, V: ValueObject>: HasKey<K> + HasVersion<i64> + HasCorrelationToken<Guid> + CommandSubject {
     fn values(&self) -> &Values<V>;

@@ -22,7 +22,6 @@ CONSTRUCTOR = 'journal_services::JournalProvider::new'
 
 def journal_rows():
     rows = _synthetic()
-    _attr(rows, APPLICATION, 'root')['stringValue'] = APPLICATION.partition(':')[0] + ':handlers.rt'
     _attr(rows, API)['stringListValue'].extend([APPLICATION, SERVICES])
     _attr(rows, APPLICATION)['stringListValue'].append(SERVICES)
     return rows
@@ -100,6 +99,10 @@ class Reachability(unittest.TestCase):
 
     def test_macro_callback_closure_and_unknown_receiver_do_not_prove_a_path(self):
         for filename, before, after in (
+                ('Program.rt', '::dtf_seedworks::handle_command(', 'deferred::handle_command('),
+                ('Program.rt', '::dtf_seedworks::handle_command(', 'crate::dtf_seedworks::handle_command('),
+                ('Program.rt', '::handle_command(input, |input| {', '::handle_command(input, |input| || {'),
+                ('Program.rt', '::handle_command(input, |input| {', '::handle_command(input, async |input| {'),
                 ('JournalProvider.rt', 'provider::submit(', 'call!(provider::submit, '),
                 ('JournalProvider.rt', 'provider::submit(', '|| provider::submit('),
                 ('Program.rt', 'Write.post(', 'unknown.post(')):

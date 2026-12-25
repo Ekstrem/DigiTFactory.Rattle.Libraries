@@ -1,6 +1,38 @@
 use crate::{Check, Command, ComplexKey, Context, Model, Outcome, Rules, ValueObject, Values, commit};
 use std::cell::Cell;
 
+#[test]
+fn command_request_consumes_input_once_and_preserves_a_failed_write() {
+    struct Rename(String);
+    impl crate::Request for Rename { type Response = i64; }
+    impl crate::CommandRequest for Rename {}
+    let mut calls = Vec::new();
+    let failure = String::from("conflict");
+    let result = crate::handle_command(Rename(String::from("new")), |input| {
+        calls.push(input.0);
+        Err(failure)
+    });
+    assert_eq!(calls, vec![String::from("new")]);
+    assert_eq!(result, Err(String::from("conflict")));
+    assert_eq!(crate::handle_command(Rename(String::from("next")), |_| Ok::<_, ()>(47)), Ok(47));
+}
+
+#[test]
+fn query_request_distinguishes_no_row_from_read_failure() {
+    struct Lookup(i32);
+    impl crate::Request for Lookup { type Response = Option<String>; }
+    impl crate::QueryRequest for Lookup {}
+    let mut calls = 0;
+    let mut read = |key: Lookup| {
+        calls += 1;
+        match key.0 { 0 => Ok(None), 1 => Ok(Some(String::from("found"))), _ => Err(7) }
+    };
+    assert_eq!(crate::handle_query(Lookup(0), &mut read), Ok(None));
+    assert_eq!(crate::handle_query(Lookup(1), &mut read), Ok(Some(String::from("found"))));
+    assert_eq!(crate::handle_query(Lookup(2), &mut read), Err(7));
+    assert_eq!(calls, 3);
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Field {
     Number(i32),

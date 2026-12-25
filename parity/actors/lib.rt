@@ -1,0 +1,155 @@
+#![dialect(Rust)]
+
+//! Compile-only API controls. Authentication is a port, not a JWT implementation.
+use dtf_seedworks::{Command, Command as Envelope, Guid};
+
+type Authenticate = fn(&str) -> Option<(&'static str, &'static str)>;
+
+pub struct Api {
+    authenticate: Authenticate,
+    other: Authenticate,
+    stamp: fn() -> (Guid, i64),
+}
+
+impl Api {
+    pub fn direct(&self, authorization: Option<&str>) -> Result<Command, u16> {
+        let (subject, grant) = authorization.and_then(self.authenticate).ok_or(401u16)?;
+        if subject.trim().is_empty() { return Err(401); }
+        let (correlation_token, version) = (self.stamp)();
+        let command = Command { name: grant.to_string(), subject: subject.to_string(), correlation_token, version };
+        Ok(command)
+    }
+
+    pub fn routed(&mut self, authorization: Option<&str>, operation: &str) -> Result<Command, u16> {
+        let (subject, grant) = authorization.and_then(self.authenticate).ok_or(401u16)?;
+        if subject.trim().is_empty() { return Err(401); }
+        if grant != operation { return Err(403); }
+        match operation {
+            "Record" => {
+                let (correlation_token, version) = (self.stamp)();
+                let command = Command { name: operation.to_string(), subject: subject.to_string(),
+                    correlation_token, version };
+                Ok(command)
+            }
+            _ => Err(404),
+        }
+    }
+
+    pub fn qualified(&self, authorization: Option<&str>) -> Result<Command, u16> {
+        let (subject, grant) = authorization.and_then(self.authenticate).ok_or(401u16)?;
+        if subject.trim().is_empty() { return Err(401); }
+        let (correlation_token, version) = (self.stamp)();
+        let command = dtf_seedworks::Command { name: grant.to_string(), subject: subject.to_string(),
+            correlation_token, version, };
+        Ok(command)
+    }
+
+    pub fn aliased(&self, authorization: Option<&str>) -> Result<Envelope, u16> {
+        let (subject, grant) = authorization.and_then(/* injected */ self.authenticate).ok_or(401u16)?;
+        if subject.trim().is_empty() { return Err(401); }
+        let (correlation_token, version) = (self.stamp)();
+        let command = Envelope { name: grant.to_string(), subject: subject.to_string(), correlation_token, version };
+        Ok(command)
+    }
+
+    pub fn from_body(&self, authorization: Option<&str>, body: &str) -> Result<Command, u16> {
+        let (subject, grant) = authorization.and_then(self.authenticate).ok_or(401u16)?;
+        if subject.trim().is_empty() { return Err(401); }
+        let (correlation_token, version) = (self.stamp)();
+        let command = Command { name: grant.to_string(), subject: body.to_string(), correlation_token, version };
+        Ok(command)
+    }
+
+    pub fn literal(&self, authorization: Option<&str>) -> Result<Command, u16> {
+        let (subject, grant) = authorization.and_then(self.authenticate).ok_or(401u16)?;
+        if subject.trim().is_empty() { return Err(401); }
+        let (correlation_token, version) = (self.stamp)();
+        let command = Command { name: grant.to_string(), subject: "guest".to_string(), correlation_token, version };
+        Ok(command)
+    }
+
+    pub fn wrong_claim(&self, authorization: Option<&str>) -> Result<Command, u16> {
+        let (grant, subject) = authorization.and_then(self.authenticate).ok_or(401u16)?;
+        if subject.trim().is_empty() { return Err(401); }
+        let (correlation_token, version) = (self.stamp)();
+        let command = Command { name: grant.to_string(), subject: subject.to_string(), correlation_token, version };
+        Ok(command)
+    }
+
+    pub fn body_token(&self, authorization: Option<&str>, body: &str) -> Result<Command, u16> {
+        let authorization = authorization.map(|_| body);
+        let (subject, grant) = authorization.and_then(self.authenticate).ok_or(401u16)?;
+        if subject.trim().is_empty() { return Err(401); }
+        let (correlation_token, version) = (self.stamp)();
+        let command = Command { name: grant.to_string(), subject: subject.to_string(), correlation_token, version };
+        Ok(command)
+    }
+
+    pub fn fallback(&self, authorization: Option<&str>, body: &str) -> Result<Command, u16> {
+        let (subject, grant) = authorization.and_then(self.authenticate).unwrap_or((body, "Record"));
+        if subject.trim().is_empty() { return Err(401); }
+        let (correlation_token, version) = (self.stamp)();
+        let command = Command { name: grant.to_string(), subject: subject.to_string(), correlation_token, version };
+        Ok(command)
+    }
+
+    pub fn other_port(&self, authorization: Option<&str>) -> Result<Command, u16> {
+        let (subject, grant) = authorization.and_then(self.other).ok_or(401u16)?;
+        if subject.trim().is_empty() { return Err(401); }
+        let (correlation_token, version) = (self.stamp)();
+        let command = Command { name: grant.to_string(), subject: subject.to_string(), correlation_token, version };
+        Ok(command)
+    }
+
+    pub fn unchecked(&self, authorization: Option<&str>) -> Result<Command, u16> {
+        let (subject, grant) = authorization.and_then(self.authenticate).ok_or(401u16)?;
+        let (correlation_token, version) = (self.stamp)();
+        let command = Command { name: grant.to_string(), subject: subject.to_string(), correlation_token, version };
+        Ok(command)
+    }
+
+    pub fn untrimmed(&self, authorization: Option<&str>) -> Result<Command, u16> {
+        let (subject, grant) = authorization.and_then(self.authenticate).ok_or(401u16)?;
+        if subject.is_empty() { return Err(401); }
+        let (correlation_token, version) = (self.stamp)();
+        let command = Command { name: grant.to_string(), subject: subject.to_string(), correlation_token, version };
+        Ok(command)
+    }
+
+    pub fn shadow(&self, authorization: Option<&str>, body: &str) -> Result<Command, u16> {
+        let (subject, grant) = authorization.and_then(self.authenticate).ok_or(401u16)?;
+        if subject.trim().is_empty() { return Err(401); }
+        let subject = body;
+        let (correlation_token, version) = (self.stamp)();
+        let command = Command { name: grant.to_string(), subject: subject.to_string(), correlation_token, version };
+        Ok(command)
+    }
+
+    pub fn pattern(&self, authorization: Option<&str>, body: &str) -> Result<Command, u16> {
+        let (subject, grant) = authorization.and_then(self.authenticate).ok_or(401u16)?;
+        if subject.trim().is_empty() { return Err(401); }
+        let (r#subject, _) = (body, grant);
+        let (correlation_token, version) = (self.stamp)();
+        let command = Command { name: grant.to_string(), subject: subject.to_string(), correlation_token, version };
+        Ok(command)
+    }
+
+    pub fn mutable(&self, authorization: Option<&str>, body: &str) -> Result<Command, u16> {
+        let (mut subject, grant) = authorization.and_then(self.authenticate).ok_or(401u16)?;
+        if subject.trim().is_empty() { return Err(401); }
+        subject = body;
+        let (correlation_token, version) = (self.stamp)();
+        let command = Command { name: grant.to_string(), subject: subject.to_string(), correlation_token, version };
+        Ok(command)
+    }
+
+    pub fn decoy(&self, authorization: Option<&str>, body: &str) -> Result<Command, u16> {
+        let (subject, grant) = authorization.and_then(self.authenticate).ok_or(401u16)?;
+        if subject.trim().is_empty() { return Err(401); }
+        let (correlation_token, version) = (self.stamp)();
+        let command = Command { name: grant.to_string(), subject: subject.to_string(), correlation_token, version };
+        drop(command);
+        let command = Envelope { name: grant.to_string(), subject: body.to_string(), correlation_token, version };
+        Ok(command)
+    }
+}

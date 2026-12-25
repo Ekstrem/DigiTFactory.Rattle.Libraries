@@ -1,0 +1,23 @@
+/// The request fixes the successful reply, not the transport's error type.
+pub trait Request {
+    type Response;
+}
+
+/// A state-changing operation. Not the `Command` metadata attached to an event.
+pub trait CommandRequest: Request {}
+
+/// A read operation. The marker alone does not enforce a read-only implementation.
+pub trait QueryRequest: Request {}
+
+/// Invoke exactly one explicitly supplied handler, with no retry or registration lookup.
+pub fn handle_command<C: CommandRequest, E>(input: C, handler: impl FnOnce(C) -> Result<C::Response, E>)
+    -> Result<C::Response, E>
+{
+    handler(input)
+}
+
+pub fn handle_query<Q: QueryRequest, E>(input: Q, handler: impl FnOnce(Q) -> Result<Q::Response, E>)
+    -> Result<Q::Response, E>
+{
+    handler(input)
+}

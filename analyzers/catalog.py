@@ -23,9 +23,9 @@ ASSEMBLIES = {
     'Master': '619',
     'Testing': '701 702 706 707',
 }
-WARNINGS = {'022', '025W', '108', '110', '206', '210W', '611', '613', '614', '701'}
+WARNINGS = {'022', '025W', '108', '110', '205', '206', '210W', '501', '611', '613', '614', '701'}
 # Additional Rattle/CI diagnostics without a corresponding Roslyn descriptor.
-EXTERNAL = '001 002 003 019 022 025W 107 108 111 604 605 617 618'
+EXTERNAL = '001 002 003 019 022 025W 107 108 111 205 501 502 604 605 617 618'
 
 
 @dataclass(frozen=True)

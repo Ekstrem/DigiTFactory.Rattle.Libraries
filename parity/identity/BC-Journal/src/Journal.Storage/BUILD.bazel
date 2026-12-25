@@ -9,6 +9,7 @@ rattle_library(
         "//seedworks:dtf_seedworks",
         "//testing:dtf_testing",
         "//parity/identity/BC-Journal/src/Journal.Domain:journal_domain",
+        "//parity/identity/BC-Journal/src/Journal.InternalContracts:journal_contracts",
     ],
     testonly = True,
     visibility = ["//visibility:public"],

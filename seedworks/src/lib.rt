@@ -6,16 +6,18 @@ pub mod monads;
 mod notifier;
 mod operation;
 mod repository;
+mod request;
 mod stages;
 
 pub use characteristics::{Aggregate, AggregateRoot, AnemicModel, CommandSubject, Entity,
-    HasCorrelationToken, HasKey, HasNext, HasParent, HasPrevious, HasVersion};
+    HasCorrelationToken, HasKey, HasNext, HasParent, HasPrevious, HasVersion, ReadModel, VersionedReadModel};
 pub use model::{BoundedContext, Command, ComplexKey, Context, Guid, Model, ValueObject, Values};
 pub use notifier::{ResultNotifier, ResultObservers};
 pub use operation::{AggregateResult, BusinessOperationAssertion, BusinessOperationSpecification,
     BusinessOperationValidator, Check, DecisionRef, DomainEvent, Outcome, Rules, SpecificationFailure, commit};
 pub use repository::{Cancellation, EventWriter, ModelRepository, Page, ReadModelStore,
     ReadRepository, Row, StoreError, Version, load};
+pub use request::{CommandRequest, QueryRequest, Request, handle_command, handle_query};
 pub use stages::{AggregateOperation, CommandChecks, StateStart, StateChecks};
 
 /// Observer failures are diagnostics. Only a durable failure rejects delivery.

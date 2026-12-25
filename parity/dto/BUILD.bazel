@@ -1,0 +1,9 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "dto_clients",
+    root = "Probe.InternalContracts/Cases.rt",
+    srcs = ["Probe.InternalContracts/Cases.rt"],
+    deps = ["@rattle//library/std", "//seedworks:dtf_seedworks"],
+    testonly = True,
+)

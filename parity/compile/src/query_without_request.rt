@@ -1,0 +1,5 @@
+#![dialect(Rust)]
+use dtf_seedworks::QueryRequest;
+
+pub struct FindQuery;
+impl QueryRequest for FindQuery {} // reject
