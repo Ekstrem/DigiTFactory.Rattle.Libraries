@@ -297,7 +297,8 @@ def repository_controls(partial, probes, postgres, readers):
         'postgres/src/live_crud.rt': ['unit.command_repository().update(', 'unit.query_repository().count(',
             'unit.transaction_manager().commit(), Err(Error::Unknown)', 'unit.transaction_manager().rollback().unwrap()',
             'unit.save(&stopped), Err(StoreError::Cancelled)', 'sql.exec_stored_proc_list(', 'sql.exec_stored_proc_single(',
-            'sql.exec_scalar_func(', 'sql.exec_table_func(', 'sql.exec_stored_proc(', 'Error::Server(*b"23505")'],
+            'sql.exec_scalar_func(', 'sql.exec_table_func(', 'sql.exec_stored_proc(', 'Error::Server(*b"23505")',
+            'record(2, 42).with("missing", None)', 'Error::Serialization(dtf_serialization::Error::NullValue)'],
     }.items():
         text = (ROOT / path).read_text(encoding='utf-8')
         require(all(fragment in text for fragment in required), f'Missing repository witness: {path}')

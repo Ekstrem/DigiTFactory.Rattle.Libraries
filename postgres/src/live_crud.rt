@@ -19,12 +19,19 @@ fn record(n: u8, version: i64) -> Model<Scalar> {
     let command = Command { name: "Replace".to_string(), correlation_token: [n; 16], version,
         subject: "участник ' ; $2".to_string() };
     Model::new([n; 16], command, Values::new()).with("label", Some(Scalar::Text("Тест 🦀".to_string())))
-        .with("n", Some(Scalar::Int(n as i32))).with("missing", None)
+        .with("n", Some(Scalar::Int(n as i32)))
 }
 
 pub fn crud_flushes_complete_models_and_orders_before_paging(dsn: &str) {
     let ct = Cancellation::new();
     let mut unit = open(dsn, "CrudPage");
+    // Missing keys are valid. A present key with no VO is not a JSON envelope.
+    // Reject it after one valid insert and roll back that prefix without replay.
+    unit.command_repository().add(record(1, 23)).unwrap();
+    unit.command_repository().add(record(2, 42).with("missing", None)).unwrap();
+    assert_eq!(unit.save(&ct), Err(StoreError::Backend(Error::Serialization(dtf_serialization::Error::NullValue))));
+    assert_eq!(unit.query_repository().count(&ct), Ok(0));
+    assert_eq!(unit.save(&ct), Ok(0));
     for (n, v) in [(3, 42), (1, 23), (2, 42)] { unit.command_repository().add(record(n, v)).unwrap(); }
     assert_eq!(unit.query_repository().count(&ct), Ok(0));
     assert_eq!(unit.save(&ct), Ok(3));
