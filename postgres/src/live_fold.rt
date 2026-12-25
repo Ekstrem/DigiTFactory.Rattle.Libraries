@@ -1,0 +1,202 @@
+//! Full ES with a domain-specific legacy prefix and typed online writes.
+use crate::live_flow::{SnapshotProjector, change, race, view};
+use dtf_postgres::{Client, Error};
+use dtf_postgres::event::{Entry, EventLog, FullEventStore, Rehydrator, WritableFold};
+use dtf_postgres::rebuild::{RebuildStats, rebuild_full};
+use dtf_seedworks::{Cancellation, Command, EventWriter, Guid, Model, ModelRepository, ReadModelStore,
+    ReadRepository, Row, StoreError, Values};
+use dtf_serialization::{Error as WireError, Format, Kind, Registry, Scalar, ScalarCodec, Serializer};
+
+fn codec() -> Serializer<ScalarCodec> {
+    Serializer::create_default(ScalarCodec, ScalarCodec::registry().unwrap())
+}
+
+// First-generation records used a JSON number, not a SeedWorks envelope.
+// Current records replace keys and may advance the version without changing VO.
+struct Increasing(Serializer<ScalarCodec>);
+
+impl Rehydrator for Increasing {
+    type Value = Scalar;
+    fn apply(&self, before: &Model<Scalar>, entry: &Entry) -> Result<Values<Scalar>, Error> {
+        if entry.created_at.is_none() { return Err(Error::InvalidData); }
+        if entry.command.name == "Opening" && before.key().version == 0 {
+            let n = entry.json.as_deref().ok_or(Error::InvalidData)?.parse::<i32>().map_err(|_| Error::InvalidData)?;
+            let mut values = Values::new();
+            values.insert("count".to_string(), Some(Scalar::Int(n)));
+            return Ok(values);
+        }
+        if entry.command.name != "Set" { return Err(Error::InvalidData); }
+        let next = self.0.apply(before, entry)?;
+        let old = match before.values().get("count") {
+            Some(Some(Scalar::Int(n))) => *n,
+            None => 0,
+            _ => return Err(Error::InvalidData),
+        };
+        match next.get("count") {
+            Some(Some(Scalar::Int(n))) if *n >= old => Ok(next),
+            _ => Err(Error::InvalidData),
+        }
+    }
+}
+
+fn log(dsn: &str, schema: &str) -> Result<EventLog, Error> {
+    EventLog::new(Client::connect(dsn)?, schema)
+}
+
+fn open_counts(dsn: &str, schema: &str) -> Result<FullEventStore<WritableFold<ScalarCodec, Increasing>>, Error> {
+    FullEventStore::with_rehydrator(log(dsn, schema)?, codec(), Increasing(codec()))
+}
+
+fn opening(id: Guid, version: i64) -> Entry {
+    Entry { id, context: "Scalar".to_string(), command: Command { name: "Opening".to_string(),
+        subject: "legacy".to_string(), version, correlation_token: [1; 16] },
+        json: Some("10".to_string()), result: None, created_at: None }
+}
+
+pub fn fold_online_history_matches_rebuild_and_repeat(dsn: &str) {
+    let ct = Cancellation::new();
+    let id = [1; 16];
+    let mut repo = open_counts(dsn, "FoldReplay").unwrap();
+    repo.log().migrate().unwrap();
+    let entry = opening(id, 42);
+    repo.log().import(&entry).unwrap();
+    let first = Model::new(id, entry.command, Values::new()).with("count", Some(Scalar::Int(10)));
+    let second = change(&first, 50, 2, 10);
+    assert!(second.changes().is_empty());
+    let third = change(second.candidate(), 93, 3, 25);
+    let mut current = view(dsn, "FoldCurrent").unwrap();
+    let mut rebuilt = view(dsn, "FoldRebuilt").unwrap();
+    current.migrate().unwrap();
+    rebuilt.migrate().unwrap();
+    let expected = vec![first, second.candidate().clone(), third.candidate().clone()];
+    for (i, state) in expected.iter().enumerate() {
+        if i == 1 { repo.save(second.event().unwrap()).unwrap(); }
+        if i == 2 { repo.save(third.event().unwrap()).unwrap(); }
+        let version = state.key().version;
+        assert_eq!(repo.through(id, i64::MAX, &ct), Ok(Some(state.clone())));
+        assert_eq!(current.upsert_if_newer(Row { id, version, data: state.values().clone() }, &ct), Ok(true));
+    }
+    assert_eq!(repo.save(third.event().unwrap()), Err(Error::Conflict));
+    drop(repo);
+    let mut fresh = open_counts(dsn, "FoldReplay").unwrap();
+    assert_eq!(fresh.history(id, &ct), Ok(expected.clone()));
+    assert_eq!(fresh.through(id, 49, &ct), Ok(Some(expected[0].clone())));
+    for state in &expected {
+        assert_eq!(fresh.by_correlation(state.key().correlation_token, &ct), Ok(Some(state.clone())));
+    }
+    for updated in [3, 0] {
+        assert_eq!(rebuild_full(&mut fresh, &ct, || view(dsn, "FoldRebuilt").map(SnapshotProjector)),
+            Ok(RebuildStats { processed: 3, updated }));
+        assert_eq!(rebuilt.get(id, &ct), current.get(id, &ct));
+        assert_eq!(rebuilt.get(id, &ct), Ok(Some(Row { id, version: 93, data: expected[2].values().clone() })));
+        assert_eq!(fresh.log().count(id), Ok(3));
+    }
+    let stop = Cancellation::new();
+    stop.cancel();
+    assert_eq!(fresh.history(id, &stop), Err(StoreError::Cancelled));
+    assert_eq!(rebuild_full(&mut fresh, &stop, || -> Result<SnapshotProjector, Error> {
+        panic!("cancelled before opening")
+    }), Err(StoreError::Cancelled));
+}
+
+pub fn fold_rollback_keeps_stream_and_session_usable(dsn: &str) {
+    let id = [2; 16];
+    let ct = Cancellation::new();
+    let mut repo = open_counts(dsn, "FoldRollback").unwrap();
+    repo.log().migrate().unwrap();
+    let first = change(&Model::empty(id), 42, 1, 10);
+    repo.save(first.event().unwrap()).unwrap();
+    let bad = change(first.candidate(), 93, 2, 9);
+    assert_eq!(repo.save(bad.event().unwrap()), Err(Error::InvalidData));
+    assert_eq!(repo.by_correlation([2; 16], &ct), Ok(None));
+    assert_eq!(repo.history(id, &ct), Ok(vec![first.candidate().clone()]));
+    let valid = change(first.candidate(), 93, 3, 12);
+    repo.save(valid.event().unwrap()).unwrap();
+    assert_eq!(repo.log().count(id), Ok(2));
+    assert_eq!(repo.by_correlation([3; 16], &ct), Ok(Some(valid.candidate().clone())));
+}
+
+pub fn fold_rejects_non_json_and_incompatible_registry(dsn: &str) {
+    let schema = "FoldCodec";
+    for format in [Format::Protobuf, Format::MessagePack] {
+        let binary = Serializer::new(ScalarCodec, ScalarCodec::registry().unwrap(), format);
+        let result = FullEventStore::with_rehydrator(log(dsn, schema).unwrap(), binary, Increasing(codec()));
+        assert_eq!(result.err(), Some(Error::InvalidData));
+    }
+    let mut aliases = Registry::new();
+    aliases.register("other-int", Kind::Int).unwrap();
+    aliases.register("str", Kind::Text).unwrap();
+    let writer = Serializer::create_default(ScalarCodec, aliases);
+    let mut repo = FullEventStore::with_rehydrator(log(dsn, schema).unwrap(), writer, Increasing(codec())).unwrap();
+    let id = [3; 16];
+    repo.log().migrate().unwrap();
+    let first = change(&Model::empty(id), 42, 1, 10);
+    // Both codecs know Scalar. The writer can round-trip its own output, the reader cannot.
+    assert_eq!(repo.save(first.event().unwrap()), Err(Error::Serialization(WireError::UnknownType)));
+    assert_eq!(open_counts(dsn, schema).unwrap().log().count(id), Ok(0));
+}
+
+pub fn fold_fails_on_invalid_prefix_behind_valid_head(dsn: &str) {
+    let mut repo = open_counts(dsn, "FoldPrefix").unwrap();
+    repo.log().migrate().unwrap();
+    for (key, error) in [(4, Error::WrongContext), (5, Error::Conflict), (6, Error::InvalidData)] {
+        let id = [key; 16];
+        let mut bad = opening(id, 10);
+        if key == 4 { bad.context = "Other".to_string(); }
+        if key == 5 { bad.command.version = 0; }
+        if key == 6 { bad.json = Some("{}".to_string()); }
+        repo.log().import(&bad).unwrap();
+        let head = change(&Model::empty(id), 42, 2, 12);
+        let mut valid = opening(id, 42);
+        valid.command = head.candidate().command().clone();
+        valid.json = Some(codec().serialize(head.changes()).unwrap());
+        repo.log().import(&valid).unwrap();
+        let next = change(head.candidate(), 93, key, 25);
+        assert_eq!(repo.save(next.event().unwrap()), Err(error));
+        assert_eq!(repo.log().count(id), Ok(2));
+        assert_eq!(repo.by_correlation([key; 16], &Cancellation::new()), Ok(None));
+    }
+}
+
+pub fn fold_concurrent_writers_cannot_branch(dsn: &str) {
+    let id = [7; 16];
+    let mut repo = open_counts(dsn, "FoldRace").unwrap();
+    repo.log().migrate().unwrap();
+    repo.log().import(&opening(id, 42)).unwrap();
+    let winner = race(dsn, id, |s, key, v| {
+        let mut contender = open_counts(s, "FoldRace")?;
+        let old = contender.through(key, 42, &Cancellation::new()).unwrap().unwrap();
+        let result = change(&old, v, v as u8, v as i32);
+        contender.save(result.event().unwrap())
+    });
+    let ct = Cancellation::new();
+    let history = repo.history(id, &ct).unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[1], *change(&history[0], winner, winner as u8, winner as i32).candidate());
+    assert_eq!(repo.by_correlation([(101 - winner) as u8; 16], &ct), Ok(None));
+}
+
+pub fn fold_checks_stored_metadata_and_commit_outcome(dsn: &str) {
+    let id = [8; 16];
+    let mut repo = open_counts(dsn, "FoldFault").unwrap();
+    repo.log().migrate().unwrap();
+    let mut admin = Client::connect(dsn).unwrap();
+    admin.query(r#"CREATE FUNCTION "FoldFault".rewrite() RETURNS trigger LANGUAGE plpgsql
+        AS $$ BEGIN NEW."SubjectName" := 'changed'; RETURN NEW; END $$"#, &[]).unwrap();
+    admin.query(r#"CREATE TRIGGER rewrite_subject BEFORE INSERT ON "FoldFault"."DomainEvents"
+        FOR EACH ROW EXECUTE FUNCTION "FoldFault".rewrite()"#, &[]).unwrap();
+    let first = change(&Model::empty(id), 42, 1, 10);
+    let event = first.event().unwrap();
+    assert_eq!(repo.save(event), Err(Error::InvalidData));
+    assert_eq!(repo.log().count(id), Ok(0));
+    admin.query(r#"DROP TRIGGER rewrite_subject ON "FoldFault"."DomainEvents""#, &[]).unwrap();
+    admin.query(r#"CREATE FUNCTION "FoldFault".uncertain() RETURNS trigger LANGUAGE plpgsql
+        AS $$ BEGIN RAISE SQLSTATE '40003'; END $$"#, &[]).unwrap();
+    admin.query(r#"CREATE CONSTRAINT TRIGGER fail_commit AFTER INSERT ON "FoldFault"."DomainEvents"
+        DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION "FoldFault".uncertain()"#, &[]).unwrap();
+    assert_eq!(repo.save(event), Err(Error::Unknown));
+    assert_eq!(repo.log().count(id), Err(Error::Unknown));
+    let mut fresh = open_counts(dsn, "FoldFault").unwrap();
+    assert_eq!(fresh.log().count(id), Ok(0));
+    assert_eq!(fresh.by_correlation([1; 16], &Cancellation::new()), Ok(None));
+}

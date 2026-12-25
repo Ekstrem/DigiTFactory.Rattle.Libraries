@@ -4,6 +4,7 @@
 use dtf_postgres::{Client, Error};
 
 mod live_event;
+mod live_fold;
 mod live_read;
 mod live_query;
 mod live_flow;
@@ -76,6 +77,18 @@ fn main() {
     println!("ok postgres::rebuild_projects_in_version_order");
     live_event::ambiguous_token_and_corrupt_history_fail_closed(&dsn);
     println!("ok postgres::ambiguous_token_and_corrupt_history_fail_closed");
+    live_fold::fold_online_history_matches_rebuild_and_repeat(&dsn);
+    println!("ok postgres::fold_online_history_matches_rebuild_and_repeat");
+    live_fold::fold_rollback_keeps_stream_and_session_usable(&dsn);
+    println!("ok postgres::fold_rollback_keeps_stream_and_session_usable");
+    live_fold::fold_rejects_non_json_and_incompatible_registry(&dsn);
+    println!("ok postgres::fold_rejects_non_json_and_incompatible_registry");
+    live_fold::fold_fails_on_invalid_prefix_behind_valid_head(&dsn);
+    println!("ok postgres::fold_fails_on_invalid_prefix_behind_valid_head");
+    live_fold::fold_concurrent_writers_cannot_branch(&dsn);
+    println!("ok postgres::fold_concurrent_writers_cannot_branch");
+    live_fold::fold_checks_stored_metadata_and_commit_outcome(&dsn);
+    println!("ok postgres::fold_checks_stored_metadata_and_commit_outcome");
     live_read::persistent_versioned_upsert(&dsn);
     println!("ok postgres::persistent_versioned_upsert");
     live_read::paging_deletion_and_cancellation(&dsn);

@@ -24,6 +24,7 @@ PUBLISH = 'dtf_eventbus::publish_projected'
 FULL = 'dtf_postgres::event::FullEventStore::new'
 CONSTRUCTORS = {
     FULL: ('event', 2),
+    'dtf_postgres::event::FullEventStore::with_rehydrator': ('event', 3),
     'dtf_postgres::strategy::SnapshotStore::new': ('event', 3),
     'dtf_postgres::strategy::StateStore::new': ('event', 3),
     'dtf_postgres::once::OnceStore::new': ('event', 2),

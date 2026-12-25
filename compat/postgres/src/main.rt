@@ -1,7 +1,7 @@
 #![dialect(Rust)]
 
 use dtf_postgres::{Client, Error};
-use dtf_postgres::event::{Entry, EventLog, FullEventStore};
+use dtf_postgres::event::{Entry, EventLog, FullEventStore, Rehydrator};
 use dtf_postgres::read::{ReadCodec, ReadStore};
 use dtf_postgres::rebuild::{EventProjector, RebuildStats, rebuild_full};
 use dtf_postgres::strategy::{SnapshotStore, StateStore};
@@ -102,6 +102,79 @@ fn verify_queries(dsn: &str) {
     assert_eq!(view.select(&q, &ct), Err(StoreError::Cancelled));
 }
 
+struct CountChanges(Serializer<ScalarCodec>);
+
+fn number(values: &Values<Scalar>, name: &str) -> Result<i32, Error> {
+    match values.get(name) {
+        Some(Some(Scalar::Int(n))) => Ok(*n),
+        _ => Err(Error::InvalidData),
+    }
+}
+
+impl Rehydrator for CountChanges {
+    type Value = Scalar;
+    fn apply(&self, before: &Model<Scalar>, entry: &Entry) -> Result<Values<Scalar>, Error> {
+        let json = entry.json.as_deref().ok_or(Error::InvalidData)?;
+        let delta = self.0.deserialize(json).map_err(Error::Serialization)?;
+        if delta.len() != 1 { return Err(Error::InvalidData); }
+        let (old, added) = if before.key().version == 0 { (0, 0) } else {
+            (number(before.values(), "count")?, number(before.values(), "added")?)
+        };
+        let (count, total) = match entry.command.name.as_str() {
+            "Add" => {
+                let inc = number(&delta, "inc")?;
+                (old.checked_add(inc).ok_or(Error::InvalidData)?, added.checked_add(inc).ok_or(Error::InvalidData)?)
+            }
+            "Set" => (number(&delta, "count")?, added),
+            _ => return Err(Error::InvalidData),
+        };
+        let mut values = Values::new();
+        values.insert("count".to_string(), Some(Scalar::Int(count)));
+        values.insert("added".to_string(), Some(Scalar::Int(total)));
+        Ok(values)
+    }
+}
+
+fn verify_fold(dsn: &str) {
+    let ct = Cancellation::new();
+    let codec = || Serializer::create_default(ScalarCodec, ScalarCodec::registry().unwrap());
+    let log = EventLog::new(Client::connect(dsn).unwrap(), "FoldCommands").unwrap();
+    let mut repo = FullEventStore::with_rehydrator(log, codec(), CountChanges(codec())).unwrap();
+    let id = guid::parse("11445566-7788-499a-bbcc-0123456789ab").unwrap();
+    let initial = |version, token: &str, n| {
+        let cmd = Command { name: "Add".to_string(), subject: "writer .NET".to_string(), version,
+            correlation_token: guid::parse(token).unwrap() };
+        Model::new(id, cmd, Values::new()).with("count", Some(Scalar::Int(n))).with("added", Some(Scalar::Int(n)))
+    };
+    let first = initial(42, "11000000-1111-4111-8111-000000000001", 10);
+    let base = initial(50, "11000000-1111-4111-8111-000000000002", 15);
+    assert_eq!(repo.history(id, &ct), Ok(vec![first.clone(), base.clone()]));
+    let loaded = repo.through(id, i64::MAX, &ct).unwrap().unwrap();
+    let command = Command { name: "Set".to_string(), subject: "writer Rattle".to_string(), version: 93,
+        correlation_token: guid::parse("11000000-1111-4111-8111-000000000003").unwrap() };
+    let next = loaded.candidate(command).with("count", Some(Scalar::Int(23)));
+    let warn = |_: &Model<Scalar>, _: &Model<Scalar>| Check::Warn("review".to_string());
+    let result = commit(&loaded, &next, Rules::one(&warn), Rules::skip());
+    let event = result.event().unwrap();
+    assert_eq!(event.version(), 50);
+    assert_eq!(event.changes().len(), 1);
+    assert_eq!(repo.save(event), Ok(()));
+    assert_eq!(repo.save(event), Err(Error::Conflict));
+    let mut stale = next.command().clone();
+    stale.version = 120;
+    stale.correlation_token = [9; 16];
+    let fork = base.candidate(stale).with("count", Some(Scalar::Int(30)));
+    let conflict = commit(&base, &fork, Rules::skip(), Rules::skip());
+    assert_eq!(repo.save(conflict.event().unwrap()), Err(Error::Conflict));
+    assert_eq!(repo.by_correlation([9; 16], &ct), Ok(None));
+    assert_eq!(repo.through(id, 49, &ct), Ok(Some(first.clone())));
+    assert_eq!(repo.through(id, 92, &ct), Ok(Some(base.clone())));
+    for model in [&first, &base, &next] {
+        assert_eq!(repo.by_correlation(model.key().correlation_token, &ct), Ok(Some(model.clone())));
+    }
+    assert_eq!(repo.history(id, &ct), Ok(vec![first, base, next]));
+}
+
 fn main() {
     let socket = std::env::var("DTF_TEST_PG_SOCKET").unwrap();
     let suffix = socket.strip_prefix("/tmp/dtf-pg.").unwrap();
@@ -175,5 +248,6 @@ fn main() {
         assert_eq!(rebuilt.get(id, &ct), view.get(id, &ct));
     }
     verify_queries(&dsn);
-    println!("Rattle exchange OK: Full ES rebuild writes 2 then 0; filtered query OK");
+    verify_fold(&dsn);
+    println!("Rattle exchange OK: Full ES rebuild writes 2 then 0; filtered query OK; custom fold 10/15/23");
 }

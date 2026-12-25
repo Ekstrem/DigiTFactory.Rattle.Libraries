@@ -322,7 +322,7 @@ def report(cases, gates, diagnostics):
             '--contract "$service/trace.json" --log "$RUNNER_TEMP/native.log"' in workflow,
             'Missing Journal trace contract, analyzer or native results')
     for analyzer, controls in [('trace', ['journal_links', 'routes_and_responses', 'delta_and_view', 'native_evidence']),
-                               ('stores', ['compiled_clients', 'live_program', 'cli',
+                               ('stores', ['compiled_clients', 'live_program', 'cli', 'custom_reader_needs_platform_factory_and_actual_writer',
                                            'queryable_operations_require_the_opened_store_and_extended_port']),
                                ('query_ports', ['queryable_capabilities_belong_to_the_actual_receiver',
                                                 'live_query_preserves_the_port_and_both_tokens']),
@@ -340,6 +340,28 @@ def report(cases, gates, diagnostics):
         require((ROOT / f'analyzers/{analyzer}.py').is_file() and all(f'def test_{case}(' in tests for case in controls),
                 f'Missing {analyzer} analyzer controls')
     verify_pg = (ROOT / 'compat/postgres/verify.py').read_text(encoding='utf-8')
+    folded = {
+        'postgres::fold_online_history_matches_rebuild_and_repeat': ('312', '606'),
+        'postgres::fold_rollback_keeps_stream_and_session_usable': ('301',),
+        'postgres::fold_rejects_non_json_and_incompatible_registry': ('309',),
+        'postgres::fold_fails_on_invalid_prefix_behind_valid_head': ('606',),
+        'postgres::fold_concurrent_writers_cannot_branch': ('208', '312'),
+        'postgres::fold_checks_stored_metadata_and_commit_outcome': ('301',),
+    }
+    require({k for k, path in postgres.items() if '/live_fold.rt#' in path} == folded.keys()
+            and all(partial.get(n, [])[1:].count(key) == 1 for key, gates in folded.items() for n in gates),
+            'Missing PostgreSQL custom fold controls')
+    for path, fold_checks in [
+            ('Program.cs', ['await FoldExchange.Run(', '"FoldCommands"']),
+            ('FoldExchange.cs', ['IEventStreamRehydrator<TestContext, HistoryModel>', 'new FullEventSourcingRepository<',
+                                 'await repo.SaveEventAsync(', 'await repo.GetById(', 'await repo.GetByIdAndVersion(',
+                                 'await repo.GetByCorrelationToken(', 'await repo.GetEventCountAsync(', 'checked(added + inc.Value)']),
+            ('src/main.rt', ['verify_fold(&dsn);', 'impl Rehydrator for CountChanges', 'FullEventStore::with_rehydrator(',
+                             '"FoldCommands"', 'repo.save(conflict.event().unwrap())', 'custom fold 10/15/23']),
+            ('verify.py', ["['dotnet', dll, 'fold-seed']", "['dotnet', dll, 'fold-verify']", 'custom fold 10/15/23',
+                           'EF fold seed OK:', 'EF fold verify OK:', 'PostgreSQL custom fold OK:'])]:
+        text = (ROOT / 'compat/postgres' / path).read_text(encoding='utf-8')
+        require(all(marker in text for marker in fold_checks), f'Missing custom Full ES exchange in {path}')
     queries = {'postgres::query_' + suffix for suffix in (
         'orders_pages_and_exclusive_cursors', 'matches_literal_text_and_inclusive_bounds',
         'filters_and_counts_before_decoding', 'rejects_bad_windows_and_propagates_cancellation',
@@ -491,7 +513,7 @@ def report(cases, gates, diagnostics):
             ('dto', contracts, {'допуск': 4, 'отказ': 9, 'предупреждение': 12}),
             ('actors', principals, {'допуск': 4, 'отказ': 12}),
             ('read_models', views, {'допуск': 5, 'отказ': 9}), ('projections', observers, {'допуск': 3, 'отказ': 9}),
-            ('stores', bindings, {'допуск': 10, 'отказ': 14}), ('writeback', writes, {'допуск': 5, 'отказ': 15}),
+            ('stores', bindings, {'допуск': 12, 'отказ': 16}), ('writeback', writes, {'допуск': 5, 'отказ': 15}),
             ('vo_serialization', vo_json, {'допуск': 9, 'отказ': 11}),
             ('handler_logic', logic, {'допуск': 10, 'отказ': 25}), ('query_ports', readers, {'допуск': 21, 'отказ': 28}),
             ('reachability', paths, {'допуск': 5, 'предупреждение': 7, 'не определено': 2})):
@@ -827,7 +849,8 @@ def report(cases, gates, diagnostics):
             if number == '307':
                 note = 'Full ES → одна версия MV на ID, подключение проектора, пошаговое применение = чистый Rebuild, повтор и отказ'
                 checks = ['postgres::durable_queue_rebuild_and_redelivery_match', 'testing::rebuild_when_different_should_report_mismatch',
-                          'postgres::backlog_leaves_a_durable_tail', fold, failed, cancel]
+                          'postgres::backlog_leaves_a_durable_tail', fold, failed, cancel,
+                          'postgres::fold_online_history_matches_rebuild_and_repeat']
             else:
                 note = 'путь Entry.json → Serializer → project_from_entry для версионной MV, включая смешанный JSONB и отказ до открытия сессии'
                 checks = [mixed, invalid, 'postgres::failed_projection_recovers_without_resending_command']

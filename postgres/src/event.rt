@@ -75,6 +75,12 @@ pub(crate) fn event_count(db: &mut Client, table: &str, id: Guid) -> Result<u64,
     rows.required(0, 0)?.parse::<u64>().map_err(|_| Error::InvalidData)
 }
 
+fn stream(db: &mut Client, table: &str, id: Guid, bound: i64) -> Result<Rows, Error> {
+    let sql = format!(r#"SELECT {} FROM {} e WHERE e."Id" = $1::uuid
+        AND e."Version" <= $2::bigint ORDER BY e."Version""#, FIELDS, table);
+    db.query(&sql, &[Some(&guid::format(id)), Some(&bound.to_string())])
+}
+
 fn insert(db: &mut Client, table: &str, entry: &Entry) -> Result<Rows, Error> {
     let sql = format!(r#"INSERT INTO {} ("Id", "Version", "CorrelationToken", "BoundedContext",
         "CommandName", "SubjectName", "ChangedValueObjectsJson", "Result", "CreatedAt")
@@ -154,9 +160,7 @@ impl EventLog {
     }
 
     fn stream(&mut self, id: Guid, bound: i64) -> Result<Rows, Error> {
-        let sql = format!(r#"SELECT {} FROM {} e WHERE e."Id" = $1::uuid
-            AND e."Version" <= $2::bigint ORDER BY e."Version""#, FIELDS, self.table);
-        self.db.query(&sql, &[Some(&guid::format(id)), Some(&bound.to_string())])
+        stream(&mut self.db, &self.table, id, bound)
     }
 
     fn correlated(&mut self, token: Guid) -> Result<Rows, Error> {
@@ -260,7 +264,65 @@ impl<R: Rehydrator> ModelRepository<R::Value, Error> for FullEventStore<R> {
 
 impl<C: Codec> EventWriter<C::Value, Error> for FullEventStore<Serializer<C>> {
     fn save(&mut self, event: &DomainEvent<C::Value>) -> Result<(), Error> {
-        self.log.append(&self.rehydrator, event, |_, _| Ok(()))
+        self.log.append(&self.rehydrator, event, |_, _, _| Ok(()))
+    }
+}
+
+/// Separate the wire format of new deltas from interpretation of the stream.
+/// A custom reader may, for example, translate existing domain-specific entries.
+pub struct WritableFold<C: Codec, R> {
+    writer: Serializer<C>,
+    reader: R,
+}
+
+impl<C: Codec, R: Rehydrator<Value = C::Value>> Rehydrator for WritableFold<C, R> {
+    type Value = C::Value;
+    fn apply(&self, before: &Model<C::Value>, entry: &Entry) -> Result<Values<C::Value>, Error> {
+        self.reader.apply(before, entry)
+    }
+}
+
+impl<C: Codec, R: Rehydrator<Value = C::Value>> FullEventStore<WritableFold<C, R>> {
+    /// Full ES only. Supply a deterministic, side-effect-free reader; use the same
+    /// configuration across writers, queries and rebuild. Unlike the default path,
+    /// each append replays this entire stream under the write lock before COMMIT.
+    pub fn with_rehydrator(log: EventLog, writer: Serializer<C>, reader: R) -> Result<Self, Error> {
+        if writer.format() != Format::JsonEnvelope { return Err(Error::InvalidData); }
+        Ok(Self::new(log, WritableFold { writer, reader }))
+    }
+}
+
+impl<C: Codec, R: Rehydrator<Value = C::Value>> EventWriter<C::Value, Error> for FullEventStore<WritableFold<C, R>> {
+    fn save(&mut self, event: &DomainEvent<C::Value>) -> Result<(), Error> {
+        let fold = &self.rehydrator;
+        self.log.append(&fold.writer, event, |db, table, proposed| {
+            // Writer round-trip alone does not test the configured reader. Check
+            // the actual JSONB, metadata and prefix, not an in-memory simulation.
+            let rows = stream(db, table, proposed.id, i64::MAX)?;
+            if rows.len() == 0 { return Err(Error::InvalidData); }
+            let mut model = Model::empty(proposed.id);
+            for i in 0..rows.len() {
+                let entry = decode(&rows, i)?;
+                if entry.command.version <= model.key().version { return Err(Error::Conflict); }
+                if i + 1 == rows.len() {
+                    if model.key().version != event.version() { return Err(Error::Conflict); }
+                    if entry.command != proposed.command || entry.result != proposed.result {
+                        return Err(Error::InvalidData);
+                    }
+                    let json = entry.json.as_deref().ok_or(Error::InvalidData)?;
+                    let stored = fold.writer.deserialize(json).map_err(Error::Serialization)?;
+                    if &stored != event.changes() { return Err(Error::InvalidData); }
+                }
+                model = rehydrate(fold, &model, &entry).map_err(|error| match error {
+                    StoreError::WrongStream => Error::WrongContext,
+                    StoreError::Backend(e) => e,
+                    _ => Error::InvalidData,
+                })?;
+            }
+            // The port receives an event, not the domain's candidate snapshot.
+            // Successful replay does not by itself prove domain equivalence.
+            Ok(())
+        })
     }
 }
 
@@ -299,17 +361,17 @@ pub(crate) fn append_locked<C: Codec>(db: &mut Client, table: &str, serializer: 
 }
 
 impl EventLog {
-    // Both ES strategies use exactly the same compare-and-append protocol. An optional
-    // checkpoint runs after the normalized delta was verified, but BEFORE commit.
+    // Both ES strategies share the same compare-and-append protocol. Extra fold
+    // checks or checkpointing run after the normalized delta check, BEFORE commit.
     pub(crate) fn append<C: Codec>(&mut self, serializer: &Serializer<C>, event: &DomainEvent<C::Value>,
-        after: impl FnOnce(&mut Client, &str) -> Result<(), Error>,
+        after: impl FnOnce(&mut Client, &str, &Entry) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let entry = encode(serializer, event)?;
         let table = &self.table;
         self.db.transaction(|db| {
             lock_stream(db, &guid::format(entry.id))?;
             append_locked(db, table, serializer, event, &entry)?;
-            after(db, table)
+            after(db, table, &entry)
         })
     }
 }

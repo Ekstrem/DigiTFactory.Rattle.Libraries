@@ -82,7 +82,7 @@ fn contend<R: ModelRepository<Scalar, Error> + EventWriter<Scalar, Error>>(mut r
     repo.save(result.event().unwrap())
 }
 
-fn race(dsn: &str, id: Guid, contender: fn(&str, Guid, i64) -> Result<(), Error>) -> i64 {
+pub(crate) fn race(dsn: &str, id: Guid, contender: fn(&str, Guid, i64) -> Result<(), Error>) -> i64 {
     // Hold the real stream lock until BOTH other sessions are queued behind it.
     // Distinct proposed versions mean the PK alone would not reject either one.
     let mut gate = Client::connect(dsn).unwrap();
@@ -202,7 +202,7 @@ impl ReadCodec for Snapshot {
     }
 }
 
-fn view(dsn: &str, table: &str) -> Result<ReadStore<Snapshot>, Error> {
+pub(crate) fn view(dsn: &str, table: &str) -> Result<ReadStore<Snapshot>, Error> {
     ReadStore::new(Client::connect(dsn)?, "ReadModel", table, "Snapshot", Snapshot)
 }
 

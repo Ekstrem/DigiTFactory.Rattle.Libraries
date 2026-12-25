@@ -44,13 +44,15 @@ class Stores(unittest.TestCase):
     def test_compiled_clients(self):
         cases = clients.inventory()
         self.assertEqual(Counter((gate, kind) for (gate,), kind, _ in cases.values()), {
-            ('301', 'допуск'): 6, ('301', 'отказ'): 7, ('302', 'допуск'): 4, ('302', 'отказ'): 7})
+            ('301', 'допуск'): 8, ('301', 'отказ'): 9, ('302', 'допуск'): 4, ('302', 'отказ'): 7})
         groups = [[n for n, (g, _, _) in cases.items() if g == (gate,)] for gate in ('301', '302')]
         source = clients.SRC.read_bytes()
         report = stores.analyze(source, *groups)
         self.assertEqual(report['bindings'], {
             'store_event_open': POLICY + '::event_store', 'store_event_dispatch': POLICY + '::event_store',
             'store_event_full': 'dtf_postgres::event::FullEventStore::new',
+            'store_event_fold': 'dtf_postgres::event::FullEventStore::with_rehydrator',
+            'store_event_fold_write': 'dtf_postgres::event::FullEventStore::with_rehydrator',
             'store_event_state': 'dtf_postgres::strategy::StateStore::new',
             'store_event_snapshot': 'dtf_postgres::strategy::SnapshotStore::new',
             'store_event_once': 'dtf_postgres::once::OnceStore::new',
@@ -68,6 +70,16 @@ class Stores(unittest.TestCase):
             self.assertTrue(hit['formatted'].endswith(' | QG: ' + hit['help_uri']))
             self.assertEqual(link, f"stores/src/lib.rt#L{hit['line']}")
             self.assertEqual(hit['column'], len('pub fn ') + 1)
+
+    def test_custom_reader_needs_platform_factory_and_actual_writer(self):
+        imports = IMPORTS + 'use dtf_postgres::event::FullEventStore as Log;\n'
+        constructor = 'Log::with_rehydrator(log, encode, fold)'
+        good = 'let mut repo = ' + constructor + '?; EventWriter::save(&mut repo, event)'
+        self.assertEqual(issues(module(good, imports=imports)), [])
+        for bad in (good.replace('Log::', 'Other::'), good.replace('encode, ', ''), good.replace('?', ''),
+                    good.replace('&mut repo', '&mut foreign'), 'let other = ' + constructor + '?; ' + good):
+            with self.subTest(bad=bad):
+                self.assertEqual(issues(module(bad, imports=imports)), [('QG301', 'write')])
 
     def test_live_program(self):
         data = LIVE.read_bytes()

@@ -3,7 +3,7 @@
 //! Compile-only clients. A valid Result<Store, _> type is not proof of its origin.
 use dtf_postgres::{Client, Error};
 use dtf_postgres::connect::{ConnectPolicy as Policy, OpenError};
-use dtf_postgres::event::{EventLog, FullEventStore as Full};
+use dtf_postgres::event::{EventLog, FullEventStore as Full, WritableFold};
 use dtf_postgres::once::OnceStore;
 use dtf_postgres::strategy::{SnapshotStore, StateStore};
 use dtf_postgres::read::{ReadCodec, ReadStore as Rows, RetainedStore};
@@ -45,6 +45,19 @@ pub fn store_event_state(db: Client, codec: Serializer<ScalarCodec>) -> Result<S
 
 pub fn store_event_once(db: Client, codec: Serializer<ScalarCodec>) -> Result<OnceStore<ScalarCodec>, Error> {
     OnceStore::new(EventLog::new(db, "Commands")?, codec)
+}
+
+pub fn store_event_fold(log: EventLog, writer: Serializer<ScalarCodec>, reader: Serializer<ScalarCodec>)
+    -> Result<Full<WritableFold<ScalarCodec, Serializer<ScalarCodec>>>, Error>
+{
+    Full::with_rehydrator(log, writer, reader)
+}
+
+pub fn store_event_fold_write(log: EventLog, writer: Serializer<ScalarCodec>, reader: Serializer<ScalarCodec>,
+    event: &DomainEvent<Scalar>) -> Result<(), Error>
+{
+    let mut store = ::dtf_postgres::event::FullEventStore::with_rehydrator(log, writer, reader)?;
+    store.save(event)
 }
 
 pub fn store_read_open(policy: &Policy, dsn: &str, ct: &Cancellation) -> Result<Rows<Number>, OpenError> {
@@ -124,6 +137,20 @@ pub fn store_event_shadow(policy: &Policy, dsn: &str, codec: Serializer<ScalarCo
 {
     let policy = Other(*policy);
     policy.event_store(dsn, "Commands", codec, ct)
+}
+
+pub fn store_event_fold_discard(log: EventLog, writer: Serializer<ScalarCodec>, reader: Serializer<ScalarCodec>)
+    -> Result<(), Error>
+{
+    let _unused = Full::with_rehydrator(log, writer, reader)?;
+    Ok(())
+}
+
+pub fn store_event_fold_substitute(log: EventLog, writer: Serializer<ScalarCodec>, reader: Serializer<ScalarCodec>,
+    other: &mut dyn EventWriter<Scalar, Error>, event: &DomainEvent<Scalar>) -> Result<(), Error>
+{
+    let _unused = Full::with_rehydrator(log, writer, reader)?;
+    other.save(event)
 }
 
 pub fn store_read_foreign(policy: &Other, dsn: &str, ct: &Cancellation) -> Result<Rows<Number>, OpenError> {

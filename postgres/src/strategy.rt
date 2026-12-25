@@ -179,7 +179,7 @@ impl<C: Codec> EventWriter<C::Value, Error> for SnapshotStore<C> {
         let codec = &self.full.rehydrator;
         let snapshots = &self.snapshots;
         let interval = self.interval;
-        self.full.log.append(codec, event, |db, events| {
+        self.full.log.append(codec, event, |db, events, _| {
             // Count only selects the checkpoint cadence. Never synthesize a version from it.
             if event::event_count(db, events, event.id())? % interval == 0 {
                 checkpoint(db, events, snapshots, codec, event.id(), event.command().version)?;
