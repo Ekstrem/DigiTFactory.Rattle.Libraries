@@ -117,6 +117,7 @@ jobs:
           "$py" -m analyzers.stores postgres/src/liveprogram.rt --event deliver --read open_view
           "$py" -m analyzers.writeback postgres/src/liveprogram.rt --handler CountsEventHandler
           "$py" -m analyzers.writeback postgres/src/live_flow.rt --entry persist_delta
+          "$py" -m analyzers.rebuild postgres/src/live_flow.rt --entry rebuild_view --projector SnapshotProjector --value dtf_serialization::Scalar --deny-warnings
           "$py" -m analyzers.vo_serialization parity/vo_serialization/src/clean
           service=parity/identity/BC-Journal
           "$py" -m analyzers.structure "$service"
@@ -134,7 +135,7 @@ jobs:
           "$py" -m analyzers.projections postgres/src/live_projection.rt --context Counts --handler CountsEventHandler --value dtf_serialization::Scalar --error dtf_postgres::Error
           "$py" -m analyzers.actions "$service/src/Journal.Api/Program.rt" --entry Program::dispatch
           ../bazel query --output=streamed_jsonproto //postgres:all > "$RUNNER_TEMP/postgres.jsonl"
-          "$py" -m analyzers.composition postgres/src/liveprogram.rt "$RUNNER_TEMP/postgres.jsonl" --target //postgres:live_program --command deliver --query find --context Counts --handler CountsEventHandler --value dtf_serialization::Scalar --schema Composed --view ReadModel.ComposedCounts.Amount
+          "$py" -m analyzers.composition postgres/src/liveprogram.rt "$RUNNER_TEMP/postgres.jsonl" --target //postgres:live_program --command deliver --query find --context Counts --handler CountsEventHandler --value dtf_serialization::Scalar --schema Composed --view ReadModel.ComposedCounts.Amount --deny-warnings
           "$py" -m analyzers.test_composition "$RUNNER_TEMP/postgres.jsonl"
           "$py" -m analyzers.layout parity/transitions/BC-Ledger/src/Ledger.Domain
           "$py" -m analyzers --require-context --require-operations parity/transitions/BC-Ledger/src/Ledger.Domain
@@ -148,7 +149,7 @@ jobs:
             analyzers.test_notifiers analyzers.test_adapters analyzers.test_field_ports analyzers.test_reachability \
             analyzers.test_application analyzers.test_handler_logic analyzers.test_query_ports analyzers.test_dto analyzers.test_actor \
             analyzers.test_read_models analyzers.test_projections analyzers.test_actions analyzers.test_composition analyzers.test_bearer analyzers.test_trace \
-            analyzers.test_invariants analyzers.test_interfaces analyzers.test_stores analyzers.test_writeback analyzers.test_vo_serialization
+            analyzers.test_invariants analyzers.test_interfaces analyzers.test_stores analyzers.test_writeback analyzers.test_vo_serialization analyzers.test_rebuild
           "$py" -m analyzers.bearer bearer/src/livehost.rt --issuer https://issuer.example --audience records --path /records --post records.write --get records.read --deny-warnings
       - name: Run native Rattle tests without proofs
         working-directory: dtf

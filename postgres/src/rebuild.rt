@@ -1,0 +1,46 @@
+//! Typed replay from one Full ES snapshot. No DDL, deletion or bus delivery.
+use crate::Error;
+use crate::event::{Entry, FullEventStore, Rehydrator, rehydrate};
+use dtf_seedworks::{Cancellation, Model, StoreError, ValueObject};
+use std::collections::BTreeMap;
+
+/// A fresh projection scope per entry. Return true for a physical change, false
+/// for an idempotent no-op. Use the recorded version, never a row count. The
+/// before model is the preceding stored state, not evidence of an importer's CAS.
+pub trait EventProjector<V: ValueObject> {
+    fn project_from_entry(&mut self, entry: &Entry, before: &Model<V>, after: &Model<V>, ct: &Cancellation)
+        -> Result<bool, StoreError<Error>>;
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RebuildStats {
+    pub processed: usize,
+    pub updated: usize,
+}
+
+/// Materializes the query result and keeps one cumulative model per stream.
+/// Supply a deterministic rehydrator and an idempotent projector. On error,
+/// earlier commits stand; restart from the beginning with a fresh scope factory.
+/// A successful last write is never reclassified as cancellation.
+pub fn rebuild_full<R, P>(source: &mut FullEventStore<R>, ct: &Cancellation,
+    mut open: impl FnMut() -> Result<P, Error>) -> Result<RebuildStats, StoreError<Error>>
+where R: Rehydrator, P: EventProjector<R::Value>
+{
+    let mut states = BTreeMap::new();
+    let mut stats = RebuildStats::default();
+    let codec = &source.rehydrator;
+    source.log.rebuild(ct, |entry| {
+        let before = states.remove(&entry.id).unwrap_or_else(|| Model::empty(entry.id));
+        if entry.command.version <= before.key().version { return Err(StoreError::Conflict); }
+        let after = rehydrate(codec, &before, entry)?;
+        ct.check()?;
+        let mut projector = open().map_err(StoreError::Backend)?;
+        ct.check()?;
+        if projector.project_from_entry(entry, &before, &after, ct)? { stats.updated += 1; }
+        stats.processed += 1;
+        // Even a stale delivery can supply fields required by a later delta.
+        states.insert(entry.id, after);
+        Ok(())
+    })?;
+    Ok(stats)
+}

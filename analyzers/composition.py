@@ -1,8 +1,11 @@
-"""QG-404/405/406: explicit synchronous Full ES wiring, not a DI container.
+"""QG-310/404/405/406: explicit synchronous Full ES wiring, not a DI container.
 
 Pass the root of a single compiled crate and a fresh `bazel query
 --output=streamed_jsonproto //package:all` dump. Only direct dependencies of
 the selected target are checked; build the target separately with pinned repos.
+QG-310 compares ordinary, case-sensitive schema literals on the command and
+projection DSN path. It does not resolve schema constants, database aliases
+or session-local names (pg_temp), or inspect the external query caller's DSN.
 """
 
 import argparse
@@ -20,6 +23,7 @@ POLICY = 'dtf_postgres::connect::ConnectPolicy'
 OPEN = 'dtf_postgres::connect::OpenError::Store'
 CT = 'dtf_seedworks::Cancellation'
 PROJECT = '::dtf_eventbus::publish_projected'
+NAME = r'[A-Za-z_][A-Za-z_0-9]{0,62}'
 REQUIRED = {'//seedworks:dtf_seedworks', '//serialization:dtf_serialization',
             '//eventbus:dtf_eventbus', '//postgres:dtf_postgres'}
 
@@ -104,39 +108,50 @@ def _linear(fn, args, mutability):
     return names, [field(s, 'value') for s in statements[:-1]], statements[-1]
 
 
-def _reads(mod, view, query, location):
+def _sql_name(arg):
+    # postgres::identifier quotes these names; case is significant. No expressions or escapes.
+    literal = text(arg)
+    return literal[1:-1] if re.fullmatch(f'"{NAME}"', literal) else None
+
+
+def _read_location(mod, view, query):
     params = _parameters(mod, view, ['&' + POLICY, '&str', '&' + CT])
     read = _parameters(mod, query, ['&' + POLICY, '&str', 'dtf_seedworks::Guid', '&' + CT])
     if not params or not read:
-        return False
+        return []
     parts = _linear(query, read, [True])
     body = children(field(view, 'body'))
     if not parts or len(body) != 1:
-        return False
+        return []
     policy, dsn, ct = params
     args = _arguments(body[0])
-    if (path(_receiver(body[0], 'read_store')) != policy or len(args) != 6 or path(args[0]) != dsn
-            or [text(a) for a in args[1:4]] != ['"' + n + '"' for n in location]
+    if (path(_receiver(body[0], 'read_store')) != policy or len(args) != 6
+            or args[0].type != 'identifier' or path(args[0]) != dsn
             or path(args[4]) not in mod.types or path(args[5]) != ct):
-        return False
+        return []
     (reader,), (value,), result = parts
     policy, dsn, key, ct = read
-    return (_tokens(value) == f'open_view({policy},{dsn},{ct}).map_err(read_error)?'
-            and _tokens(result) == f'{reader}.get({key},{ct})')
+    if (_tokens(value) != f'open_view({policy},{dsn},{ct}).map_err(read_error)?'
+            or _tokens(result) != f'{reader}.get({key},{ct})'):
+        return []
+    return args[1:4]
 
 
-def _writer(mod, args, parts, schema):
+def _writer_schema(mod, args, parts):
     policy, dsn, _, ct = args
     (registry, codec, _, _), (init, factory, value, _), _ = parts
     call = _tried(value)
+    actual = _arguments(call)
     inputs = _arguments(factory)
     register = _receiver(_tried(init), 'map_err')
-    return (path(_receiver(call, 'event_store')) == policy and
-            [text(a) for a in _arguments(call)] == [dsn, '"' + schema + '"', codec, ct]
+    if (path(_receiver(call, 'event_store')) == policy and len(actual) == 4
+            and [text(actual[0]), text(actual[2]), text(actual[3])] == [dsn, codec, ct]
             and mod.resolve(field(factory, 'function')) == 'dtf_serialization::Serializer::create_default'
             and len(inputs) == 2 and path(inputs[1]) == registry and bool(path(inputs[0]))
             and mod.resolve(field(register, 'function')) == mod.resolve(inputs[0]) + '::registry'
-            and not _arguments(register))
+            and not _arguments(register)):
+        return _sql_name(actual[1])
+    return None
 
 
 def _binding(mod, args, parts, context, handler):
@@ -211,7 +226,7 @@ def analyze(data, deps, *, command, query, context, handler, value, schema, view
     location = view.split('.')
     required = (command, query, 'open_view', 'wrong_context', 'read_error', 'backend')
     if (len(set(required)) != len(required) or len(location) != 3 or not all(
-            re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]{0,62}', name) for name in (*required, schema, *location))):
+            re.fullmatch(NAME, name) for name in (*required, schema, *location))):
         raise ValueError('Expected distinct entry names, a schema and schema.table.column')
     source = Source(data)
     root = source.tree.root_node
@@ -240,22 +255,29 @@ def analyze(data, deps, *, command, query, context, handler, value, schema, view
         reject('QG405', 'Expected the platform bus and no other transport or undeclared dependency', entry)
     if not {'//seedworks:dtf_seedworks', '//serialization:dtf_serialization'} <= set(canonical):
         reject('QG404', 'Expected direct SeedWorks and serialization dependencies', entry)
-    if not _reads(mod, factory, lookup, location):
+    read_args = _read_location(mod, factory, lookup)
+    read_at = [_sql_name(arg) for arg in read_args]
+    if read_at != location:
         reject('QG404', 'Query must use the declared read store, key and cancellation', lookup)
     args = _parameters(mod, entry, ['&' + POLICY, '&str', '&dtf_seedworks::DomainEvent<' + value + '>', '&' + CT])
     parts = _linear(entry, args, [False, False, True, True]) if args else None
-    if not parts or not _writer(mod, args, parts, schema):
+    write_schema = _writer_schema(mod, args, parts) if parts else None
+    if write_schema != schema:
         reject('QG404', 'Expected a direct Full ES factory with the supplied policy, DSN, codec and cancellation', entry)
-    if parts:
-        code = _binding(mod, args, parts, context, handler)
-        if code:
-            reject(code, 'Return publish_projected with the selected context, original event, writer and handler', entry)
+    binding_error = _binding(mod, args, parts, context, handler) if parts else None
+    if binding_error:
+        reject(binding_error, 'Return publish_projected with the selected context, original event, writer and handler', entry)
     # No hidden second call or alias outside the selected tail expression.
     calls = [n for n in walk(root) if n.type == 'identifier' and path(n) == 'publish_projected']
     if len(calls) != 1 or not parts:
         reject('QG405', 'Expected exactly one direct publish_projected in the command entry', entry)
     if roles or not _scope(mod, handler):
         reject('QG406', 'Bind both observer roles and open the same view in a new delivery scope', mod.types[handler])
+    elif not binding_error and read_at and all(read_at) and write_schema == read_at[0]:
+        # The handler forwards the command DSN to open_view. Compare the actual
+        # factory literals, not the independent manifest checked by QG404.
+        issues['QG310'] = diagnostic('QG310', f'Command and read stores share PostgreSQL schema "{write_schema}" '
+                                    'on the same DSN; use separate schemas', **position(read_args[0]))
     return [issues[key] for key in sorted(issues)]
 
 
@@ -267,6 +289,7 @@ def main(argv=None):
     for flag in ('target', *flags):
         parser.add_argument('--' + flag, required=True, action='append')
     parser.add_argument('--json', action='store_true')
+    parser.add_argument('--deny-warnings', action='store_true')
     args = parser.parse_args(argv)
     try:
         if any(len(getattr(args, key)) != 1 for key in ('target', *flags)):
@@ -284,8 +307,9 @@ def main(argv=None):
         print(f'Composition OK: {target} {args.command[0]}/{args.query[0]}, {args.context[0]} -> {args.view[0]}')
     else:
         for item in hits:
-            print(f"{args.module}:{item['line']}:{item['column']}: error {item['id']}: {item['formatted']} ({item['help']})")
-    return int(bool(hits))
+            print(f"{args.module}:{item['line']}:{item['column']}: {item['severity']} {item['id']}: "
+                  f"{item['formatted']} ({item['help']})")
+    return int(any(item['severity'] == 'error' or args.deny_warnings for item in hits))
 
 
 if __name__ == '__main__':

@@ -1,5 +1,6 @@
 use dtf_postgres::{Client, Error};
 use dtf_postgres::event::{Entry, EventLog, FullEventStore, Rehydrator, create_events};
+use dtf_postgres::rebuild::{EventProjector, RebuildStats, rebuild_full};
 use dtf_seedworks::{Cancellation, Command, Context, Model, ModelRepository, StoreError, ValueObject, Values};
 use dtf_serialization::json::{self, Json};
 
@@ -192,4 +193,58 @@ pub fn ambiguous_token_and_corrupt_history_fail_closed(dsn: &str) {
     assert_eq!(repo.history(id, &ct), Err(StoreError::Cancelled));
     assert_eq!(repo.through(id, 1, &ct), Err(StoreError::Cancelled));
     assert_eq!(repo.by_correlation([1; 16], &ct), Err(StoreError::Cancelled));
+}
+
+struct CheckBalance(usize);
+
+impl EventProjector<Balance> for CheckBalance {
+    fn project_from_entry(&mut self, e: &Entry, before: &Model<Balance>, after: &Model<Balance>, ct: &Cancellation)
+        -> Result<bool, StoreError<Error>>
+    {
+        ct.check()?;
+        let (key, previous, version, base, total) = match self.0 {
+            1 => (18, 0, 42, None, 100),
+            2 => (19, 0, 42, None, 10),
+            3 => (19, 42, 93, Some(Some(Balance(10))), 15),
+            4 => (19, 93, 120, Some(Some(Balance(15))), 13),
+            _ => panic!("unexpected entry"),
+        };
+        assert_eq!(before.key().id, [key; 16]);
+        assert_eq!(before.key().version, previous);
+        assert_eq!(before.values().get("Balance"), base.as_ref());
+        assert_eq!(after.key().id, [key; 16]);
+        assert_eq!(after.key().version, version);
+        assert_eq!(after.command(), &e.command);
+        assert_eq!(e.command.correlation_token, [7; 16]);
+        assert_eq!(after.values().get("Balance"), Some(&Some(Balance(total))));
+        Ok(false)
+    }
+}
+
+pub fn rebuild_uses_injected_fold_and_one_ordered_snapshot(dsn: &str) {
+    let ct = Cancellation::new();
+    let mut repo = store(dsn, "FoldLog");
+    repo.log().migrate().unwrap();
+    let run = |source: &mut FullEventStore<AddBalance>, append: bool| {
+        let mut calls = 0;
+        let mut other = store(dsn, "FoldLog");
+        let stats = rebuild_full(source, &ct, || {
+            calls += 1;
+            if append && calls == 1 { other.log().import(&entry(120, 7, -2))?; }
+            Ok(CheckBalance(calls))
+        }).unwrap();
+        assert_eq!(stats.processed, calls);
+        stats
+    };
+    assert_eq!(run(&mut repo, false), RebuildStats::default());
+    // Same token across streams and versions; neither insertion time nor token orders the fold.
+    repo.log().import(&entry(93, 7, 5)).unwrap();
+    repo.log().import(&entry(42, 7, 10)).unwrap();
+    let mut other = entry(42, 7, 100);
+    other.id = [18; 16];
+    repo.log().import(&other).unwrap();
+    assert_eq!(run(&mut repo, true), RebuildStats { processed: 3, updated: 0 });
+    assert_eq!(run(&mut repo, false), RebuildStats { processed: 4, updated: 0 });
+    assert_eq!(repo.by_correlation([7; 16], &ct), Err(StoreError::AmbiguousToken));
+    assert_eq!(repo.history([19; 16], &ct).unwrap()[2].values().get("Balance"), Some(&Some(Balance(13))));
 }

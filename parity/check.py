@@ -252,7 +252,7 @@ def report(cases, gates, diagnostics):
     require(len(expected_shape) == len(ORIGINS) == 20 and all(mapped.get(k) == v for k, v in expected_shape.items()),
             'Missing or substituted CodeShape analyzer case')
     require(set(partial) <= set(gates), 'Unknown QG')
-    require(not set(partial) & {'001', '107', '502', '604', '617', '618', '701'}, 'Cannot replace CI gates with case links')
+    require(not set(partial) & {'001', '107', '307', '308', '502', '604', '617', '618', '701'}, 'Cannot replace CI gates with case links')
     workflow = (ROOT / '.github/workflows/rattle.yml').read_text(encoding='utf-8')
     import bearer
     jwt = (ROOT / 'bearer/src/live.rt').read_text(encoding='utf-8')
@@ -277,10 +277,26 @@ def report(cases, gates, diagnostics):
     subscriptions = {k for k in native if k.startswith('eventbus::projection_subscription_')}
     scoped = {k for k, path in postgres.items() if '/live_projection.rt#' in path}
     subscribed = 'postgres::scoped_subscription_drops_each_session_and_skips_failed_write'
+    cancel = 'postgres::rebuild_honors_cancellation_and_drops_each_scope'
+    mixed = 'postgres::rebuild_reads_mixed_envelopes_and_advances_empty_delta'
+    invalid = 'postgres::rebuild_rejects_bad_entries_before_projection'
+    failed = 'postgres::rebuild_preserves_committed_prefix_on_sql_failure'
+    fold = 'postgres::rebuild_uses_injected_fold_and_one_ordered_snapshot'
+    replay = (ROOT / 'compat/postgres/Replay.cs').read_text(encoding='utf-8')
+    bridge = (ROOT / 'compat/postgres/Composition.cs').read_text(encoding='utf-8')
+    require({k for k, path in postgres.items() if '/live_rebuild.rt#' in path} == {cancel, mixed, invalid, failed}
+            and {mixed, invalid} <= set(partial.get('309', [])[1:]) and {mixed, fold} <= set(partial.get('312', [])[1:])
+            and 'postgres::composition_reads_committed_projection_without_writing_history' in partial.get('310', [])[1:]
+            and (ROOT / 'postgres/src/rebuild.rt').is_file() and 'Replay.Register(' in bridge and 'await Replay.Check(' in bridge
+            and all(name in replay for name in ('AddEventStoreRebuild<TestContext>', 'IEventProjector', 'RebuiltRattle',
+                                                'RebuiltDotnet', 'await service.RebuildAsync(', 'await retry.RebuildAsync('))
+            and 'rebuild_full(&mut full' in (ROOT / 'compat/postgres/src/main.rt').read_text(encoding='utf-8')
+            and 'timeout 360s bash postgres/live.sh bazel-bin/postgres/live ../source-dotnet' in workflow,
+            'Missing Full ES replay or mixed history controls')
     require(len(subscriptions) == 3 and len(scoped) == 2 and subscribed in scoped and
             all(all(partial.get(n, [])[1:].count(k) == 1 for k in subscriptions | {subscribed})
                 for n in ('304', '406')) and
-            Counter(partial.get('313', [])[1:]) == Counter(scoped | {
+            Counter(partial.get('313', [])[1:]) == Counter(scoped | {cancel,
                 'eventbus::projection_scopes_release_before_success_or_failure_and_skip_failed_open'}) and
             "'--storage', source" in (ROOT / 'compat/analyzers/verify.py').read_text(encoding='utf-8') and
             (ROOT / 'compat/analyzers/StorageControls.cs').is_file(), 'Missing storage or subscription evidence')
@@ -313,7 +329,10 @@ def report(cases, gates, diagnostics):
                                ('interfaces', ['compiled_clients', 'platform_copies_still_match_real_traits', 'warning_cli']),
                                ('bearer', ['strict_host_and_different_policy', 'registration', 'protected_dispatch', 'warning_cli']),
                                ('actions', ['journal_and_catalog', 'real_api_mutations', 'parser_boundaries_and_disguised_sites']),
-                               ('composition', ['graph', 'store_bindings', 'bus_and_receipt', 'projection_and_connection'])]:
+                               ('composition', ['graph', 'store_bindings', 'bus_and_receipt', 'projection_and_connection',
+                                                'shared_schema_cli', 'shared_schema_requires_connected_factories']),
+                               ('rebuild', ['registered_projector', 'source_and_cancellation', 'snapshot_and_recorded_version',
+                                            'scope_and_write_result', 'cli_and_invalid_inputs'])]:
         tests = (ROOT / f'analyzers/test_{analyzer}.py').read_text(encoding='utf-8')
         require((ROOT / f'analyzers/{analyzer}.py').is_file() and all(f'def test_{case}(' in tests for case in controls),
                 f'Missing {analyzer} analyzer controls')
@@ -321,7 +340,8 @@ def report(cases, gates, diagnostics):
     originals = [k for k, (p, _) in cases.items() if p == 'EventBus.InMemory.Tests']
     require((ROOT / 'postgres/src/liveprogram.rt').is_file() and (ROOT / 'compat/postgres/Composition.cs').is_file()
             and len(originals) == 3 and all(mapped[k].startswith('eventbus::') for k in originals)
-            and all(name in verify_pg for name in ['EF composition OK', 'EventBus.InMemory.Tests',
+            and all(name in verify_pg for name in ['EF composition OK: cancelled at 42, resumed to 93; both rebuilds match incremental',
+                                                   'Rattle exchange OK: Full ES rebuild writes 2 then 0', 'EventBus.InMemory.Tests',
                                                    "check_trx(work / 'bus.trx', suites[suite])", 'database_groups(suites)'])
             and 'await Composition.Check(' in (ROOT / 'compat/postgres/Program.cs').read_text(encoding='utf-8'),
             'Missing source DI or InMemory check')
@@ -359,7 +379,9 @@ def report(cases, gates, diagnostics):
             '-m analyzers.invariants parity/invariants/src/clean --command Adjust',
             '-m analyzers.interfaces parity/interfaces/src/clean --context Counts --deny-warnings',
             '//parity/stores:store_clients', '//parity/writeback:writeback_clients', '//parity/vo_serialization:vo_clients',
-            'analyzers.test_stores', 'analyzers.test_writeback', 'analyzers.test_vo_serialization',
+            'analyzers.test_stores', 'analyzers.test_writeback', 'analyzers.test_vo_serialization', 'analyzers.test_rebuild',
+            '-m analyzers.rebuild postgres/src/live_flow.rt --entry rebuild_view --projector SnapshotProjector '
+            '--value dtf_serialization::Scalar --deny-warnings',
             '-m analyzers.stores postgres/src/liveprogram.rt --event deliver --read open_view',
             '-m analyzers.writeback postgres/src/liveprogram.rt --handler CountsEventHandler',
             '-m analyzers.writeback postgres/src/live_flow.rt --entry persist_delta',
@@ -380,7 +402,7 @@ def report(cases, gates, diagnostics):
             'query --output=streamed_jsonproto //postgres:all > "$RUNNER_TEMP/postgres.jsonl"',
             '-m analyzers.composition postgres/src/liveprogram.rt "$RUNNER_TEMP/postgres.jsonl" --target //postgres:live_program '
             '--command deliver --query find --context Counts --handler CountsEventHandler --value dtf_serialization::Scalar '
-            '--schema Composed --view ReadModel.ComposedCounts.Amount', '-m analyzers.test_composition "$RUNNER_TEMP/postgres.jsonl"',
+            '--schema Composed --view ReadModel.ComposedCounts.Amount --deny-warnings', '-m analyzers.test_composition "$RUNNER_TEMP/postgres.jsonl"',
             'dotnet build -c Release ../source-dotnet/Examples/EventBus.InMemory.Tests/DigiTFactory.Libraries.EventBus.InMemory.Tests.csproj',
             '-m analyzers.read_models "$service/src/Journal.InternalContracts/Record.rt" --context JournalContext --model RecordReadModel',
             '-m analyzers.projections postgres/src/live_projection.rt --context Counts --handler CountsEventHandler '
@@ -569,6 +591,11 @@ def report(cases, gates, diagnostics):
         f'[чередование двух сессий на PostgreSQL]({postgres[delayed]}). '
         '[Подписка и replay](../postgres/src/live_projection.rt) проверяют выход из каждой сессии по PID. '
         'Это не проверка контейнера DI или всех транзитивных зависимостей обработчика.', '',
+        'QG-307/308: профиль Full ES с одной версионной строкой на ID, `Serializer` и прямым проектором. '
+        '[Клиент Rattle](../compat/postgres/src/main.rt) и [исходный Rebuild через DI](../compat/postgres/Replay.cs) '
+        'читают общий журнал 42 → 93. Сравнение трёх таблиц включает версии и все значения VO; отдельно — '
+        'отказ DI без проектора, отмена после 42, завершение и повтор. Совпадение на этом профиле не проверяет '
+        'многотабличные проекции сервиса, бизнес-правила слияния или все вызовы из приложения.', '',
         'QG-403–406: [действия](../analyzers/actions.py) и [подмены Journal](../analyzers/test_actions.py) проверяют '
         'две ветки API. У отдельного [клиента PostgreSQL](../postgres/src/liveprogram.rt) проверяются '
         '[прямые зависимости и вызовы](../analyzers/composition.py), [подмены](../analyzers/test_composition.py) и '
@@ -729,6 +756,17 @@ def report(cases, gates, diagnostics):
                     expected.add('вне области')
                 require(kinds == expected, f'Need analyzer controls {expected}: QG-{number}')
             status = 'Частично: ' + note + '. ' + ', '.join(link(name, number) for name in names)
+        elif number in ('307', '308'):
+            if number == '307':
+                note = 'Full ES → одна версия MV на ID, подключение проектора, пошаговое применение = чистый Rebuild, повтор и отказ'
+                checks = ['postgres::durable_queue_rebuild_and_redelivery_match', 'testing::rebuild_when_different_should_report_mismatch',
+                          'postgres::backlog_leaves_a_durable_tail', fold, failed, cancel]
+            else:
+                note = 'путь Entry.json → Serializer → project_from_entry для версионной MV, включая смешанный JSONB и отказ до открытия сессии'
+                checks = [mixed, invalid, 'postgres::failed_projection_recovers_without_resending_command']
+            status = ('Проверяется в Rattle: ' + note + '. [API](../postgres/src/rebuild.rt), '
+                      '[привязка](../analyzers/rebuild.py), [подмены](../analyzers/test_rebuild.py), '
+                      '[сверка с EF](../compat/postgres/Replay.cs), ' + ', '.join(link(k) for k in checks))
         elif number in ('001', '107', '502'):
             layer = {'001': 'Domain', '107': 'DomainServices', '502': 'InternalContracts'}[number]
             build = f'identity/BC-Journal/src/Journal.{layer}/BUILD.bazel'

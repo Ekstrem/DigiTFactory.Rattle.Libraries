@@ -10,6 +10,7 @@ mod live_strategy;
 mod live_connect;
 mod live_once;
 mod live_projection;
+mod live_rebuild;
 mod live_composition;
 mod live_soft_delete;
 
@@ -138,6 +139,16 @@ fn main() {
     println!("ok postgres::scoped_subscription_drops_each_session_and_skips_failed_write");
     live_projection::scoped_replay_releases_failed_and_redundant_writes(&dsn);
     println!("ok postgres::scoped_replay_releases_failed_and_redundant_writes");
+    live_event::rebuild_uses_injected_fold_and_one_ordered_snapshot(&dsn);
+    println!("ok postgres::rebuild_uses_injected_fold_and_one_ordered_snapshot");
+    live_rebuild::rebuild_reads_mixed_envelopes_and_advances_empty_delta(&dsn);
+    println!("ok postgres::rebuild_reads_mixed_envelopes_and_advances_empty_delta");
+    live_rebuild::rebuild_rejects_bad_entries_before_projection(&dsn);
+    println!("ok postgres::rebuild_rejects_bad_entries_before_projection");
+    live_rebuild::rebuild_preserves_committed_prefix_on_sql_failure(&dsn);
+    println!("ok postgres::rebuild_preserves_committed_prefix_on_sql_failure");
+    live_rebuild::rebuild_honors_cancellation_and_drops_each_scope(&dsn);
+    println!("ok postgres::rebuild_honors_cancellation_and_drops_each_scope");
     live_composition::composition_policy_rejects_bad_inputs_before_use(&dsn);
     println!("ok postgres::composition_policy_rejects_bad_inputs_before_use");
     live_composition::composition_rejects_failed_save_and_keeps_projection_errors(&dsn);

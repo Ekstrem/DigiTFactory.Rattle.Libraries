@@ -1,0 +1,167 @@
+//! Standalone PostgreSQL checks for typed projection from persisted JSONB.
+use crate::live_flow::{Snapshot, SnapshotProjector, change};
+use dtf_postgres::{Client, Error};
+use dtf_postgres::event::{Entry, EventLog, FullEventStore, Rehydrator};
+use dtf_postgres::read::ReadStore;
+use dtf_postgres::rebuild::{EventProjector, RebuildStats, rebuild_full};
+use dtf_seedworks::{Cancellation, Command, EventWriter, Model, ModelRepository, ReadRepository, Row, StoreError, Values};
+use dtf_serialization::{Error as WireError, Kind, Scalar, ScalarCodec, Serializer};
+use std::cell::Cell;
+
+fn legacy(version: i64, data: Option<&str>) -> Entry {
+    let command = Command { name: "Import".to_string(), subject: "test".to_string(),
+        correlation_token: [8; 16], version };
+    Entry { id: [11; 16], context: "Scalar".to_string(), command, json: data.map(|s| s.to_string()),
+        result: None, created_at: None }
+}
+
+fn source(dsn: &str, schema: &str) -> FullEventStore<Serializer<ScalarCodec>> {
+    let mut registry = ScalarCodec::registry().unwrap();
+    registry.register_read_alias("Number.V1", Kind::Int).unwrap();
+    let mut log = EventLog::new(Client::connect(dsn).unwrap(), schema).unwrap();
+    log.migrate().unwrap();
+    FullEventStore::new(log, Serializer::create_default(ScalarCodec, registry))
+}
+
+fn target(dsn: &str, name: &str) -> Result<SnapshotProjector, Error> {
+    ReadStore::new(Client::connect(dsn)?, "ReadModel", name, "Snapshot", Snapshot).map(SnapshotProjector)
+}
+
+pub fn rebuild_reads_mixed_envelopes_and_advances_empty_delta(dsn: &str) {
+    let mut repo = source(dsn, "HistoricalLog");
+    let ct = Cancellation::new();
+    let first = legacy(42, Some(r#"{"count":{"$type":"Number.V1","value":{"Value":7}},
+        "label":{"$type":"str","value":{"Value":"История"}},"ok":{"$type":"bool","value":{"Value":true}}}"#));
+    let id = first.id;
+    repo.log().import(&first).unwrap();
+    repo.log().import(&legacy(46, Some("{}"))).unwrap();
+    let old = repo.through(id, 46, &ct).unwrap().unwrap();
+    let pending = change(&old, 50, 9, 7);
+    assert!(pending.changes().is_empty());
+    repo.save(pending.event().unwrap()).unwrap();
+    let mut view = target(dsn, "Mixed").unwrap().0;
+    view.migrate().unwrap();
+    let mut expected = Values::new();
+    expected.insert("count".to_string(), Some(Scalar::Int(7)));
+    expected.insert("label".to_string(), Some(Scalar::Text("История".to_string())));
+    expected.insert("ok".to_string(), Some(Scalar::Bool(true)));
+    assert_eq!(rebuild_full(&mut repo, &ct, || target(dsn, "Mixed")),
+        Ok(RebuildStats { processed: 3, updated: 3 }));
+    assert_eq!(view.get(id, &ct), Ok(Some(Row { id, version: 50, data: expected.clone() })));
+    let changed = change(pending.candidate(), 93, 10, 15);
+    repo.save(changed.event().unwrap()).unwrap();
+    expected.insert("count".to_string(), Some(Scalar::Int(15)));
+    for updated in [1, 0] {
+        assert_eq!(rebuild_full(&mut repo, &ct, || target(dsn, "Mixed")),
+            Ok(RebuildStats { processed: 4, updated }));
+        assert_eq!(view.get(id, &ct), Ok(Some(Row { id, version: 93, data: expected.clone() })));
+        assert_eq!(repo.log().count(id), Ok(4));
+    }
+}
+
+pub fn rebuild_rejects_bad_entries_before_projection(dsn: &str) {
+    let ct = Cancellation::new();
+    let mut wrong = legacy(42, Some("[]"));
+    wrong.context = "Other".to_string();
+    let invalid = |e| StoreError::Backend(Error::Serialization(e));
+    for (schema, row, expected) in [
+        ("ZeroVersion", legacy(0, Some("[]")), StoreError::Conflict),
+        ("NegativeVersion", legacy(-1, None), StoreError::Conflict),
+        ("WrongContext", wrong, StoreError::WrongStream),
+        ("MissingData", legacy(42, None), StoreError::Backend(Error::InvalidData)),
+        ("MissingType", legacy(42, Some(r#"{"a":{"value":{"Value":7}}}"#)), invalid(WireError::Malformed)),
+        ("OldEmptyVo", legacy(42, Some(r#"{"a":{"$type":"int","value":{}}}"#)), invalid(WireError::Payload)),
+        ("EmptyVo", legacy(42, Some(r#"[{"key":"a","type":"int","payload":{}}]"#)), invalid(WireError::Payload)),
+        ("Mistyped", legacy(42, Some(r#"[{"key":"a","type":"int","payload":{"value":true}}]"#)), invalid(WireError::Payload)),
+        ("UnknownAlias", legacy(42, Some(r#"[{"key":"x","type":"int","payload":{"value":1}},
+            {"key":"y","type":"foreign","payload":{"value":2}}]"#)), invalid(WireError::UnknownType)),
+    ] {
+        let mut repo = source(dsn, schema);
+        repo.log().import(&row).unwrap();
+        repo.log().import(&legacy(93, Some("[]"))).unwrap();
+        let actual = rebuild_full(&mut repo, &ct, || -> Result<SnapshotProjector, Error> {
+            panic!("invalid entry or later row reached scope factory")
+        });
+        assert_eq!(actual, Err(expected));
+        assert_eq!(repo.log().count(row.id), Ok(2));
+    }
+}
+
+pub fn rebuild_preserves_committed_prefix_on_sql_failure(dsn: &str) {
+    let ct = Cancellation::new();
+    let id = [6; 16];
+    let mut repo = source(dsn, "BrokenReplay");
+    let mut view = target(dsn, "RetryReplay").unwrap().0;
+    view.migrate().unwrap();
+    let a = change(&Model::empty(id), 42, 1, 10);
+    let b = change(a.candidate(), 50, 2, 10);
+    let c = change(b.candidate(), 93, 3, 20);
+    for result in [&a, &b, &c] { repo.save(result.event().unwrap()).unwrap(); }
+    let mut admin = Client::connect(dsn).unwrap();
+    admin.query(r#"ALTER TABLE "ReadModel"."RetryReplay" ADD CONSTRAINT no_50 CHECK ("Version" <> 50)"#, &[]).unwrap();
+    let mut opens = 0;
+    let result = rebuild_full(&mut repo, &ct, || { opens += 1; target(dsn, "RetryReplay") });
+    assert_eq!(result, Err(StoreError::Backend(Error::Server(*b"23514"))));
+    assert_eq!(opens, 2);
+    assert_eq!(view.get(id, &ct), Ok(Some(Row { id, version: 42, data: a.candidate().values().clone() })));
+    admin.query(r#"ALTER TABLE "ReadModel"."RetryReplay" DROP CONSTRAINT no_50"#, &[]).unwrap();
+    for updated in [2, 0] {
+        assert_eq!(rebuild_full(&mut repo, &ct, || target(dsn, "RetryReplay")),
+            Ok(RebuildStats { processed: 3, updated }));
+        assert_eq!(view.get(id, &ct), Ok(Some(Row { id, version: 93, data: c.candidate().values().clone() })));
+        assert_eq!(repo.log().count(id), Ok(3));
+    }
+}
+
+struct StopFold(Cancellation);
+
+impl Rehydrator for StopFold {
+    type Value = Scalar;
+    fn apply(&self, _: &Model<Scalar>, _: &Entry) -> Result<Values<Scalar>, Error> {
+        self.0.cancel();
+        Ok(Values::new())
+    }
+}
+
+struct CancelScope<'a> { drops: &'a Cell<usize>, calls: &'a Cell<usize> }
+
+impl Drop for CancelScope<'_> {
+    fn drop(&mut self) { self.drops.set(self.drops.get() + 1); }
+}
+
+impl EventProjector<Scalar> for CancelScope<'_> {
+    fn project_from_entry(&mut self, _: &Entry, _: &Model<Scalar>, _: &Model<Scalar>, ct: &Cancellation)
+        -> Result<bool, StoreError<Error>>
+    {
+        self.calls.set(self.calls.get() + 1);
+        ct.cancel();
+        Ok(false)
+    }
+}
+
+pub fn rebuild_honors_cancellation_and_drops_each_scope(dsn: &str) {
+    let mut repo = source(dsn, "CancelReplay");
+    repo.log().import(&legacy(42, Some("[]"))).unwrap();
+    let drops = Cell::new(0);
+    let calls = Cell::new(0);
+    let scope = || Ok(CancelScope { drops: &drops, calls: &calls });
+    let ct = Cancellation::new();
+    let mut stop = FullEventStore::new(EventLog::new(Client::connect(dsn).unwrap(), "CancelReplay").unwrap(),
+        StopFold(ct.clone()));
+    assert_eq!(rebuild_full(&mut stop, &ct, scope), Err(StoreError::Cancelled));
+    assert!(ct.is_cancelled());
+    assert_eq!(rebuild_full(&mut repo, &ct, scope), Err(StoreError::Cancelled));
+    assert_eq!((calls.get(), drops.get()), (0, 0));
+    let ct = Cancellation::new();
+    assert_eq!(rebuild_full(&mut repo, &ct, || { ct.cancel(); scope() }), Err(StoreError::Cancelled));
+    assert_eq!((calls.get(), drops.get()), (0, 1));
+    let ct = Cancellation::new();
+    assert_eq!(rebuild_full(&mut repo, &ct, scope), Ok(RebuildStats { processed: 1, updated: 0 }));
+    assert!(ct.is_cancelled());
+    assert_eq!((calls.get(), drops.get()), (1, 2));
+    repo.log().import(&legacy(93, Some("[]"))).unwrap();
+    let ct = Cancellation::new();
+    assert_eq!(rebuild_full(&mut repo, &ct, scope), Err(StoreError::Cancelled));
+    assert!(ct.is_cancelled());
+    assert_eq!((calls.get(), drops.get()), (2, 3));
+}

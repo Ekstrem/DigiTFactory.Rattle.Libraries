@@ -32,6 +32,7 @@ static class Composition
             e.Flatten().InnerExceptions[0].Message.Contains("IEventStreamRehydrator", StringComparison.Ordinal)) { }
 
         services.AddSingleton<IEventStreamRehydrator<TestContext, HistoryModel>>(new ApplyDelta(serializer));
+        Replay.Register(services, options, connection, serializer);
         await using var container = services.BuildServiceProvider(options);
         var bus = container.GetRequiredService<InMemoryEventBus>();
         using var a = container.CreateScope();
@@ -63,6 +64,7 @@ static class Composition
         if (!history.Select(x => x.Version).SequenceEqual(new long[] { 42, 93 }) || history[0].CorrelationToken != token
             || row?.Version != 93 || !Equals(serializer.Deserialize(row.Snapshot)["count"], new IntVo(15)))
             throw new InvalidDataException("The configured stores did not see the exchanged data");
+        await Replay.Check(first, second, serializer, row);
 
         var consumer = first.GetRequiredService<IEventBusConsumer>();
         var producer = second.GetRequiredService<IEventBusProducer>();

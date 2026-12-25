@@ -22,24 +22,36 @@ DEPS = {BUS, PG, '//serialization:dtf_serialization', '//seedworks:dtf_seedworks
         '@rattle//library/core:core', '@rattle//library/std:std'}
 PARAMS = dict(command='deliver', query='find', context='Counts', handler='CountsEventHandler',
               value='dtf_serialization::Scalar', schema='Composed', view='ReadModel.ComposedCounts.Amount')
+SHARED = PROGRAM.replace('"ReadModel"', '"Composed"')
+SHARED_VIEW = 'Composed.ComposedCounts.Amount'
 
 
-def run(rows, *extra):
+def run(rows, *extra, program=None, **overrides):
     out, err = io.StringIO(), io.StringIO()
     with TemporaryDirectory() as temp, redirect_stdout(out), redirect_stderr(err):
         file = Path(temp) / 'dump.jsonl'
         file.write_text(''.join(_lines(rows)), encoding='utf-8')
-        flags = [opt for key, value in PARAMS.items() for opt in ('--' + key, value)]
-        code = composition.main([str(SOURCE), str(file), '--target', TARGET, *flags, *extra])
+        module = SOURCE
+        if program is not None:  # Synthetic CLI test only; never edit the compiled fixture.
+            (Path(temp) / 'MODULE.bazel').touch()
+            module = Path(temp) / 'postgres/src/liveprogram.rt'
+            module.parent.mkdir(parents=True)
+            module.write_text(program, encoding='utf-8')
+        flags = [opt for key, value in dict(PARAMS, **overrides).items() for opt in ('--' + key, value)]
+        code = composition.main([str(module), str(file), '--target', TARGET, *flags, *extra])
     return code, out.getvalue(), err.getvalue()
 
 
 def check_query(rows):
     # Execute on the actual Bazel query in CI, not a reconstruction from BUILD.
-    code, out, err = run(rows, '--json')
+    code, out, err = run(rows, '--json', '--deny-warnings')
     if code or err or json.loads(out)['diagnostics'] or {
             name.replace('@@rattle+//', '@rattle//') for name in json.loads(out)['dependencies']} != DEPS:
         raise ValueError('Unexpected product graph or wiring: ' + out + err)
+    for changed in ({'schema': 'ReadModel'}, {'view': SHARED_VIEW}):
+        code, out, err = run(rows, '--json', **changed)
+        if code != 1 or err or [d['id'] for d in json.loads(out)['diagnostics']] != ['QG404']:
+            raise ValueError(f'Manifest alone cannot establish a shared schema: {out}{err}')
     for old, new, gate in [(BUS, '', 'QG405'), (PG, '', 'QG404'), (BUS, '//broker:dtf_eventbus', 'QG405'),
                           ('', '@other//rabbitmq:client', 'QG405'), ('', '//service:other', 'QG405')]:
         changed = deepcopy(rows)
@@ -69,11 +81,11 @@ def check_link(rows):
 
 
 class Composition(unittest.TestCase):
-    def mutate(self, gate, edits):
+    def mutate(self, gate, edits, program=PROGRAM, **overrides):
         for before, after in edits:
             with self.subTest(before=before, after=after):
-                self.assertEqual(PROGRAM.count(before), 1)
-                rows = composition.analyze(PROGRAM.replace(before, after).encode(), DEPS, **PARAMS)
+                self.assertEqual(program.count(before), 1)
+                rows = composition.analyze(program.replace(before, after).encode(), DEPS, **dict(PARAMS, **overrides))
                 self.assertEqual([d['id'] for d in rows], [gate])
                 self.assertEqual(rows[0]['severity'], 'error')
                 self.assertGreater(rows[0]['column'], 0)
@@ -111,8 +123,12 @@ class Composition(unittest.TestCase):
         for text in (PROGRAM, PROGRAM.replace('ConnectPolicy', 'Policy').replace('ConnectError, Policy,',
                      'ConnectError, ConnectPolicy as Policy,'), PROGRAM.replace('let mut store', 'let mut journal')
                      .replace('&mut store', '&mut journal').replace('let mut view', 'let mut mv').replace('view.get(id', 'mv.get(id'),
+                     PROGRAM.replace('dsn: &str', 'endpoint: &str', 1).replace('read_store(dsn,', 'read_store(endpoint,'),
                      PROGRAM.replace('::dtf_eventbus::publish_projected', '::dtf_eventbus::/*RabbitMQ*/publish_projected')):
             self.assertEqual(composition.analyze(text.encode(), DEPS, **PARAMS), [])
+            shared = text.replace('"ReadModel"', '"Composed"')
+            rows = composition.analyze(shared.encode(), DEPS, **dict(PARAMS, view=SHARED_VIEW))
+            self.assertEqual([d['id'] for d in rows], ['QG310'])
 
     def test_store_bindings(self):
         self.mutate('QG404', [('"Composed"', '"Other"'), ('"ComposedCounts"', '"Other"'),
@@ -121,6 +137,57 @@ class Composition(unittest.TestCase):
                               ('codec, ct)?', 'codec, &Cancellation::new())?'), ('view.get(id, ct)', 'view.get([0; 16], ct)'),
                               ('view.get(id, ct)', 'Ok(None)'), ('open_view(policy, dsn, ct)', 'open_view(policy, "", ct)'),
                               ('Serializer::create_default', 'other::Serializer::create_default')])
+
+    def test_only_exact_quoted_schema_names_collide(self):
+        for writer, reader, expected in [('Composed', 'Composed2', []), ('ComposedX', 'Composed', []),
+                                         ('Composed', 'composed', []), ('ComposedCounts', 'ReadModel', []),
+                                         ('Amount', 'ReadModel', []), ('_Log', '_Log', ['QG310'])]:
+            with self.subTest(writer=writer, reader=reader):
+                source = PROGRAM.replace('"Composed"', f'"{writer}"').replace('"ReadModel"', f'"{reader}"')
+                params = dict(PARAMS, schema=writer, view=reader + '.ComposedCounts.Amount')
+                rows = composition.analyze(source.encode(), DEPS, **params)
+                self.assertEqual([d['id'] for d in rows], expected)
+
+    def test_shared_schema_requires_connected_factories(self):
+        self.mutate('QG404', [('event_store(dsn,', 'event_store("",'), ('read_store(dsn,', 'read_store("",'),
+                              ('read_store(dsn,', 'read_store(::dsn,'),
+                              ('open_view(policy, dsn, ct)', 'open_view(policy, "", ct)'),
+                              ('event_store(dsn, "Composed"', 'event_store(dsn, schema_name'),
+                              ('read_store(dsn, "Composed"', 'read_store(dsn, schema_name')], SHARED, view=SHARED_VIEW)
+        self.mutate('QG405', [('::dtf_eventbus::publish_projected', '::other::publish_projected')],
+                    SHARED, view=SHARED_VIEW)
+        self.mutate('QG406', [('dsn: dsn.to_string()', 'dsn: String::new()'),
+                              ('&self.policy, &self.dsn, &ct', '&self.policy, "", &ct'),
+                              ('&mut store, &mut handler', '&mut other, &mut handler')], SHARED, view=SHARED_VIEW)
+
+    def test_actual_collision_does_not_hide_other_errors(self):
+        for source in (SHARED, PROGRAM.replace('"Composed"', '"ReadModel"')):
+            rows = composition.analyze(source.encode(), DEPS, **PARAMS)  # Original manifest is now stale.
+            self.assertEqual([d['id'] for d in rows], ['QG310', 'QG404'])
+        rows = _crate(TARGET, DEPS | {'//bus:alias'}, 'src/liveprogram.rt') + _crate(PG, [], 'src/lib.rt')
+        code, out, err = run(rows, '--json', program=SHARED, view=SHARED_VIEW)
+        self.assertEqual((code, err), (1, ''))
+        self.assertEqual([d['id'] for d in json.loads(out)['diagnostics']], ['QG310', 'QG405'])
+
+    def test_shared_schema_cli(self):
+        rows = _crate(TARGET, DEPS, 'src/liveprogram.rt') + _crate(PG, [], 'src/lib.rt')
+        base = 'https://github.com/Ekstrem/DigiTFactory.Libraries/blob/'
+        doc = '/Docs/qg/04-storage.md#qg-310'
+        for extra, expected in (([], 0), (['--deny-warnings'], 1)):
+            code, out, err = run(rows, '--json', *extra, program=SHARED, view=SHARED_VIEW)
+            self.assertEqual((code, err), (expected, ''))
+            warning, = json.loads(out)['diagnostics']
+            self.assertEqual((warning['id'], warning['severity']), ('QG310', 'warning'))
+            line = SHARED.splitlines()[warning['line'] - 1]
+            self.assertIn('read_store(', line)
+            self.assertEqual(warning['column'], line.index('"Composed"') + 1)
+            self.assertIn('"Composed"', warning['message'])
+            self.assertEqual(warning['help_uri'], base + 'master' + doc)
+            self.assertEqual(warning['help'], base + '86813b39ba50c00189b926cfbf6f0d57c764bc05' + doc)
+            self.assertEqual(warning['formatted'], warning['message'] + ' | QG: ' + warning['help_uri'])
+            code, out, err = run(rows, *extra, program=SHARED, view=SHARED_VIEW)
+            self.assertEqual((code, err), (expected, ''))
+            self.assertTrue(out.endswith(f": warning QG310: {warning['formatted']} ({warning['help']})\n"))
 
     def test_bus_and_receipt(self):
         self.mutate('QG405', [('::dtf_eventbus::publish_projected', '::other::publish_projected'),

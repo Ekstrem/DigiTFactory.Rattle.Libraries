@@ -177,6 +177,17 @@ pub trait Rehydrator {
     fn apply(&self, before: &Model<Self::Value>, entry: &Entry) -> Result<Values<Self::Value>, Error>;
 }
 
+// Both per-stream reads and cross-stream rebuild must use the configured fold.
+pub(crate) fn rehydrate<R: Rehydrator>(codec: &R, before: &Model<R::Value>, entry: &Entry)
+    -> Result<Model<R::Value>, StoreError<Error>>
+{
+    if entry.context != R::Value::context().name || entry.id != before.key().id {
+        return Err(StoreError::WrongStream);
+    }
+    let values = codec.apply(before, entry).map_err(StoreError::Backend)?;
+    Ok(Model::new(entry.id, entry.command.clone(), values))
+}
+
 /// Default replacement-delta semantics. JSONB is not a storage format for raw Base64.
 impl<C: Codec> Rehydrator for Serializer<C> {
     type Value = C::Value;
@@ -207,11 +218,9 @@ impl<R: Rehydrator> FullEventStore<R> {
         for i in 0..rows.len() {
             ct.check()?;
             let entry = decode(rows, i).map_err(StoreError::Backend)?;
-            if entry.context != R::Value::context().name { return Err(StoreError::WrongStream); }
             let empty = Model::empty(entry.id);
             let before = last.as_ref().unwrap_or(&empty);
-            let values = self.rehydrator.apply(before, &entry).map_err(StoreError::Backend)?;
-            let after = Model::new(entry.id, entry.command, values);
+            let after = rehydrate(&self.rehydrator, before, &entry)?;
             observe(&after);
             last = Some(after);
         }

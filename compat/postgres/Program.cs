@@ -33,7 +33,7 @@ const string Name = "Привет O'Brien 🦀";
 if (args[0] == "composition")
 {
     await Composition.Check(connection, serializer, id, first);
-    Console.WriteLine("EF composition OK");
+    Console.WriteLine("EF composition OK: cancelled at 42, resumed to 93; both rebuilds match incremental");
     return;
 }
 if (args[0] == "seed")

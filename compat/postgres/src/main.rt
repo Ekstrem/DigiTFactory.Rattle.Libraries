@@ -1,11 +1,12 @@
 #![dialect(Rust)]
 
 use dtf_postgres::{Client, Error};
-use dtf_postgres::event::{EventLog, FullEventStore};
+use dtf_postgres::event::{Entry, EventLog, FullEventStore};
 use dtf_postgres::read::{ReadCodec, ReadStore};
+use dtf_postgres::rebuild::{EventProjector, RebuildStats, rebuild_full};
 use dtf_postgres::strategy::{SnapshotStore, StateStore};
 use dtf_seedworks::{Cancellation, Check, Command, EventWriter, Model, ModelRepository,
-    ReadModelStore, ReadRepository, Row, Rules, Values, commit};
+    ReadModelStore, ReadRepository, Row, Rules, StoreError, Values, commit};
 use dtf_serialization::{Scalar, ScalarCodec, Serializer, guid};
 
 struct Snapshot(Serializer<ScalarCodec>);
@@ -17,6 +18,25 @@ impl ReadCodec for Snapshot {
     }
     fn decode(&self, wire: &str) -> Result<Values<Scalar>, Error> {
         self.0.deserialize(wire).map_err(Error::Serialization)
+    }
+}
+
+struct Rebuilt(ReadStore<Snapshot>);
+
+impl EventProjector<Scalar> for Rebuilt {
+    fn project_from_entry(&mut self, e: &Entry, before: &Model<Scalar>, after: &Model<Scalar>, ct: &Cancellation)
+        -> Result<bool, StoreError<Error>>
+    {
+        assert_eq!(e.id, after.key().id);
+        assert_eq!(e.command, *after.command());
+        let expected = match e.command.version {
+            42 => (0, "Success", "writer .NET"),
+            93 => (42, "WithWarnings", "writer Rattle"),
+            _ => panic!("expected only the exchanged Full ES rows"),
+        };
+        assert_eq!((before.key().version, e.result.as_deref().unwrap(), e.command.subject.as_str()), expected);
+        let row = Row { id: e.id, version: e.command.version, data: after.values().clone() };
+        self.0.upsert_if_newer(row, ct)
     }
 }
 
@@ -83,5 +103,14 @@ fn main() {
     assert_eq!(full.by_correlation(update.candidate().key().correlation_token, &ct), Ok(None));
     assert_eq!(full.history(id, &ct), Ok(vec![old, next]));
     assert_eq!(full.history(state_id, &ct), Ok(Vec::new()));
-    println!("Rattle exchange OK");
+    let open = || ReadStore::new(Client::connect(&dsn)?, "ReadModel", "RebuiltRattle", "Snapshot", Snapshot(codec()));
+    let mut rebuilt = open().unwrap();
+    rebuilt.migrate().unwrap();
+    for updated in [2, 0] {
+        assert_eq!(rebuild_full(&mut full, &ct, || open().map(Rebuilt)),
+            Ok(RebuildStats { processed: 2, updated }));
+        assert_eq!(rebuilt.count(&ct), Ok(1));
+        assert_eq!(rebuilt.get(id, &ct), view.get(id, &ct));
+    }
+    println!("Rattle exchange OK: Full ES rebuild writes 2 then 0");
 }

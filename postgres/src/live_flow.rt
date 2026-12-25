@@ -1,15 +1,15 @@
 //! A small real composition root. Each worker opens its own local connection.
 use dtf_eventbus::{AggregateProvider, CommandQueue, DeliveryError, Projection, with_scope};
 use dtf_postgres::{Client, Error};
-use dtf_postgres::event::{Entry, EventLog, FullEventStore, Rehydrator};
+use dtf_postgres::event::{Entry, EventLog, FullEventStore};
 use dtf_postgres::read::{ReadCodec, ReadStore};
+use dtf_postgres::rebuild::{EventProjector, RebuildStats, rebuild_full};
 use dtf_postgres::strategy::{SnapshotStore, StateStore};
 use dtf_seedworks::{AggregateResult, Cancellation, Check, Command, DomainEvent, EventWriter, Guid,
     Model, ModelRepository, Outcome, Page, ReadModelStore, ReadRepository, Row, Rules, StoreError, Values,
     Version, commit, load};
 use dtf_serialization::{Scalar, ScalarCodec, Serializer, guid};
 use dtf_testing::ProjectionCheck;
-use std::collections::BTreeMap;
 use std::sync::mpsc;
 use std::thread;
 
@@ -275,24 +275,30 @@ fn rebuild(dsn: &str, schema: &str, table: &str) -> Result<usize, StoreError<Err
     replay(dsn, schema, || view(dsn, table))
 }
 
-pub(crate) fn replay(dsn: &str, schema: &str, mut open: impl FnMut() -> Result<ReadStore<Snapshot>, Error>)
+pub(crate) struct SnapshotProjector(pub(crate) ReadStore<Snapshot>);
+
+impl EventProjector<Scalar> for SnapshotProjector {
+    fn project_from_entry(&mut self, entry: &Entry, _before: &Model<Scalar>, after: &Model<Scalar>, ct: &Cancellation)
+        -> Result<bool, StoreError<Error>>
+    {
+        let row = Row { id: entry.id, version: entry.command.version, data: after.values().clone() };
+        self.0.upsert_if_newer(row, ct)
+    }
+}
+
+fn rebuild_view(source: &mut FullEventStore<Serializer<ScalarCodec>>, ct: &Cancellation,
+    mut open: impl FnMut() -> Result<ReadStore<Snapshot>, Error>) -> Result<RebuildStats, StoreError<Error>>
+{
+    rebuild_full(source, ct, || open().map(SnapshotProjector))
+}
+
+pub(crate) fn replay(dsn: &str, schema: &str, open: impl FnMut() -> Result<ReadStore<Snapshot>, Error>)
     -> Result<usize, StoreError<Error>>
 {
     let ct = Cancellation::new();
-    let mut states = BTreeMap::new();
-    let mut updated = 0;
     let mut source = writer(dsn, schema).map_err(StoreError::Backend)?;
-    source.log().rebuild(&ct, |e: &Entry| {
-        if e.context != "Scalar" { return Err(StoreError::WrongStream); }
-        let before = states.remove(&e.id).unwrap_or_else(|| Model::empty(e.id));
-        let data = codec().apply(&before, e).map_err(StoreError::Backend)?;
-        states.insert(e.id, Model::new(e.id, e.command.clone(), data.clone()));
-        let row = Row { id: e.id, version: e.command.version, data };
-        let changed = with_scope(|| open().map_err(StoreError::Backend), |target| target.upsert_if_newer(row, &ct))?;
-        if changed { updated += 1; }
-        Ok(())
-    })?;
-    Ok(updated)
+    let stats = rebuild_view(&mut source, &ct, open)?;
+    Ok(stats.updated)
 }
 
 fn rows(dsn: &str, table: &str) -> Result<Vec<Row<Values<Scalar>>>, StoreError<Error>> {
