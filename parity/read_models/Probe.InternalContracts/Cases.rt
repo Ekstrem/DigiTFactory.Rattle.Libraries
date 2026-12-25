@@ -1,0 +1,67 @@
+#![dialect(Rust)]
+
+use dtf_seedworks::{BoundedContext, Context, HasVersion as ReadModel, ReadModel as View, VersionedReadModel};
+use crate::ProbeContext as Local;
+use crate::RemoteContext as Other;
+
+pub struct ProbeContext;
+impl BoundedContext for ProbeContext {
+    fn description() -> Context { Context { name: "Probe", microservice_version: 1 } }
+}
+
+pub struct RemoteContext;
+impl dtf_seedworks::BoundedContext for RemoteContext {
+    fn description() -> Context { Context { name: "Remote", microservice_version: 1 } }
+}
+
+pub struct DirectReadModel { pub version: i64 }
+impl dtf_seedworks::ReadModel<ProbeContext> for DirectReadModel {}
+
+pub struct QualifiedReadModel { pub version: i64 }
+impl ::dtf_seedworks::ReadModel<crate::ProbeContext> for QualifiedReadModel {}
+
+pub struct AliasReadModel { pub version: i64 }
+impl View<Local> for AliasReadModel {}
+
+pub struct FullReadModel { pub version: i64 }
+impl View<ProbeContext> for FullReadModel {}
+impl dtf_seedworks::HasVersion<i64> for FullReadModel {
+    fn version(&self) -> i64 { self.version }
+}
+impl VersionedReadModel<ProbeContext> for FullReadModel {}
+
+pub struct Selection { pub amount: i32 }
+impl View<ProbeContext> for Selection {}
+
+pub struct UnmarkedReadModel { pub version: i64 }
+
+pub struct CommentReadModel { pub version: i64 }
+// impl dtf_seedworks::ReadModel<ProbeContext> for CommentReadModel {}
+
+pub struct OtherContextReadModel { pub version: i64 }
+impl View<RemoteContext> for OtherContextReadModel {}
+
+pub struct AliasContextReadModel { pub version: i64 }
+impl View<Other> for AliasContextReadModel {}
+
+pub struct VersionOnlyReadModel { pub version: i64 }
+impl dtf_seedworks::HasVersion<i64> for VersionOnlyReadModel {
+    fn version(&self) -> i64 { self.version }
+}
+
+pub struct FalseAliasReadModel { pub version: i64 }
+impl ReadModel<ProbeContext> for FalseAliasReadModel {
+    fn version(&self) -> ProbeContext { ProbeContext }
+}
+
+pub struct BorrowedReadModel { pub version: i64 }
+impl View<ProbeContext> for &BorrowedReadModel {}
+
+pub struct WrongVersionedReadModel { pub version: i64 }
+impl View<RemoteContext> for WrongVersionedReadModel {}
+impl dtf_seedworks::HasVersion<i64> for WrongVersionedReadModel {
+    fn version(&self) -> i64 { self.version }
+}
+impl VersionedReadModel<RemoteContext> for WrongVersionedReadModel {}
+
+pub struct UnmarkedSelection { pub amount: i32 }

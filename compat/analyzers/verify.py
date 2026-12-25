@@ -132,6 +132,7 @@ def verify_descriptors(source, directory, work):
     for mode in ('--testing', '--resilience', '--completion', '--domain-types', '--factories', '--specifications',
                  '--services', '--application'):
         subprocess.run(['dotnet', output / 'Descriptors.dll', directory, mode], check=True, timeout=60)
+    subprocess.run(['dotnet', output / 'Descriptors.dll', directory, '--storage', source], check=True, timeout=60)
     print('Descriptors OK: 57 original + Api and Master = 59 Roslyn IDs; '
           'assembly, class, severity, HelpLinkUri and message suffix verified')
 

@@ -1,0 +1,131 @@
+//! Disposable backend PIDs witness the lifetime of each projection connection.
+use crate::live_flow::{Snapshot, apply_delta, change, replay};
+use dtf_eventbus::{InMemoryBus, Subscriber, with_scope};
+use dtf_postgres::{Client, Error};
+use dtf_postgres::event::{EventLog, FullEventStore};
+use dtf_postgres::read::ReadStore;
+use dtf_seedworks::{BoundedContext, Cancellation, Context, DomainEvent, DomainEventHandler, EventBusProducer,
+    EventObserver, EventWriter, Model, ReadRepository, Row, StoreError, ValueObject};
+use dtf_serialization::{Scalar, ScalarCodec, Serializer};
+use std::sync::mpsc;
+
+struct Counts;
+impl BoundedContext for Counts {
+    fn description() -> Context { Scalar::context() }
+}
+
+struct CountsEventHandler {
+    dsn: String,
+    sessions: mpsc::Sender<String>,
+}
+
+impl DomainEventHandler<Counts> for CountsEventHandler {}
+impl EventObserver<Scalar, Error> for CountsEventHandler {
+    fn on_next(&mut self, event: &DomainEvent<Scalar>) -> Result<(), Error> {
+        with_scope(|| open_view(&self.dsn, "Counts", &self.sessions), |target| apply_delta(target, event))
+    }
+}
+
+fn open_view(dsn: &str, table: &str, sessions: &mpsc::Sender<String>) -> Result<ReadStore<Snapshot>, Error> {
+    let mut client = Client::connect(dsn)?;
+    let pid = client.query("SELECT pg_backend_pid()", &[])?.required(0, 0)?;
+    sessions.send(pid).unwrap();
+    ReadStore::new(client, "ReadModel", table, "Snapshot", Snapshot)
+}
+
+fn wrong_context() -> Error { Error::WrongContext }
+
+fn assert_released(admin: &mut Client, opened: &mpsc::Receiver<String>, seen: &mut Vec<String>) {
+    let pid = opened.try_recv().expect("each delivery opens a session");
+    assert!(!seen.contains(&pid));
+    assert!(matches!(opened.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    for _ in 0..500 {
+        let sessions = admin.query("SELECT 1 FROM pg_stat_activity WHERE pid = $1::integer", &[Some(&pid)]).unwrap();
+        if sessions.len() == 0 { seen.push(pid); return; }
+        admin.query("SELECT pg_sleep(0.01)", &[]).unwrap();
+    }
+    panic!("a projection connection outlived its scope");
+}
+
+fn journal(dsn: &str, schema: &str) -> FullEventStore<Serializer<ScalarCodec>> {
+    let mut log = EventLog::new(Client::connect(dsn).unwrap(), schema).unwrap();
+    log.migrate().unwrap();
+    FullEventStore::new(log, Serializer::create_default(ScalarCodec, ScalarCodec::registry().unwrap()))
+}
+
+pub fn scoped_subscription_drops_each_session_and_skips_failed_write(dsn: &str) {
+    let mut admin = Client::connect(dsn).unwrap();
+    let mut target = ReadStore::new(Client::connect(dsn).unwrap(), "ReadModel", "Counts", "Snapshot", Snapshot).unwrap();
+    let mut source = journal(dsn, "CountsLog");
+    let ct = Cancellation::new();
+    let id = [1; 16];
+    let first = change(&Model::empty(id), 42, 1, 5);
+    let second = change(first.candidate(), 93, 2, 8);
+    let a = first.event().unwrap();
+    let b = second.event().unwrap();
+    let (sessions, opened) = mpsc::channel();
+    let mut seen = Vec::new();
+    let mut handler = CountsEventHandler { dsn: dsn.to_string(), sessions };
+    {
+        let mut persist = |event: &DomainEvent<Scalar>| source.save(event);
+        let mut bus = InMemoryBus::new();
+        let key = bus.subscribe_projection(&Counts, &mut handler, wrong_context);
+        assert!(!bus.has_durable());
+        bus.subscribe(Subscriber::Durable(&mut persist));
+        assert!(bus.has_durable());
+        // The journal committed. A missing view is only a projection error.
+        assert_eq!(bus.publish_durable(a), Ok(vec![Error::Server(*b"42P01")]));
+        assert_released(&mut admin, &opened, &mut seen);
+        target.migrate().unwrap();
+        assert_eq!(bus.publish_durable(a), Err(Error::Conflict));
+        assert!(matches!(opened.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert_eq!(bus.publish(b), vec![Error::Conflict]);
+        assert_released(&mut admin, &opened, &mut seen);
+        assert_eq!(target.get(id, &ct), Ok(None));
+        assert!(bus.publish(a).is_empty());
+        assert_released(&mut admin, &opened, &mut seen);
+        assert_eq!(bus.publish_durable(b), Ok(Vec::new()));
+        assert_released(&mut admin, &opened, &mut seen);
+        assert!(bus.publish(a).is_empty());
+        assert_released(&mut admin, &opened, &mut seen);
+        assert!(bus.unsubscribe(key));
+        assert!(bus.publish(b).is_empty());
+        assert!(matches!(opened.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    }
+    assert_eq!(seen.len(), 5);
+    assert_eq!(source.log().count(id), Ok(2));
+    assert_eq!(target.get(id, &ct), Ok(Some(Row { id, version: 93, data: second.candidate().values().clone() })));
+}
+
+pub fn scoped_replay_releases_failed_and_redundant_writes(dsn: &str) {
+    let mut source = journal(dsn, "ReplayLog");
+    let id = [2; 16];
+    let first = change(&Model::empty(id), 42, 3, 10);
+    let second = change(first.candidate(), 93, 4, 20);
+    source.save(first.event().unwrap()).unwrap();
+    source.save(second.event().unwrap()).unwrap();
+    let mut admin = Client::connect(dsn).unwrap();
+    let (sessions, opened) = mpsc::channel();
+    let mut seen = Vec::new();
+    let mut target = ReadStore::new(Client::connect(dsn).unwrap(), "ReadModel", "ReplayCounts", "Snapshot", Snapshot).unwrap();
+    for pass in 0..3 {
+        if pass == 1 { target.migrate().unwrap(); }
+        let mut calls = 0;
+        let result = replay(dsn, "ReplayLog", || {
+            if calls > 0 { assert_released(&mut admin, &opened, &mut seen); }
+            calls += 1;
+            open_view(dsn, "ReplayCounts", &sessions)
+        });
+        assert_released(&mut admin, &opened, &mut seen);
+        if pass == 0 {
+            assert_eq!(calls, 1);
+            assert_eq!(result, Err(StoreError::Backend(Error::Server(*b"42P01"))));
+        } else {
+            assert_eq!(calls, 2);
+            assert_eq!(result, Ok(if pass == 1 { 2 } else { 0 }));
+        }
+    }
+    assert_eq!(seen.len(), 5);
+    assert_eq!(source.log().count(id), Ok(2));
+    assert_eq!(target.get(id, &Cancellation::new()), Ok(Some(Row { id, version: 93, data: second.candidate().values().clone() })));
+}

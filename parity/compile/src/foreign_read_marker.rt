@@ -1,0 +1,13 @@
+#![dialect(Rust)]
+use dtf_seedworks::{BoundedContext, Context, ReadModel, ValueObject};
+use dtf_serialization::Scalar;
+struct Counts;
+struct Remote;
+impl BoundedContext for Counts { fn description() -> Context { Scalar::context() } }
+impl BoundedContext for Remote { fn description() -> Context { Scalar::context() } }
+struct RemoteReadModel;
+impl ReadModel<Remote> for RemoteReadModel {}
+fn select(_: impl ReadModel<Counts>) {}
+pub fn probe() {
+    select(RemoteReadModel); // reject
+}

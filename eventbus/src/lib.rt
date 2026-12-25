@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-use dtf_seedworks::{DomainEvent, EventBusProducer};
+use dtf_seedworks::{BoundedContext, Context, DomainEvent, DomainEventHandler, EventBusProducer, EventObserver};
 
 mod delivery;
 mod provider;
@@ -9,6 +9,15 @@ pub use provider::AggregateProvider;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct SubscriptionId(usize);
+
+/// Open an owned scope per delivery or replay step. Only the temporary borrow
+/// enters the callback. The factory must supply fresh resources, not shared state.
+pub fn with_scope<S: 'static, T, E>(open: impl FnOnce() -> Result<S, E>,
+    apply: impl FnOnce(&mut S) -> Result<T, E>) -> Result<T, E>
+{
+    let mut scope = open()?;
+    apply(&mut scope)
+}
 
 /// One binding per subscriber. A dual handler has an explicit legacy path.
 pub enum Subscriber<'a, V, E> {
@@ -20,9 +29,14 @@ pub enum Subscriber<'a, V, E> {
     },
 }
 
+enum Binding<'a, V, E> {
+    Raw(Subscriber<'a, V, E>),
+    View(Context, &'a mut dyn EventObserver<V, E>, fn() -> E),
+}
+
 /// A synchronous, single-context bus. Completion is the handler's return.
 pub struct InMemoryBus<'a, V, E> {
-    subscribers: Vec<(SubscriptionId, Subscriber<'a, V, E>)>,
+    subscribers: Vec<(SubscriptionId, Binding<'a, V, E>)>,
     next_id: usize,
 }
 
@@ -31,11 +45,24 @@ impl<'a, V, E> InMemoryBus<'a, V, E> {
         Self { subscribers: Vec::new(), next_id: 0 }
     }
 
-    pub fn subscribe(&mut self, subscriber: Subscriber<'a, V, E>) -> SubscriptionId {
+    fn bind(&mut self, subscriber: Binding<'a, V, E>) -> SubscriptionId {
         let id = SubscriptionId(self.next_id);
         self.next_id += 1;
         self.subscribers.push((id, subscriber));
         id
+    }
+
+    pub fn subscribe(&mut self, subscriber: Subscriber<'a, V, E>) -> SubscriptionId {
+        self.bind(Binding::Raw(subscriber))
+    }
+
+    /// Keep a projection in observer order, never in the durable phase. The
+    /// context marker and observer must be implemented by the same handler.
+    pub fn subscribe_projection<C: BoundedContext>(&mut self, _: &C,
+        handler: &'a mut (impl DomainEventHandler<C> + EventObserver<V, E>),
+        wrong_context: fn() -> E) -> SubscriptionId
+    {
+        self.bind(Binding::View(C::description(), handler, wrong_context))
     }
 
     pub fn unsubscribe(&mut self, id: SubscriptionId) -> bool {
@@ -45,15 +72,19 @@ impl<'a, V, E> InMemoryBus<'a, V, E> {
     }
 
     pub fn has_durable(&self) -> bool {
-        self.subscribers.iter().any(|entry| !matches!(&entry.1, Subscriber::Observer(_)))
+        self.subscribers.iter().any(|entry| matches!(&entry.1,
+            Binding::Raw(Subscriber::Durable(_)) | Binding::Raw(Subscriber::Both { .. })))
     }
 
     fn observers(&mut self, event: &DomainEvent<V>, legacy: bool) -> Vec<E> {
         let mut errors = Vec::new();
         for (_, handler) in &mut self.subscribers {
             let result = match handler {
-                Subscriber::Observer(observe) => observe(event),
-                Subscriber::Both { observe, .. } if legacy => observe(event),
+                Binding::View(context, observer, mismatch) => {
+                    if *context != event.context() { Err(mismatch()) } else { observer.on_next(event) }
+                }
+                Binding::Raw(Subscriber::Observer(observe)) => observe(event),
+                Binding::Raw(Subscriber::Both { observe, .. }) if legacy => observe(event),
                 _ => continue,
             };
             if let Err(error) = result {
@@ -72,9 +103,9 @@ impl<'a, V, E> EventBusProducer<V, E> for InMemoryBus<'a, V, E> {
     fn publish_durable(&mut self, event: &DomainEvent<V>) -> Result<Vec<E>, E> {
         for (_, handler) in &mut self.subscribers {
             match handler {
-                Subscriber::Durable(save) => save(event)?,
-                Subscriber::Both { save, .. } => save(event)?,
-                Subscriber::Observer(_) => (),
+                Binding::Raw(Subscriber::Durable(save)) => save(event)?,
+                Binding::Raw(Subscriber::Both { save, .. }) => save(event)?,
+                Binding::Raw(Subscriber::Observer(_)) | Binding::View(_, _, _) => (),
             }
         }
         Ok(self.observers(event, false))

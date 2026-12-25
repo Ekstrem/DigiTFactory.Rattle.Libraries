@@ -4,6 +4,12 @@ using System.Text.Json;
 using Microsoft.CodeAnalysis.Diagnostics;
 
 CultureInfo.CurrentUICulture = CultureInfo.InvariantCulture;
+if (args.Length == 3 && args[1] == "--storage")
+{
+    var file = Path.Combine(Path.GetFullPath(args[0]), "DigiTFactory.Libraries.Analyzers.Storage.dll");
+    await StorageControls.Verify(AssemblyLoadContext.Default.LoadFromAssemblyPath(file), Path.GetFullPath(args[2]));
+    return;
+}
 if (args.Length == 2 && args[1] == "--testing")
 {
     var file = Path.Combine(Path.GetFullPath(args[0]), "DigiTFactory.Libraries.Analyzers.Testing.dll");

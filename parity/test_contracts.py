@@ -31,9 +31,24 @@ class CompilerControls(unittest.TestCase):
 
     def test_each_gate_has_both_controls(self):
         controls = inventory()
-        for gate in ('011', '016', '017', '018', '023', '105', '112', '201', '311'):
+        for gate in ('011', '016', '017', '018', '023', '105', '112', '201', '303', '304', '311'):
             self.assertEqual({kind for gates, kind, _ in controls.values() if gate in gates},
                              {'допуск', 'отказ'})
+
+    def test_storage_needs_exact_marker_context_and_observer(self):
+        for name, owner, trait in [
+                ('missing_read_marker', 'PlainReadModel', 'ReadModel<Counts>'),
+                ('foreign_read_marker', 'RemoteReadModel', 'ReadModel<Counts>'),
+                ('missing_handler_marker', 'ObserverOnly', 'DomainEventHandler<Counts>'),
+                ('foreign_handler_marker', 'OtherHandler', 'DomainEventHandler<Counts>'),
+                ('missing_projection_observer', 'MarkerOnly', 'EventObserver<Scalar, Error>')]:
+            log = (f"error: `{owner}` doesn't implement `{trait}`\n"
+                   f' --> parity/compile/src/{name}.rt:{location(name)}:12\n')
+            with self.subTest(name=name):
+                self.assertTrue(correct_failure(name, 1, log))
+                for bad in (log.replace(owner, 'Different'), log.replace(trait, 'Other'),
+                            log.replace('Counts', 'Remote').replace('Scalar', 'Field'), log + 'error: syntax\n'):
+                    self.assertFalse(correct_failure(name, 1, bad))
 
     def test_request_refusals_do_not_substitute_the_type_role_or_response(self):
         bound = 'a supertrait, or the bound of an associated type, needs an impl of `Request`'

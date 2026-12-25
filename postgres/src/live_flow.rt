@@ -1,5 +1,5 @@
 //! A small real composition root. Each worker opens its own local connection.
-use dtf_eventbus::{AggregateProvider, CommandQueue, DeliveryError, Projection};
+use dtf_eventbus::{AggregateProvider, CommandQueue, DeliveryError, Projection, with_scope};
 use dtf_postgres::{Client, Error};
 use dtf_postgres::event::{Entry, EventLog, FullEventStore, Rehydrator};
 use dtf_postgres::read::{ReadCodec, ReadStore};
@@ -21,7 +21,7 @@ fn writer(dsn: &str, schema: &str) -> Result<FullEventStore<Serializer<ScalarCod
     Ok(FullEventStore::new(EventLog::new(Client::connect(dsn)?, schema)?, codec()))
 }
 
-fn change(old: &Model<Scalar>, version: i64, token: u8, value: i32) -> AggregateResult<Scalar> {
+pub(crate) fn change(old: &Model<Scalar>, version: i64, token: u8, value: i32) -> AggregateResult<Scalar> {
     let command = Command { name: "Set".to_string(), subject: "O'Brien 🦀".to_string(),
         version, correlation_token: [token; 16] };
     let mut next = old.candidate(command).with("count", Some(Scalar::Int(value)));
@@ -190,7 +190,7 @@ pub fn snapshots_reject_backfill_and_mismatched_metadata(dsn: &str) {
     }
 }
 
-struct Snapshot;
+pub(crate) struct Snapshot;
 
 impl ReadCodec for Snapshot {
     type Value = Values<Scalar>;
@@ -207,20 +207,33 @@ fn view(dsn: &str, table: &str) -> Result<ReadStore<Snapshot>, Error> {
 }
 
 fn project(dsn: &str, table: &str, event: &DomainEvent<Scalar>) -> Result<(), Error> {
+    with_scope(|| view(dsn, table), |target| apply_delta(target, event))
+}
+
+fn projection_error(error: StoreError<Error>) -> Error {
+    match error { StoreError::Backend(cause) => cause, _ => Error::InvalidData }
+}
+
+pub(crate) fn apply_delta(target: &mut ReadStore<Snapshot>, event: &DomainEvent<Scalar>) -> Result<(), Error> {
     let ct = Cancellation::new();
-    let mut target = view(dsn, table)?;
-    let previous = target.get(event.id(), &ct).map_err(|_| Error::InvalidData)?;
+    let previous = target.get(event.id(), &ct).map_err(projection_error)?;
     let version = previous.as_ref().map(|r| r.version).unwrap_or(0);
     if version >= event.command().version { return Ok(()); }
     if version != event.version() { return Err(Error::Conflict); }
     let mut data = previous.map(|r| r.data).unwrap_or_else(Values::new);
     for (key, value) in event.changes() { data.insert(key.clone(), value.clone()); }
     let row = Row { id: event.id(), version: event.command().version, data };
-    target.upsert_if_newer(row, &ct).map_err(|_| Error::InvalidData)?;
+    target.upsert_if_newer(row, &ct).map_err(projection_error)?;
     Ok(())
 }
 
 fn rebuild(dsn: &str, schema: &str, table: &str) -> Result<usize, StoreError<Error>> {
+    replay(dsn, schema, || view(dsn, table))
+}
+
+pub(crate) fn replay(dsn: &str, schema: &str, mut open: impl FnMut() -> Result<ReadStore<Snapshot>, Error>)
+    -> Result<usize, StoreError<Error>>
+{
     let ct = Cancellation::new();
     let mut states = BTreeMap::new();
     let mut updated = 0;
@@ -231,8 +244,8 @@ fn rebuild(dsn: &str, schema: &str, table: &str) -> Result<usize, StoreError<Err
         let data = codec().apply(&before, e).map_err(StoreError::Backend)?;
         states.insert(e.id, Model::new(e.id, e.command.clone(), data.clone()));
         let row = Row { id: e.id, version: e.command.version, data };
-        let mut target = view(dsn, table).map_err(StoreError::Backend)?;
-        if target.upsert_if_newer(row, &ct)? { updated += 1; }
+        let changed = with_scope(|| open().map_err(StoreError::Backend), |target| target.upsert_if_newer(row, &ct))?;
+        if changed { updated += 1; }
         Ok(())
     })?;
     Ok(updated)

@@ -121,3 +121,30 @@ fn find(input: FindQuery) -> Result<bool, ()> { Ok(!input.0.is_empty()) }
 pub fn typed_query(key: String) -> Result<bool, ()> {
     handle_query(FindQuery(key), find)
 }
+
+use dtf_eventbus::InMemoryBus;
+use dtf_seedworks::{BoundedContext, Context, DomainEventHandler, EventObserver, ReadModel, ValueObject};
+
+struct Counts;
+impl BoundedContext for Counts {
+    fn description() -> Context { Scalar::context() }
+}
+
+struct CountReadModel;
+impl ReadModel<Counts> for CountReadModel {}
+fn select(_: impl ReadModel<Counts>) {}
+
+pub fn typed_read_model() { select(CountReadModel); }
+
+struct CountEventHandler;
+impl DomainEventHandler<Counts> for CountEventHandler {}
+impl EventObserver<Scalar, Error> for CountEventHandler {
+    fn on_next(&mut self, _: &DomainEvent<Scalar>) -> Result<(), Error> { Ok(()) }
+}
+
+pub fn typed_projection(wrong_context: fn() -> Error) {
+    let mut handler = CountEventHandler;
+    let mut bus: InMemoryBus<'_, Scalar, Error> = InMemoryBus::new();
+    let id = bus.subscribe_projection(&Counts, &mut handler, wrong_context);
+    assert!(bus.unsubscribe(id));
+}

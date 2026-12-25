@@ -20,6 +20,14 @@ pub use repository::{Cancellation, EventWriter, ModelRepository, Page, ReadModel
 pub use request::{CommandRequest, QueryRequest, Request, handle_command, handle_query};
 pub use stages::{AggregateOperation, CommandChecks, StateStart, StateChecks};
 
+/// A handler belongs to a bounded context. A marker alone cannot receive events.
+pub trait DomainEventHandler<C: BoundedContext> {}
+
+/// Synchronous notification only. A projection must not acknowledge durable storage.
+pub trait EventObserver<V, E> {
+    fn on_next(&mut self, event: &DomainEvent<V>) -> Result<(), E>;
+}
+
 /// Observer failures are diagnostics. Only a durable failure rejects delivery.
 pub trait EventBusProducer<V, E> {
     fn publish(&mut self, event: &DomainEvent<V>) -> Vec<E>;

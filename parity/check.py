@@ -27,9 +27,11 @@ import layout
 import markers
 import mutability
 import notifiers
+import projections
 import providers
 import query_ports
 import reachability
+import read_models
 import resilience
 from live import live_tests
 from native import ROOT, native_tests
@@ -143,13 +145,14 @@ def report(cases, gates, diagnostics):
     fields, paths = field_ports.inventory(), reachability.inventory()
     handlers, logic, readers = application.inventory(), handler_logic.inventory(), query_ports.inventory()
     contracts, principals = dto.inventory(), actors.inventory()
+    views, observers = read_models.inventory(), projections.inventory()
     typed = {key: kind for key, (numbers, kind, _) in probes.items() if '201' in numbers}
     require(Counter(typed.values()) == {'допуск': 2, 'отказ': 8}
             and all(partial.get('201', [])[1:].count('compile::' + key) == 1 for key in typed),
             'Missing request/response compiler controls')
     for group in (shape_probes(), identity.inventory(), suites.inventory(), decisions.inventory(),
                   resilience.inventory(), delivery, types, members, models, results, rules, modules, registration, ports,
-                  decorators, buses, fields, paths, handlers, logic, readers, contracts, principals):
+                  decorators, buses, fields, paths, handlers, logic, readers, contracts, principals, views, observers):
         require(not (clients.keys() & group.keys()), 'Duplicate analyzer clients')
         clients.update(group)
     identity_gates = {}
@@ -204,6 +207,21 @@ def report(cases, gates, diagnostics):
     require(set(partial) <= set(gates), 'Unknown QG')
     require(not set(partial) & {'001', '107', '502', '604', '617', '618', '701'}, 'Cannot replace CI gates with case links')
     workflow = (ROOT / '.github/workflows/rattle.yml').read_text(encoding='utf-8')
+    for gate, rejected in [('303', 2), ('304', 3)]:
+        compiled = {k: outcome for k, (numbers, outcome, _) in probes.items() if gate in numbers}
+        require(Counter(compiled.values()) == {'допуск': 1, 'отказ': rejected}
+                and all(partial.get(gate, [])[1:].count('compile::' + k) == 1 for k in compiled),
+                f'Missing QG-{gate} compiler evidence')
+    subscriptions = {k for k in native if k.startswith('eventbus::projection_subscription_')}
+    scoped = {k for k, path in postgres.items() if '/live_projection.rt#' in path}
+    subscribed = 'postgres::scoped_subscription_drops_each_session_and_skips_failed_write'
+    require(len(subscriptions) == 3 and len(scoped) == 2 and subscribed in scoped and
+            all(all(partial.get(n, [])[1:].count(k) == 1 for k in subscriptions | {subscribed})
+                for n in ('304', '406')) and
+            Counter(partial.get('313', [])[1:]) == Counter(scoped | {
+                'eventbus::projection_scopes_release_before_success_or_failure_and_skip_failed_open'}) and
+            "'--storage', source" in (ROOT / 'compat/analyzers/verify.py').read_text(encoding='utf-8') and
+            (ROOT / 'compat/analyzers/StorageControls.cs').is_file(), 'Missing storage or subscription evidence')
     once = {key for key, path in postgres.items() if '/live_once.rt#' in path}
     require(len(once) == 9 and Counter(partial.get('207', [])[1:]) == Counter(once)
             and 'bash postgres/live.sh bazel-bin/postgres/live ../source-dotnet' in workflow
@@ -227,6 +245,11 @@ def report(cases, gates, diagnostics):
             '//parity/handler_logic:logic_clients', 'analyzers.test_handler_logic',
             '//parity/query_ports:query_clients', 'analyzers.test_query_ports',
             '//parity/dto:dto_clients', '//parity/actors:actor_clients', 'analyzers.test_dto', 'analyzers.test_actor',
+            '//parity/read_models:read_model_clients', '//parity/projections:projection_clients',
+            'analyzers.test_read_models', 'analyzers.test_projections', 'compat/analyzers/verify.py ../source-dotnet',
+            '-m analyzers.read_models "$service/src/Journal.InternalContracts/Record.rt" --context JournalContext --model RecordReadModel',
+            '-m analyzers.projections postgres/src/live_projection.rt --context Counts --handler CountsEventHandler '
+            '--value dtf_serialization::Scalar --error dtf_postgres::Error',
             'parity/test_contracts.py', 'parity/contracts.py ../bazel',
             '-m analyzers.dto "$service/src/Journal.InternalContracts/Record.rt" --command Record=Recorded '
             '--query Find=Found:RecordReadModel --columns RecordReadModel=amount:i32,version:i64 --event AmountDeltaEvent --deny-warnings',
@@ -287,6 +310,7 @@ def report(cases, gates, diagnostics):
             ('application', handlers, {'допуск': 6, 'отказ': 22, 'предупреждение': 1}),
             ('dto', contracts, {'допуск': 4, 'отказ': 9, 'предупреждение': 12}),
             ('actors', principals, {'допуск': 4, 'отказ': 12}),
+            ('read_models', views, {'допуск': 5, 'отказ': 9}), ('projections', observers, {'допуск': 3, 'отказ': 9}),
             ('handler_logic', logic, {'допуск': 10, 'отказ': 25}), ('query_ports', readers, {'допуск': 15, 'отказ': 20}),
             ('reachability', paths, {'допуск': 5, 'предупреждение': 7, 'не определено': 2})):
         suite = 'actor' if package == 'actors' else package
@@ -294,7 +318,7 @@ def report(cases, gates, diagnostics):
                 and (HERE / package / 'BUILD.bazel').is_file()
                 and (ROOT / 'analyzers' / f'test_{suite}.py').is_file(), f'Missing {package} clients or tests')
     for key, (numbers, _, _) in {**registration, **ports, **decorators, **buses, **fields, **paths,
-                                 **handlers, **logic, **readers, **contracts, **principals}.items():
+                                 **handlers, **logic, **readers, **contracts, **principals, **views, **observers}.items():
         for number in numbers:
             require(partial.get(number, [])[1:].count('analyze::' + key) == 1, f'Missing QG-{number} witness: {key}')
     for name, numbers in (
@@ -381,6 +405,12 @@ def report(cases, gates, diagnostics):
         '(контроль в откатываемой транзакции). [OnceStore](../postgres/src/once.rt) — усиление, а не поведение '
         'исходной схемы. [Сценарии](../postgres/src/live_once.rt) различают отложенную ошибку COMMIT с SQLSTATE 40003 '
         'и отброшенный ответ после успешного COMMIT. После перезапуска отдельно проверяется повтор без нового решения.', '',
+        '[Storage](../compat/analyzers/StorageControls.cs): 77 клиентских компиляций Roslyn, 36 чистых, '
+        '92 диагностики всех семи анализаторов. QG303 в .NET ищет `*ReadModel` с собственным свойством `Version`; '
+        'QG304 смотрит только на маркер у `*EventHandler`, не на `IObserver` или `*EventConsumer`. '
+        f'В Rattle [модели](read_models) — {len(views)} клиентов, [роли](projections) — {len(observers)}. '
+        '[Подписка и replay](../postgres/src/live_projection.rt) проверяют выход из каждой сессии по PID. '
+        'Это не проверка контейнера DI или всех транзитивных зависимостей обработчика.', '',
         '[SnapshotAfterN и StateOnly](../postgres/src/live_strategy.rt) добавляют проверки сверх исходного xUnit. '
         'В .NET на этой ревизии восстановление обеих стратегий не закончено. [Обмен с EF](../compat/postgres/Program.cs) '
         'проверяет исходные таблицы и новый явный контракт AggregateJson v1, а не несуществующий .NET-десериализатор агрегата. '

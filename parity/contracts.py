@@ -60,6 +60,11 @@ REJECT = {
     'command_as_query': ('201', missing_trait('SaveCommand', 'QueryRequest')),
     'wrong_command_response': ('201', r'^expected `i32`, found `bool`$'),
     'wrong_query_response': ('201', r'^expected `bool`, found `i32`$'),
+    'missing_read_marker': ('303', missing_trait('PlainReadModel', 'ReadModel<Counts>')),
+    'foreign_read_marker': ('303', missing_trait('RemoteReadModel', 'ReadModel<Counts>')),
+    'missing_handler_marker': ('304', missing_trait('ObserverOnly', 'DomainEventHandler<Counts>')),
+    'foreign_handler_marker': ('304', missing_trait('OtherHandler', 'DomainEventHandler<Counts>')),
+    'missing_projection_observer': ('304', missing_trait('MarkerOnly', 'EventObserver<Scalar, Error>')),
     'raw_changes': ('311', r'expected .*Json.*, found .*(?:BTreeMap|Values)'),
 }
 ACCEPT = {
@@ -72,6 +77,7 @@ ACCEPT = {
     'register_observer': ('105',),
     'typed_publish': ('112',), 'checked_publish': ('112',),
     'typed_command': ('201',), 'typed_query': ('201',),
+    'typed_read_model': ('303',), 'typed_projection': ('304',),
     'typed_storage': ('311',),
 }
 

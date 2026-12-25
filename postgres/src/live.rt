@@ -9,6 +9,7 @@ mod live_flow;
 mod live_strategy;
 mod live_connect;
 mod live_once;
+mod live_projection;
 
 fn main() {
     let socket = std::env::var("DTF_TEST_PG_SOCKET").expect("missing isolated database socket");
@@ -129,4 +130,8 @@ fn main() {
     println!("ok postgres::once_claim_failure_rolls_back_both_rows");
     live_once::once_unknown_commit_and_lost_reply_require_resolution(&dsn);
     println!("ok postgres::once_unknown_commit_and_lost_reply_require_resolution");
+    live_projection::scoped_subscription_drops_each_session_and_skips_failed_write(&dsn);
+    println!("ok postgres::scoped_subscription_drops_each_session_and_skips_failed_write");
+    live_projection::scoped_replay_releases_failed_and_redundant_writes(&dsn);
+    println!("ok postgres::scoped_replay_releases_failed_and_redundant_writes");
 }

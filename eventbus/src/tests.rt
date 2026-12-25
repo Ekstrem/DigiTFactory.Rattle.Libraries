@@ -538,3 +538,109 @@ fn provider_cancellation_during_observation_prevents_admission() {
     assert!(matches!(answer, Err(DeliveryError::Cancelled)));
     queue.shutdown();
 }
+
+use dtf_seedworks::{BoundedContext, DomainEventHandler, EventObserver};
+
+struct Local;
+struct NextVersion;
+struct Foreign;
+
+impl BoundedContext for Local {
+    fn description() -> Context { Field::context() }
+}
+impl BoundedContext for NextVersion {
+    fn description() -> Context { Context { name: "ITest", microservice_version: 2 } }
+}
+impl BoundedContext for Foreign {
+    fn description() -> Context { Context { name: "Other", microservice_version: 1 } }
+}
+
+struct CountEventHandler<'a> {
+    calls: &'a Cell<i32>,
+}
+
+impl<'a> DomainEventHandler<Local> for CountEventHandler<'a> {}
+impl<'a> DomainEventHandler<NextVersion> for CountEventHandler<'a> {}
+impl<'a> DomainEventHandler<Foreign> for CountEventHandler<'a> {}
+impl<'a> EventObserver<Field, i32> for CountEventHandler<'a> {
+    fn on_next(&mut self, value: &DomainEvent<Field>) -> Result<(), i32> {
+        assert_eq!(value.recorded_key(), event().recorded_key());
+        self.calls.set(self.calls.get() + 1);
+        Err(7)
+    }
+}
+
+fn mismatch() -> i32 { 99 }
+
+#[test]
+fn projection_subscription_preserves_observer_order_and_unsubscribes() {
+    let calls = Cell::new(0);
+    let mut handler = CountEventHandler { calls: &calls };
+    let mut before = |_: &DomainEvent<Field>| Err(2);
+    let mut after = |_: &DomainEvent<Field>| Err(3);
+    let mut bus = InMemoryBus::new();
+    bus.subscribe(Subscriber::Observer(&mut before));
+    let id = bus.subscribe_projection(&Local, &mut handler, mismatch);
+    bus.subscribe(Subscriber::Observer(&mut after));
+    assert!(!bus.has_durable());
+    assert_eq!(bus.publish(&event()), vec![2, 7, 3]);
+    assert_eq!(bus.publish_durable(&event()), Ok(vec![2, 7, 3]));
+    assert!(bus.unsubscribe(id));
+    assert!(!bus.unsubscribe(id));
+    assert_eq!(bus.publish(&event()), vec![2, 3]);
+    assert_eq!(calls.get(), 2);
+}
+
+#[test]
+fn projection_subscription_checks_name_and_service_version_before_invocation() {
+    let calls = Cell::new(0);
+    let mut first = CountEventHandler { calls: &calls };
+    let mut second = CountEventHandler { calls: &calls };
+    let mut bus = InMemoryBus::new();
+    bus.subscribe_projection(&NextVersion, &mut first, mismatch);
+    bus.subscribe_projection(&Foreign, &mut second, mismatch);
+    assert_eq!(bus.publish(&event()), vec![99, 99]);
+    assert_eq!(bus.publish_durable(&event()), Ok(vec![99, 99]));
+    assert_eq!(calls.get(), 0);
+}
+
+#[test]
+fn projection_subscription_skips_failed_write_then_reports_observer_error() {
+    let calls = Cell::new(0);
+    let mut handler = CountEventHandler { calls: &calls };
+    let mut fail = |_: &DomainEvent<Field>| Err(42);
+    let mut save = |_: &DomainEvent<Field>| { assert_eq!(calls.get(), 0); Ok(()) };
+    let mut bus = InMemoryBus::new();
+    bus.subscribe_projection(&Local, &mut handler, mismatch);
+    let id = bus.subscribe(Subscriber::Durable(&mut fail));
+    assert!(bus.has_durable());
+    assert_eq!(bus.publish_durable(&event()), Err(42));
+    assert_eq!(calls.get(), 0);
+    assert!(bus.unsubscribe(id));
+    assert!(!bus.has_durable());
+    bus.subscribe(Subscriber::Durable(&mut save));
+    assert_eq!(bus.publish_durable(&event()), Ok(vec![7]));
+    assert_eq!(calls.get(), 1);
+}
+
+struct Lease(mpsc::Sender<i32>, i32);
+impl Drop for Lease {
+    fn drop(&mut self) { self.0.send(self.1).unwrap(); }
+}
+
+#[test]
+fn projection_scopes_release_before_success_or_failure_and_skip_failed_open() {
+    let (release, closed) = mpsc::channel();
+    let failed = crate::with_scope(|| Err(11), |_: &mut Lease| -> Result<(), i32> { panic!("scope not opened") });
+    assert_eq!(failed, Err(11));
+    assert_eq!(closed.try_recv(), Err(TryRecvError::Empty));
+    for id in [42, 93] {
+        let result = crate::with_scope(|| Ok(Lease(release.clone(), id)), |lease| {
+            assert_eq!(closed.try_recv(), Err(TryRecvError::Empty));
+            if lease.1 == 42 { Err(12) } else { Ok(lease.1) }
+        });
+        assert_eq!(result, if id == 42 { Err(12) } else { Ok(93) });
+        assert_eq!(closed.try_recv(), Ok(id));
+        assert_eq!(closed.try_recv(), Err(TryRecvError::Empty));
+    }
+}

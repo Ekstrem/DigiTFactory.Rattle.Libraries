@@ -1,0 +1,13 @@
+#![dialect(Rust)]
+use dtf_eventbus::InMemoryBus;
+use dtf_seedworks::{BoundedContext, Context, DomainEventHandler, ValueObject};
+use dtf_serialization::{Scalar, Error};
+struct Counts;
+impl BoundedContext for Counts { fn description() -> Context { Scalar::context() } }
+struct MarkerOnly;
+impl DomainEventHandler<Counts> for MarkerOnly {}
+pub fn probe(mismatch: fn() -> Error) {
+    let mut handler = MarkerOnly;
+    let mut bus: InMemoryBus<'_, Scalar, Error> = InMemoryBus::new();
+    bus.subscribe_projection(&Counts, &mut handler, mismatch); // reject
+}

@@ -96,7 +96,8 @@ jobs:
             //parity/providers:provider_clients //parity/infrastructure:infrastructure_clients //parity/notifiers:notifier_clients //parity/adapters:adapter_clients \
             //parity/field_ports:field_clients //parity/reachability:reach_api //parity/dispatch:dtf_dispatch_clients \
             //parity/application:handler_clients //parity/handler_logic:logic_clients //parity/query_ports:query_clients \
-            //parity/dto:dto_clients //parity/actors:actor_clients
+            //parity/dto:dto_clients //parity/actors:actor_clients \
+            //parity/read_models:read_model_clients //parity/projections:projection_clients
           /usr/bin/python3.12 -m venv "$RUNNER_TEMP/analysis"
           py="$RUNNER_TEMP/analysis/bin/python"
           "$py" -m pip install --only-binary=:all: --require-hashes -r analyzers/requirements.txt
@@ -114,6 +115,8 @@ jobs:
           "$py" -m analyzers.application "$service/src/Journal.Application/handlers.rt" --services-crate journal_services --contracts-crate journal_contracts --command record=Record:JournalProvider:record --query query
           "$py" -m analyzers.dto "$service/src/Journal.InternalContracts/Record.rt" --command Record=Recorded --query Find=Found:RecordReadModel --columns RecordReadModel=amount:i32,version:i64 --event AmountDeltaEvent --deny-warnings
           "$py" -m analyzers.actor "$service/src/Journal.Api/Program.rt" --entry Program::dispatch
+          "$py" -m analyzers.read_models "$service/src/Journal.InternalContracts/Record.rt" --context JournalContext --model RecordReadModel
+          "$py" -m analyzers.projections postgres/src/live_projection.rt --context Counts --handler CountsEventHandler --value dtf_serialization::Scalar --error dtf_postgres::Error
           "$py" -m analyzers.layout parity/transitions/BC-Ledger/src/Ledger.Domain
           "$py" -m analyzers --require-context --require-operations parity/transitions/BC-Ledger/src/Ledger.Domain
           "$py" -m analyzers parity/transitions/BC-Ledger/src
@@ -124,7 +127,8 @@ jobs:
           "$py" -m unittest -v analyzers.test_domain analyzers.test_crosscutting analyzers.test_materialization analyzers.test_identity analyzers.test_structure analyzers.test_testing analyzers.test_suites analyzers.test_construction analyzers.test_publication analyzers.test_catalog analyzers.test_dependencies analyzers.test_naming analyzers.test_coverage analyzers.test_resilience analyzers.test_completion \
             analyzers.test_domain_types analyzers.test_factories analyzers.test_validators analyzers.test_layout analyzers.test_transitions analyzers.test_provider analyzers.test_infrastructure \
             analyzers.test_notifiers analyzers.test_adapters analyzers.test_field_ports analyzers.test_reachability \
-            analyzers.test_application analyzers.test_handler_logic analyzers.test_query_ports analyzers.test_dto analyzers.test_actor
+            analyzers.test_application analyzers.test_handler_logic analyzers.test_query_ports analyzers.test_dto analyzers.test_actor \
+            analyzers.test_read_models analyzers.test_projections
       - name: Run native Rattle tests without proofs
         working-directory: dtf
         shell: bash

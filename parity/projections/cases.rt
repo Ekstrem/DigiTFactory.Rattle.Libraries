@@ -1,0 +1,76 @@
+#![dialect(Rust)]
+
+use dtf_seedworks::{BoundedContext, Context, DomainEvent, DomainEventHandler as Handler, EventObserver,
+    ReadModel as DomainEventHandler, ValueObject};
+use dtf_serialization::{Scalar, Error};
+
+pub struct Local;
+impl BoundedContext for Local { fn description() -> Context { Scalar::context() } }
+pub struct Other;
+impl BoundedContext for Other { fn description() -> Context { Scalar::context() } }
+
+pub struct LocalEventHandler;
+impl Handler<Local> for LocalEventHandler {}
+impl EventObserver<Scalar, Error> for LocalEventHandler {
+    fn on_next(&mut self, _: &DomainEvent<Scalar>) -> Result<(), Error> { Ok(()) }
+}
+
+pub struct LocalEventConsumer;
+impl ::dtf_seedworks::DomainEventHandler<Local> for LocalEventConsumer {}
+impl dtf_seedworks::EventObserver<dtf_serialization::Scalar, Error> for LocalEventConsumer {
+    fn on_next(&mut self, _: &dtf_seedworks::DomainEvent<Scalar>) -> Result<(), Error> { Ok(()) }
+}
+
+pub struct Amounts;
+impl Handler<Local> for Amounts {}
+impl EventObserver<Scalar, Error> for Amounts {
+    fn on_next(&mut self, _: &DomainEvent<Scalar>) -> Result<(), Error> { Ok(()) }
+}
+
+pub struct EmptyEventConsumer;
+
+pub struct CommentEventHandler;
+// impl Handler<Local> for CommentEventHandler {}
+impl EventObserver<Scalar, Error> for CommentEventHandler {
+    fn on_next(&mut self, _: &DomainEvent<Scalar>) -> Result<(), Error> { Ok(()) }
+}
+
+pub struct MarkerEventHandler;
+impl Handler<Local> for MarkerEventHandler {}
+
+pub struct WrongEventHandler;
+impl Handler<Other> for WrongEventHandler {}
+impl EventObserver<Scalar, Error> for WrongEventHandler {
+    fn on_next(&mut self, _: &DomainEvent<Scalar>) -> Result<(), Error> { Ok(()) }
+}
+
+pub struct AmbiguousEventHandler;
+impl Handler<Local> for AmbiguousEventHandler {}
+impl Handler<Other> for AmbiguousEventHandler {}
+impl EventObserver<Scalar, Error> for AmbiguousEventHandler {
+    fn on_next(&mut self, _: &DomainEvent<Scalar>) -> Result<(), Error> { Ok(()) }
+}
+
+pub struct AliasEventHandler;
+impl DomainEventHandler<Local> for AliasEventHandler {}
+impl EventObserver<Scalar, Error> for AliasEventHandler {
+    fn on_next(&mut self, _: &DomainEvent<Scalar>) -> Result<(), Error> { Ok(()) }
+}
+
+pub struct SplitEventHandler;
+impl Handler<Local> for &SplitEventHandler {}
+impl EventObserver<Scalar, Error> for SplitEventHandler {
+    fn on_next(&mut self, _: &DomainEvent<Scalar>) -> Result<(), Error> { Ok(()) }
+}
+
+pub struct WrongError;
+impl Handler<Local> for WrongError {}
+impl EventObserver<Scalar, Local> for WrongError {
+    fn on_next(&mut self, _: &DomainEvent<Scalar>) -> Result<(), Local> { Ok(()) }
+}
+
+pub struct WrongValue;
+impl Handler<Local> for WrongValue {}
+impl EventObserver<Local, Error> for WrongValue {
+    fn on_next(&mut self, _: &DomainEvent<Local>) -> Result<(), Error> { Ok(()) }
+}

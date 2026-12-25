@@ -119,6 +119,27 @@ class AnalyzerControls(unittest.TestCase):
                 verify.main(Path('source-dotnet'))
             command.assert_not_called()
 
+    def test_storage_controls_require_original_contracts_and_propagate_failure(self):
+        source, directory, work = Path('source-dotnet'), Path('bin'), Path('work')
+        storage = ['dotnet', work / 'reader/Descriptors.dll', directory, '--storage', source]
+
+        def execute(args, check, timeout):
+            if '--storage' in args:
+                self.assertEqual(args, storage)
+                self.assertTrue(check)
+                self.assertGreater(timeout, 0)
+                raise subprocess.CalledProcessError(1, args)
+
+        with patch.object(verify, 'source_archive'), \
+                patch.object(verify, 'archived_inventory', return_value=({}, {}, {})), \
+                patch.object(verify, 'verify_catalog'), patch.object(verify, 'compare_roslyn'), \
+                patch.object(verify.subprocess, 'check_output', return_value=b'[]'), \
+                patch.object(verify.subprocess, 'run', side_effect=execute) as run, patch('builtins.print') as output:
+            with self.assertRaises(subprocess.CalledProcessError):
+                verify.verify_descriptors(source, directory, work)
+            self.assertEqual(sum(call.args[0] == storage for call in run.call_args_list), 1)
+            output.assert_not_called()
+
     @patch.object(verify, 'all_cases', return_value=verify.TESTS)
     def test_build_and_test_failures_or_timeouts_are_never_retried(self, _inventory):
         for phase in ('build', 'test'):
