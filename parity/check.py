@@ -311,9 +311,9 @@ def report(cases, gates, diagnostics):
     registry = {name for name in native if name.startswith('eventbus::registry_')}
     suspended = 'eventbus::registry_keeps_one_snapshot_across_suspension_and_concurrent_replacement'
     ordered = 'eventbus::registry_orders_writes_then_observers_and_dual_once'
-    failed = 'eventbus::registry_propagates_durable_error_without_later_delivery'
+    bus_failure = 'eventbus::registry_propagates_durable_error_without_later_delivery'
     strict = 'eventbus::registry_required_checks_the_call_snapshot_before_notifying'
-    awaited = {suspended, ordered, failed, strict, 'eventbus::registry_cancelled_write_after_wake_skips_both_phases_remaining'}
+    awaited = {suspended, ordered, bus_failure, strict, 'eventbus::registry_cancelled_write_after_wake_skips_both_phases_remaining'}
     changes = {suspended, 'eventbus::registry_isolates_types_even_with_identical_descriptions',
                'eventbus::registry_unsubscribes_only_the_first_matching_registration',
                'eventbus::registry_concurrent_changes_preserve_each_registration'}
@@ -398,7 +398,7 @@ def report(cases, gates, diagnostics):
     bus_marker = 'InMemory controls OK: type isolation; durable order; observer errors; cancellation; snapshot; duplicates; concurrent changes'
     require([mapped.get(k) for k in ('PublishAsync_WaitsForDurableHandler_ThenDispatchesProjection',
                                      'PublishAsync_DurableFailure_PropagatesAndSkipsProjection',
-                                     'PublishAsync_DurableHandlerWithObserver_DeliversOnlyOnce')] == [suspended, failed, ordered]
+                                     'PublishAsync_DurableHandlerWithObserver_DeliversOnlyOnce')] == [suspended, bus_failure, ordered]
             and verify_pg.count(bus_marker) == controls.count(bus_marker) == 1
             and "subprocess.check_output(['dotnet', dll, 'bus']" in verify_pg
             and 'await BusControls.Run();' in (ROOT / 'compat/postgres/Program.cs').read_text(encoding='utf-8')
@@ -973,6 +973,13 @@ def report(cases, gates, diagnostics):
                             require(list(mapped.values()).count(name) == 1, f'Shared PostgreSQL case: {key}')
                         target = link(name)
                 lines.append(f'| [`{key}`]({UPSTREAM}/{origin}) | {target} |')
+    # Check rendered evidence independently of the variables used to build each row.
+    # A renamed or shadowed local must not replace a replay test with an unrelated bus test.
+    rebuild_rows = [line for line in lines if line.startswith(('| [QG-307]', '| [QG-308]'))]
+    replay_tests = {key for key, path in postgres.items() if '/live_rebuild.rt#' in path}
+    require(len(rebuild_rows) == 2 and len(replay_tests) == 4 and
+            all(sum(row.count(f'`{key}`') for row in rebuild_rows) == 1 for key in replay_tests)
+            and all('`eventbus::' not in row for row in rebuild_rows), 'Unexpected rendered Rebuild evidence')
     return '\n'.join(lines) + '\n'
 
 
