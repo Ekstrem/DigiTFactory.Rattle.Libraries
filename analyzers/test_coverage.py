@@ -59,6 +59,17 @@ class CoverageTests(unittest.TestCase):
         self.missing(['record:verify_invariants(positive)'], self.only.replace('rejects_positive', 'rejects_nonpositive'))
         self.missing(['record:verify', 'record:verify_invariants(positive)'], self.only.replace('#[test]', ''))
 
+    def test_return_substitution_cannot_remove_an_operation_from_coverage(self):
+        (self.domain / 'types.rt').write_text('pub type Response = dtf_seedworks::AggregateResult<crate::Field>;',
+                                              encoding='utf-8')
+        code = self.code.replace('mod Amount;', 'mod Amount; mod types;').replace('-> AggregateResult<Field>', '-> types::Response')
+        self.assertEqual(self.scan(code=code)['operations']['record']['invariants'], ['positive'])
+        self.missing(['record:verify'], self.only.replace(HAPPY, 'other_when_ok'), code=code)
+        for bad in (code.replace('-> types::Response', '-> bool').replace('.finish()', '.finish().event().is_some()'),
+                    code.replace('AggregateOperation::commit(old, &next)', 'other(old, &next)')):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, 'fix domain diagnostics'):
+                self.scan(code=bad)
+
     def test_split_sources_and_explicit_aliases_are_supported(self):
         i = self.only.index('#[test]\nfn ' + BLOCK)
         imports = self.only.split('#[test]')[0]

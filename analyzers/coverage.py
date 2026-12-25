@@ -55,9 +55,9 @@ def _reasons(source, predicate):
 def _inventory(root):
     operations, declared, attached = {}, set(), set()
     sources = dict(_project(root))
-    issues = domain_types.scan(sources)
+    types = domain_types.scan(sources)
     for file, source in sources.items():
-        report = domain.inspect_source(source, domain_project=True, type_issues=issues[file])
+        report = domain.inspect_source(source, domain_project=True, types=types[file])
         if report['gaps'] or report['diagnostics']:
             raise ValueError(f'{file}: fix domain diagnostics and gaps before measuring coverage')
         entries = defaultdict(list)
@@ -69,10 +69,10 @@ def _inventory(root):
             name, result = qualified(fn), field(fn, 'return_type')
             if source.resolve(result) == 'dtf_seedworks::Check' and len(children(field(fn, 'parameters'))) == 2:
                 declared.add((file, name))
-            if not construction.result_type(source, result):
+            if not types[file].returns_result(source, fn):
                 continue
             impl = next((p for p in parents(fn) if p.type == 'impl_item'), None)
-            if not (any(text(c) == 'pub' for c in children(fn) if c.type == 'visibility_modifier')
+            if not (fn in types[file].business or any(text(c) == 'pub' for c in children(fn) if c.type == 'visibility_modifier')
                     or (impl and source.resolve(field(impl, 'trait')).endswith('Aggregate'))):
                 continue
             op = _name(name)

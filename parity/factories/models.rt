@@ -1,0 +1,23 @@
+use crate::split::DefaultAnemicModel as Empty;
+use dtf_seedworks::Guid as Id;
+
+type ModelId = dtf_seedworks::Guid;
+
+pub struct DefaultAnemicModel { id: ModelId }
+impl DefaultAnemicModel {
+    pub fn create(id: ModelId) -> Self { Self { id } }
+    pub fn id(&self) -> ModelId { self.id }
+}
+
+pub enum AnemicModel { Indexed(dtf_seedworks::Guid, u64) }
+impl AnemicModel {
+    pub fn create_instance(id: dtf_seedworks::Guid, revision: u64) -> AnemicModel {
+        Self::Indexed(id, revision)
+    }
+}
+
+impl Empty {
+    pub fn create(id: Id) -> Empty { Empty::Absent(id) }
+}
+
+pub struct LedgerAnemicModel;

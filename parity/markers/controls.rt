@@ -16,3 +16,6 @@ pub enum SplitValue { Debit, Credit }
 
 #[derive(Clone, PartialEq)]
 pub struct SplitValueObject(i64);
+impl SplitValueObject {
+    pub fn create_instance(amount: i64) -> Self { Self(amount) }
+}

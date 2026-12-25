@@ -1,0 +1,11 @@
+#![dialect(Rust)]
+
+//! Ordinary, compilable client types. Includes intentional architecture violations.
+pub mod ledger;
+pub mod operations;
+pub mod values;
+
+pub type Receipt = dtf_seedworks::AggregateResult<dtf_serialization::Scalar>;
+
+#[cfg(test)]
+mod tests;

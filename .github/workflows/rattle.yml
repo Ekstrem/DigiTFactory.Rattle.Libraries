@@ -92,7 +92,7 @@ jobs:
         working-directory: dtf
         run: |
           ../bazel build --output_groups=code //parity/specifications:specification_clients //parity/shape:all //parity/compile:accepted //parity/identity/... //parity/suites:all //parity/decisions:decision_clients //parity/resilience:resilience_clients //parity/completion:completion_clients \
-            //parity/markers:marker_clients //parity/mutability:mutability_clients
+            //parity/markers:marker_clients //parity/mutability:mutability_clients //parity/aggregates:dtf_aggregate_clients //parity/factories:factory_clients
           /usr/bin/python3.12 -m venv "$RUNNER_TEMP/analysis"
           py="$RUNNER_TEMP/analysis/bin/python"
           "$py" -m pip install --only-binary=:all: --require-hashes -r analyzers/requirements.txt
@@ -109,14 +109,14 @@ jobs:
           "$py" -m analyzers "$service/src"
           "$py" -m analyzers.testing --require-owner "$service/src/Journal.IntegrationTests"
           "$py" -m unittest -v analyzers.test_domain analyzers.test_crosscutting analyzers.test_materialization analyzers.test_identity analyzers.test_structure analyzers.test_testing analyzers.test_suites analyzers.test_construction analyzers.test_publication analyzers.test_catalog analyzers.test_dependencies analyzers.test_naming analyzers.test_coverage analyzers.test_resilience analyzers.test_completion \
-            analyzers.test_domain_types
+            analyzers.test_domain_types analyzers.test_factories
       - name: Run native Rattle tests without proofs
         working-directory: dtf
         shell: bash
         run: |
           set -euo pipefail
           ../bazel test --color=no --curses=no --keep_going --test_output=all //seedworks:seedworks_test //eventbus:eventbus_test //testing:testing_test //serialization:serialization_test //transport:transport_test //crosscutting:crosscutting_test \
-            //parity/identity/BC-Journal/src/Journal.Domain.Tests:domain_test \
+            //parity/aggregates:factory_test //parity/identity/BC-Journal/src/Journal.Domain.Tests:domain_test \
             //parity/identity/BC-Journal/src/Journal.IntegrationTests:integration_test 2>&1 | tee "$RUNNER_TEMP/native.log"
           python3 parity/native.py "$RUNNER_TEMP/native.log"
           py="$RUNNER_TEMP/analysis/bin/python"

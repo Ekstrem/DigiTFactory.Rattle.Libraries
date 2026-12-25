@@ -1,0 +1,39 @@
+use dtf_seedworks::{Context, ValueObject as Marker};
+
+#[derive(Clone, PartialEq)]
+pub struct Rate(i32);
+impl Rate {
+    pub fn create_instance(n: i32) -> Self { Self(n) }
+}
+impl Marker for Rate {
+    fn context() -> Context { Context { name: "Ledger", microservice_version: 1 } }
+}
+
+#[derive(Clone, PartialEq)]
+pub struct OnlyCreate(i32);
+impl OnlyCreate {
+    pub fn create(n: i32) -> Self { Self(n) }
+}
+impl Marker for OnlyCreate { fn context() -> Context { Rate::context() } }
+
+#[derive(Clone, PartialEq)]
+pub struct WrongOutput(i32);
+impl WrongOutput {
+    pub fn create_instance(n: i32) -> Rate { Rate::create_instance(n) }
+}
+impl Marker for WrongOutput { fn context() -> Context { Rate::context() } }
+
+#[derive(Clone, PartialEq)]
+pub struct Unit;
+impl Unit {
+    pub fn create_instance() -> Unit { Unit }
+}
+impl Marker for Unit { fn context() -> Context { Rate::context() } }
+
+#[derive(Clone, PartialEq)]
+pub struct Restricted(i32);
+impl Restricted {
+    pub(crate) fn create_instance(n: i32) -> Self { Self(n) }
+}
+impl Marker for Restricted { fn context() -> Context { Rate::context() } }
+pub fn restricted(n: i32) -> Restricted { Restricted::create_instance(n) }

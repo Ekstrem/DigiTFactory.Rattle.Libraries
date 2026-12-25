@@ -10,9 +10,11 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from contracts import inventory as compiler_probes
+import aggregates
 import completion
 import decisions
 import descriptors
+import factories
 import identity
 import markers
 import mutability
@@ -121,8 +123,9 @@ def report(cases, gates, diagnostics):
     clients = analyzer_probes()
     delivery = completion.inventory()
     types, members = markers.inventory(), mutability.inventory()
+    models, results = factories.inventory(), aggregates.inventory()
     for group in (shape_probes(), identity.inventory(), suites.inventory(), decisions.inventory(),
-                  resilience.inventory(), delivery, types, members):
+                  resilience.inventory(), delivery, types, members, models, results):
         require(not (clients.keys() & group.keys()), 'Duplicate analyzer clients')
         clients.update(group)
     identity_gates = {}
@@ -173,15 +176,24 @@ def report(cases, gates, diagnostics):
     require(all(s in workflow for s in ('//parity/resilience:resilience_clients', 'analyzers.test_resilience',
             '//parity/completion:completion_clients', 'analyzers.test_completion',
             '//parity/markers:marker_clients', '//parity/mutability:mutability_clients', 'analyzers.test_domain_types',
+            '//parity/aggregates:dtf_aggregate_clients', '//parity/aggregates:factory_test',
+            '//parity/factories:factory_clients', 'analyzers.test_factories',
             '-m analyzers.health --require-app "$service/src/Journal.Api"',
             'analyzers.test_coverage', 'analyzers.test_naming', '-m analyzers.coverage ', '--domain-crate journal_domain',
             '--test-crate dtf_journal_domain_tests --log "$RUNNER_TEMP/native.log"', '//parity/naming:naming_tests',
             'parity/naming/verify.py "$RUNNER_TEMP/naming.log"')), 'Missing analyzer client or coverage controls')
     verifier = (ROOT / 'compat/analyzers/verify.py').read_text(encoding='utf-8')
-    for mode, name in (('resilience', 'Resilience'), ('completion', 'Completion'), ('domain-types', 'DomainType')):
+    for mode, name in (('resilience', 'Resilience'), ('completion', 'Completion'), ('domain-types', 'DomainType'),
+                       ('factories', 'Factory')):
         require('--' + mode in verifier and (ROOT / f'compat/analyzers/{name}Controls.cs').is_file(),
                 f'Missing .NET {mode} controls')
-    require({'006', '010', '011', '013', '014', '015'} <= partial.keys(), 'Missing domain type evidence')
+    require({'005', '006', '007', '010', '011', '012', '013', '014', '015', '020'} <= partial.keys(),
+            'Missing domain type evidence')
+    for key, (numbers, _, _) in {**models, **results}.items():
+        require('analyze::' + key in partial[numbers[0]][1:], f'Missing factory or result witness: {key}')
+    require('aggregate_clients::factory_keeps_empty_identity_until_first_decision' in partial['012'][1:] and
+            'aggregate_clients::restored_factory_and_decision_paths_agree_on_delta' in partial['007'][1:],
+            'Missing behavior tests for factory and result contracts')
     require({'compile::replace_amount', 'compile::mutate_model'} <= set(partial['011'][1:]),
             'Missing public and private model API controls')
     require('parity/test_descriptors.py ../source-dotnet' in workflow and 'compat/analyzers/verify.py ../source-dotnet' in workflow
@@ -247,6 +259,11 @@ def report(cases, gates, diagnostics):
         '[24 компиляции Roslyn](../compat/analyzers/DomainTypeControls.cs) проверяют 48 диагностик шести правил. '
         'В Rattle вместо свойств CLR проверяются открытые поля, явные ячейки и публичные методы с `&mut self`. '
         'Индекс [объявлений и реализаций](../analyzers/domain_types.py) следует по явным модулям, а не по сходству имён.', '',
+        f'[Фабрики моделей и видимость](factories/__init__.py): {len(models)} клиентов. '
+        f'[Агрегаты, результаты и VO](aggregates/__init__.py): {len(results)} клиентов и [два теста](aggregates/tests.rt). '
+        '[30 компиляций Roslyn](../compat/analyzers/FactoryControls.cs) проверяют 61 диагностику четырёх правил. '
+        'В Rattle не считаются достаточными фабрика постороннего типа или префикс имени результата. '
+        'Сигнатура не доказывает, что реализация фабрики сохранила состояние.', '',
         f'Отдельно [компиляционные проверки](contracts.py): число примеров клиента — {len(probes)}. '
         'В строках «компилятор» допуск означает компиляцию корректного API, отказ — ожидаемую причину '
         'в отмеченной строке. Это проверка конкретных ограничений типов, не перенос Roslyn один к одному. '
@@ -303,7 +320,8 @@ def report(cases, gates, diagnostics):
         if number in partial:
             note, *names = partial[number]
             require(len(set(names)) >= 2 and note, f'Need controls: QG-{number}')
-            if number in ('002', '003', '004', '006', '010', '011', '013', '014', '015', '017', '023', '025',
+            if number in ('002', '003', '004', '005', '006', '007', '010', '011', '012', '013', '014', '015',
+                          '017', '020', '023', '025',
                           '103', '110', '111', '112', '410', '602', '603',
                           '609', '610', '611', '612', '613', '614', '615', '616', '619', '706', '707'):
                 kinds = {clients[name.removeprefix('analyze::')][1] for name in names if name.startswith('analyze::')}

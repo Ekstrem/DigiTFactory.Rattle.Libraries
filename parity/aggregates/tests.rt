@@ -1,0 +1,58 @@
+use crate::ledger::Account;
+use crate::operations::{BusinessAggregate, Worker, apply_change};
+use dtf_seedworks::{AnemicModel, Command, CommandSubject, HasCorrelationToken, HasKey, HasVersion, Model, Outcome};
+use dtf_serialization::Scalar;
+
+#[test]
+fn factory_keeps_empty_identity_until_first_decision() {
+    let id = [3; 16];
+    let before = Model::<Scalar>::empty(id);
+    let account = Account::create_instance(before.clone());
+    assert_eq!(account.id(), id);
+    assert_eq!(account.version(), 0);
+    assert_eq!(account.correlation_token(), [0; 16]);
+    assert!(account.subject_name().is_empty());
+    assert!(account.command_name().is_empty());
+    assert!(account.values().is_empty());
+    let command = Command { name: "Open".to_string(), subject: "writer".to_string(),
+                            version: 42, correlation_token: [5; 16] };
+    let next = before.candidate(command).with("Balance", Some(Scalar::Int(15)));
+    let result = account.apply(&next);
+    assert_eq!(result.outcome(), Outcome::Success);
+    assert_eq!(result.before(), &before);
+    assert_eq!(result.candidate(), &next);
+    let event = result.event().unwrap();
+    assert_eq!(event.id(), id);
+    assert_eq!(event.version(), 0);
+    assert_eq!(event.recorded_key(), next.key());
+    assert_eq!(event.changes(), next.values());
+    assert!(account.values().is_empty());
+}
+
+#[test]
+fn restored_factory_and_decision_paths_agree_on_delta() {
+    let previous = Command { name: "Open".to_string(), subject: "writer".to_string(),
+                             version: 42, correlation_token: [5; 16] };
+    let before = Model::empty([3; 16]).candidate(previous)
+        .with("Balance", Some(Scalar::Int(15))).with("Active", Some(Scalar::Bool(true)));
+    let account = Account::create_instance(before.clone());
+    let command = Command { name: "Deposit".to_string(), subject: "operator".to_string(),
+                            version: 93, correlation_token: [7; 16] };
+    let next = before.candidate(command).with("Balance", Some(Scalar::Int(20)));
+    let actual = account.apply(&next);
+    let event = actual.event().unwrap();
+    assert_eq!(event.changes().len(), 1);
+    assert_eq!(event.changes().get(&"Balance".to_string()), Some(&Some(Scalar::Int(20))));
+    assert_eq!(event.version(), 42);
+    assert_eq!(event.recorded_key(), next.key());
+    assert_eq!(event.command(), next.command());
+    for result in [account.preview(&next), Worker.post(&before, &next), apply_change(&before, &next)] {
+        assert_eq!(result.before(), &before);
+        assert_eq!(result.candidate(), &next);
+        assert_eq!(result.event(), Some(event));
+    }
+    assert_eq!(account.command_name(), "Open");
+    assert_eq!(account.subject_name(), "writer");
+    assert_eq!(account.correlation_token(), [5; 16]);
+    assert_eq!(account.values(), before.values());
+}

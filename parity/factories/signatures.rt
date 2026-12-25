@@ -1,0 +1,34 @@
+use dtf_seedworks::Guid;
+
+pub struct DefaultAnemicModel;
+pub fn create(_id: Guid) -> DefaultAnemicModel { DefaultAnemicModel }
+
+pub enum AnemicModel { Empty(Guid) }
+impl AnemicModel {
+    fn create(id: Guid) -> Self { Self::Empty(id) }
+    pub fn empty() -> Self { Self::create([0; 16]) }
+}
+
+pub mod restricted {
+    pub struct AnemicModel;
+    impl AnemicModel {
+        pub(crate) fn create_instance(_id: dtf_seedworks::Guid) -> Self { Self }
+        pub fn empty() -> Self { Self::create_instance([0; 16]) }
+    }
+}
+
+pub mod receiver {
+    pub enum DefaultAnemicModel { Empty(dtf_seedworks::Guid) }
+    impl DefaultAnemicModel {
+        pub fn create(&self, id: dtf_seedworks::Guid) -> Self { Self::Empty(id) }
+    }
+}
+
+pub mod named {
+    struct DefaultAnemicModel(dtf_seedworks::Guid);
+    impl DefaultAnemicModel {
+        pub fn new(id: dtf_seedworks::Guid) -> Self { Self(id) }
+    }
+
+    pub fn is_empty(id: dtf_seedworks::Guid) -> bool { DefaultAnemicModel::new(id).0 == [0; 16] }
+}

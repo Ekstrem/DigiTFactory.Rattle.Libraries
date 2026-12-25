@@ -1,0 +1,49 @@
+use dtf_seedworks::{Aggregate, AnemicModel, CommandSubject, Guid, HasCorrelationToken,
+    HasKey, HasVersion, Model, Values};
+use dtf_serialization::Scalar;
+
+pub struct Account(pub(crate) Model<Scalar>);
+impl HasKey<Guid> for Account { fn id(&self) -> Guid { self.0.id() } }
+impl HasVersion<i64> for Account { fn version(&self) -> i64 { self.0.version() } }
+impl HasCorrelationToken<Guid> for Account {
+    fn correlation_token(&self) -> Guid { self.0.correlation_token() }
+}
+impl CommandSubject for Account {
+    fn command_name(&self) -> &str { self.0.command_name() }
+    fn subject_name(&self) -> &str { self.0.subject_name() }
+}
+impl AnemicModel<Guid, Scalar> for Account { fn values(&self) -> &Values<Scalar> { self.0.values() } }
+impl Aggregate<Guid, Scalar> for Account {}
+
+pub struct Draft(Model<Scalar>);
+impl Draft {
+    pub fn create(model: Model<Scalar>) -> Account { Account::create_instance(model) }
+    pub fn create_instance(&self) -> Self { Self(self.0.clone()) }
+}
+impl HasKey<Guid> for Draft { fn id(&self) -> Guid { self.0.id() } }
+impl HasVersion<i64> for Draft { fn version(&self) -> i64 { self.0.version() } }
+impl HasCorrelationToken<Guid> for Draft {
+    fn correlation_token(&self) -> Guid { self.0.correlation_token() }
+}
+impl CommandSubject for Draft {
+    fn command_name(&self) -> &str { self.0.command_name() }
+    fn subject_name(&self) -> &str { self.0.subject_name() }
+}
+impl AnemicModel<Guid, Scalar> for Draft { fn values(&self) -> &Values<Scalar> { self.0.values() } }
+impl Aggregate<Guid, Scalar> for Draft {}
+
+pub struct Exposed(pub Model<Scalar>);
+impl Exposed {
+    pub fn create(model: Model<Scalar>) -> Self { Self(model) }
+}
+impl HasKey<Guid> for Exposed { fn id(&self) -> Guid { self.0.id() } }
+impl HasVersion<i64> for Exposed { fn version(&self) -> i64 { self.0.version() } }
+impl HasCorrelationToken<Guid> for Exposed {
+    fn correlation_token(&self) -> Guid { self.0.correlation_token() }
+}
+impl CommandSubject for Exposed {
+    fn command_name(&self) -> &str { self.0.command_name() }
+    fn subject_name(&self) -> &str { self.0.subject_name() }
+}
+impl AnemicModel<Guid, Scalar> for Exposed { fn values(&self) -> &Values<Scalar> { self.0.values() } }
+impl Aggregate<Guid, Scalar> for Exposed {}

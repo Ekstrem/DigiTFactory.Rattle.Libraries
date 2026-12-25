@@ -5,7 +5,7 @@ import json
 import unittest
 from contextlib import redirect_stdout, redirect_stderr
 
-from parity import decisions, identity, shape, specifications, suites
+from parity import aggregates, decisions, factories, identity, shape, specifications, suites
 from . import __main__, testing
 
 
@@ -34,6 +34,7 @@ class Output(unittest.TestCase):
     def test_every_source_family_and_project_cli_emit_the_canonical_link(self):
         ids = set()
         for family, client in [('domain', specifications.CLIENT), ('domain', decisions.CLIENT),
+                               ('domain', aggregates.SRC), ('domain', factories.SRC),
                                ('services', decisions.CLIENT), ('crosscutting', shape.SRC)]:
             ids.update(self.capture(__main__.main, ['--suite', family, client]))
         for key in ('wrong_marker', 'context_controller', 'no_marker', 'no_description'):
@@ -41,5 +42,6 @@ class Output(unittest.TestCase):
             flags = ['--require-context'] if key.startswith('no_') else []
             ids.update(self.capture(__main__.main, ['--suite', 'identity', *flags, path]))
         ids.update(self.capture(testing.main, [dict(suites.projects())['empty_owner']]))
-        self.assertEqual(ids, {'QG002', 'QG003', 'QG017', 'QG023', 'QG024', 'QG025', 'QG103', 'QG112',
+        self.assertEqual(ids, {'QG002', 'QG003', 'QG005', 'QG006', 'QG007', 'QG011', 'QG012', 'QG015',
+                               'QG017', 'QG020', 'QG023', 'QG024', 'QG025', 'QG103', 'QG112',
                                'QG410', 'QG602', 'QG603', 'QG615', 'QG616', 'QG619', 'QG706', 'QG707'})

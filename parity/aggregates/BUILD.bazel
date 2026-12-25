@@ -1,0 +1,18 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "dtf_aggregate_clients",
+    root = "lib.rt",
+    srcs = glob(["*.rt"]),
+    deps = ["@rattle//library/std", "//seedworks:dtf_seedworks", "//serialization:dtf_serialization"],
+    testonly = True,
+    tags = ["manual"],
+)
+
+rattle_test(
+    name = "factory_test",
+    crate = ":dtf_aggregate_clients",
+    testonly = True,
+    proved = False,
+    size = "small",
+)

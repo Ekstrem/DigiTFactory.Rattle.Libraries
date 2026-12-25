@@ -39,10 +39,11 @@ class Clients(unittest.TestCase):
             ('QG017', 84, 9, 'Hidden::handle'), ('QG023', 84, 9, 'Hidden::handle'),
             ('QG017', 91, 9, 'Existing::handle'), ('QG023', 91, 9, 'Existing::handle'),
             ('QG017', 109, 9, 'Lookalike::handle'), ('QG023', 109, 9, 'Lookalike::handle'),
-            ('QG023', 116, 9, 'ResultHelper::from_existing')])
+            ('QG023', 116, 9, 'ResultHelper::from_existing'), ('QG007', 156, 8, 'force_durable')])
         self.assertIn('helper', report['diagnostics'][2]['message'])
         self.assertIn('Commit', report['diagnostics'][4]['message'])
-        self.assertIn('from_existing', report['diagnostics'][-1]['message'])
+        self.assertIn('from_existing', report['diagnostics'][-2]['message'])
+        self.assertIn('must return dtf_seedworks::AggregateResult', report['diagnostics'][-1]['message'])
         self.assertEqual([(r['operation'], r['command'], r['state'], r['skipped'])
                           for r in report['operations'][:5]], [
             ('staged_both', ['command'], ['state'], []),

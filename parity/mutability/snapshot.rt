@@ -5,8 +5,10 @@ use super::values::Price;
 pub struct Balance(Model<Price>);
 impl Balance {
     pub fn create(model: Model<Price>) -> Self { Self(model) }
+}
+impl Snapshot {
     pub fn with_price(mut self, price: Price) -> Self {
-        self.0 = self.0.with("Price", Some(price));
+        self.current = self.current.with("Price", Some(price));
         self
     }
 }

@@ -1,0 +1,26 @@
+use dtf_seedworks::Guid;
+
+pub struct AnemicModel;
+impl AnemicModel {
+    pub fn create() -> Self { Self }
+}
+
+pub enum DefaultAnemicModel { Indexed(Guid, u64) }
+impl DefaultAnemicModel {
+    pub fn create_instance(revision: u64, id: Guid) -> Self { Self::Indexed(id, revision) }
+}
+
+pub mod borrowed {
+    pub enum AnemicModel { Empty(dtf_seedworks::Guid) }
+    impl AnemicModel {
+        pub fn create(id: &dtf_seedworks::Guid) -> Self { Self::Empty(*id) }
+    }
+}
+
+pub mod foreign {
+    pub struct Guid;
+    pub struct DefaultAnemicModel;
+    impl DefaultAnemicModel {
+        pub fn create(_id: Guid) -> Self { Self }
+    }
+}

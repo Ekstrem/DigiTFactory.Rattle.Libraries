@@ -1,0 +1,17 @@
+pub enum Stage { Draft, Posted }
+pub type Version = u64;
+pub trait ReadState {
+    fn stage(&self) -> Stage;
+}
+
+pub(crate) struct Revision(Version);
+struct Snapshot { revision: Revision }
+impl ReadState for Snapshot {
+    fn stage(&self) -> Stage {
+        if self.revision.0 == 0 { Stage::Draft } else { Stage::Posted }
+    }
+}
+
+pub fn stage_at(version: Version) -> Stage {
+    Snapshot { revision: Revision(version) }.stage()
+}

@@ -24,8 +24,8 @@ def cli(*args):
     return result, out.getvalue(), err.getvalue()
 
 
-class Clients(unittest.TestCase):
-    def check_package(self, package, count, rejected):
+class DomainPackage(unittest.TestCase):
+    def check_package(self, package, count, rejected, operations=()):
         code, out, err = cli('--suite', 'domain', '--json', package.SRC)
         self.assertEqual((code, err), (1, ''))
         rows = json.loads(out)
@@ -36,8 +36,9 @@ class Clients(unittest.TestCase):
         expected = sorted((link, 'QG' + gate) for gates, kind, link in inventory.values()
                           if kind == 'отказ' for gate in gates)
         found, issues = [], []
+        self.assertEqual([op['operation'] for row in rows.values() for op in row['operations']], list(operations))
         for file, result in rows.items():
-            self.assertFalse(result['gaps'] or result['operations'])
+            self.assertFalse(result['gaps'])
             for d in result['diagnostics']:
                 path = Path(file).relative_to(package.SRC.parent).as_posix()
                 found.append((path + '#L' + str(d['line']), d['id']))
@@ -49,6 +50,8 @@ class Clients(unittest.TestCase):
         self.assertEqual(sorted(found), expected)
         return issues
 
+
+class Clients(DomainPackage):
     def test_marker_clients_and_precise_type_names(self):
         hits = self.check_package(markers, 29, 10)
         self.assertEqual([(file, d['id'], d['line'], d['column'], d['rule']) for file, d in hits], [
@@ -67,14 +70,15 @@ class Clients(unittest.TestCase):
         self.assertEqual([(d['id'], d['line'], d['column'], d['owner'], d['rule']) for _, d in hits], [
             ('QG015', 6, 12, 'values::Amount', 'reset'), ('QG011', 10, 12, 'snapshot::Snapshot', 'set_current'),
             ('QG006', 14, 12, 'snapshot::Balance', 'replace_balance'),
+            ('QG007', 14, 12, 'snapshot::Balance', 'replace_balance'),
             ('QG011', 14, 12, 'snapshot::Balance', 'replace_balance'),
-            ('QG006', 8, 26, 'implementation::record::Counter', 'count'),
-            ('QG006', 9, 26, 'implementation::record::Pair', '1'),
+            ('QG006', 8, 33, 'implementation::record::Counter', 'count'),
+            ('QG006', 9, 33, 'implementation::record::Pair', '1'),
             ('QG006', 11, 12, 'implementation::record::Pair', 'replace_first'),
             ('QG006', 12, 12, 'implementation::record::Pair', 'second'),
-            ('QG011', 32, 27, 'snapshot::Snapshot', 'current'), ('QG015', 17, 26, 'values::OpenPrice', '0'),
+            ('QG011', 34, 27, 'snapshot::Snapshot', 'current'), ('QG015', 17, 26, 'values::OpenPrice', '0'),
             ('QG015', 23, 26, 'values::HiddenPrice', 'cents')])
-        self.assertEqual({d['exposure'] for _, d in hits},
+        self.assertEqual({d['exposure'] for _, d in hits if d['id'] != 'QG007'},
                          {'public &mut self method', 'public field', 'interior mutable cell'})
 
     def test_scope_and_text_cli_reject_incomplete_marker_input(self):
@@ -116,7 +120,7 @@ class Syntax(unittest.TestCase):
             '''), [('QG014', 'BadValue'), ('QG013', 'BadRoot')])
 
     def test_same_spelling_different_modules_and_raw_identifiers(self):
-        self.assertEqual(scan('''mod a { pub struct PriceValue; }
+        self.assertEqual(scan('''mod a { pub struct PriceValue(i32); impl PriceValue { pub fn create_instance() -> Self { Self(0) } } }
             mod b { pub struct PriceValue; }
             impl dtf_seedworks::ValueObject for a::PriceValue {}
             trait r#InternalRoot {} enum r#EmptyValueObject {}
@@ -144,8 +148,9 @@ class Syntax(unittest.TestCase):
             [('QG013', 'CyclicRoot'), ('QG014', 'EmptyValue')])
 
     def test_explicit_self_and_consuming_receiver_are_different(self):
-        self.assertEqual(scan('''struct Price; impl dtf_seedworks::ValueObject for Price {}
+        self.assertEqual(scan('''struct Price(i32); impl dtf_seedworks::ValueObject for Price {}
             type Local = Price; impl Local {
+              pub fn create_instance() -> Self { Self(0) }
               pub fn with(mut self) -> Self { self } pub fn get(&self) {} pub fn f(p: &mut Self) {}
               pub(crate) fn edit(&mut self) {} fn private(&mut self) {}
               pub fn edit_as(self: &mut Self) {} pub fn edit<'a>(&'a mut self) {}
@@ -154,6 +159,7 @@ class Syntax(unittest.TestCase):
 
     def test_tuple_index_after_attributes_and_restricted_fields(self):
         self.assertEqual(scan('''struct Payload(#[cfg(unix)] i32, pub(crate) u32, pub /* not private */ i64);
+            impl Payload { pub fn create_instance() -> Self { Self(0,0,0) } }
             impl dtf_seedworks::ValueObject for Payload {}'''), [('QG015', '2')])
 
     def test_interior_mutability_inside_an_enum_or_alias(self):
@@ -168,20 +174,21 @@ class Syntax(unittest.TestCase):
             '''), [('QG014', 'CountValue')])
 
     def test_implementation_directories_not_file_or_namespace_substrings(self):
-        data = b'mod implementation { pub struct Sample { pub value: i32 } }'
+        data = b'mod other { pub struct Sample { pub value: i32 } }'
         for part in ('implementation', 'Implementation', 'Implementations', 'IMPLEMENTATION', 'Other'):
             file = Path('src') / part / 'dir/Implementation.rt'
-            items = domain_types.scan({file: Source(data)})[file]
+            items = domain_types.scan({file: Source(data)})[file].diagnostics
             self.assertEqual([x['id'] for x in items], ['QG006'] if part in ('implementation', 'Implementation') else [])
 
     def test_reexported_supertrait_and_impl_in_nested_modules_only_within_one_crate(self):
         data = {'IContext.rt': 'mod model; mod other; pub use model::base::Marker as Base;',
-                'model/mod.rt': 'pub mod base; pub struct CostValue; pub trait PriceRoot: crate::Base {}',
+                'model/mod.rt': 'pub mod base; pub struct CostValue(i32); pub trait PriceRoot: crate::Base {}',
                 'model/base.rt': 'pub trait Marker: dtf_seedworks::AggregateRoot {}',
-                'other.rt': 'use super::model::CostValue as Cost; impl dtf_seedworks::ValueObject for Cost {}',
+                'other.rt': '''use super::model::CostValue as Cost; impl dtf_seedworks::ValueObject for Cost {}
+                               impl Cost { pub fn create_instance(cost: Cost) -> Self { cost } }''',
                 'independent.rt': 'mod model { pub struct CostValue; }'}
         results = domain_types.scan({Path(name): Source(code.encode()) for name, code in data.items()})
-        self.assertEqual([(file.name, d['rule']) for file, row in results.items() for d in row],
+        self.assertEqual([(file.name, d['rule']) for file, row in results.items() for d in row.diagnostics],
                          [('independent.rt', 'CostValue')])
 
     def test_ambiguous_modules_do_not_merge_or_silently_pass(self):

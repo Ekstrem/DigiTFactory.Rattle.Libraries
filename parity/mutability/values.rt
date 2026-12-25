@@ -33,3 +33,10 @@ pub enum Amount { Zero, Other(i32) }
 impl Marker for Amount {
     fn context() -> Context { Price::context() }
 }
+
+impl OpenPrice {
+    pub fn create_instance(raw: i32) -> Self { Self(raw) }
+}
+impl HiddenPrice {
+    pub fn create_instance(raw: i32) -> Self { Self { cents: Slot::new(raw) } }
+}

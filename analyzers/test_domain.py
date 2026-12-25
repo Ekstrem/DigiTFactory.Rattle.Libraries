@@ -116,7 +116,8 @@ class Analysis(unittest.TestCase):
         self.assertEqual(report['diagnostics'][0]['line'], 7)
 
     def test_capture_is_checked_at_definition_not_where_registered(self):
-        report = scan('''struct Pin; impl ValueObject for Pin {}
+        report = scan('''struct Pin(i32); impl ValueObject for Pin {}
+            impl Pin { pub fn create_instance() -> Self { Self(0) } }
             fn run(pin: &Pin, other: &mut Pin) {
                 let good = |a,b| pin.ok(a,b);
                 let bad = |a,b| other.ok(a,b);

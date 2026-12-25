@@ -14,14 +14,14 @@ ADDITIONAL = ('crosscutting', 'identity', 'services', 'naming', 'resilience')
 
 def inspect_file(path, suite, project=None):
     source = Source(path.read_bytes())
-    issues = domain_types.scan({path: source})[path] if suite in ('domain', 'all') else ()
-    return _inspect(path, source, suite, project, issues)
+    info = domain_types.scan({path: source})[path] if suite in ('domain', 'all') else None
+    return _inspect(path, source, suite, project, info)
 
 
-def _inspect(path, source, suite, project, issues):
+def _inspect(path, source, suite, project, info):
     domain_project = (suite == 'domain' or (project or '').endswith('.Domain') or
                       any(p.name.endswith('.Domain') and p.parent.name == 'src' for p in path.resolve().parents))
-    result = (domain.inspect_source(source, domain_project, issues) if suite in ('domain', 'all') else
+    result = (domain.inspect_source(source, domain_project, info) if suite in ('domain', 'all') else
               {'operations': [], 'diagnostics': [], 'gaps': []})
     if suite != 'domain':
         if crosscutting.generated(source):
@@ -78,9 +78,9 @@ def main(argv=None):
             print(f'{path}: {exc}', file=sys.stderr)
             return 2
     try:
-        issues = domain_types.scan(sources) if args.suite in ('domain', 'all') else {}
+        info = domain_types.scan(sources) if args.suite in ('domain', 'all') else {}
         for path, source in sources.items():
-            report[path.as_posix()] = _inspect(path, source, args.suite, args.project, issues.get(path, ()))
+            report[path.as_posix()] = _inspect(path, source, args.suite, args.project, info.get(path))
     except (ValueError, OSError) as exc:
         print(str(exc), file=sys.stderr)
         return 2

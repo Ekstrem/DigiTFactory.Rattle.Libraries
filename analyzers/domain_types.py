@@ -1,8 +1,10 @@
 """Domain type contracts in the explicit module trees supplied to the CLI. No BUILD execution."""
 
 from collections import defaultdict
+from dataclasses import dataclass, field as member
 from pathlib import Path
 
+from . import construction
 from .catalog import diagnostic
 from .syntax import children, field, join, module, mutable, parents, path, position, supertraits, text, walk
 
@@ -13,13 +15,30 @@ ROOT = 'dtf_seedworks::AggregateRoot'
 VALUE = 'dtf_seedworks::ValueObject'
 SUPERS = {AGGREGATE: MODEL, ROOT: VALUE, 'dtf_seedworks::Entity': VALUE}
 MARKERS = {name.split('::')[-1] for name in {*SUPERS, *SUPERS.values()}}
+GUID = 'dtf_seedworks::Guid'
+EXPORTS = MARKERS | {'Guid', 'AggregateResult'}
+IMPLEMENTATION = {'implementation', 'Implementation'}
 TYPES = ('struct_item', 'enum_item', 'trait_item')
 CELLS = {f'{lib}::cell::{name}' for lib in ('std', 'core') for name in ('Cell', 'RefCell', 'UnsafeCell')}
 
 
+@dataclass
+class TypeInfo:
+    diagnostics: list = member(default_factory=list)
+    business: set = member(default_factory=set)
+    non_decision_exports: set = member(default_factory=set)
+    # Key by syntax node, not name: different impls may share a method name.
+    returns: dict = member(default_factory=dict)
+
+    def returns_result(self, source, fn):
+        if fn in self.returns:
+            return self.returns[fn]
+        return construction.result_type(source, field(fn, 'return_type'))
+
+
 def _items(source):
     for node in walk(source.tree.root_node):
-        if node.type in (*TYPES, 'impl_item', 'type_item', 'mod_item', 'use_declaration') and not any(
+        if node.type in (*TYPES, 'impl_item', 'type_item', 'mod_item', 'use_declaration', 'function_item') and not any(
                 p.type in ('block', 'trait_item', 'impl_item') for p in parents(node)):
             yield node
 
@@ -89,8 +108,14 @@ class _Names:
     @staticmethod
     def nominal(node):
         # A marker implemented on &T or on a wrapper does not belong to T.
-        return path(node) if node is not None and node.type in (
-            'type_identifier', 'scoped_type_identifier', 'generic_type') else ''
+        if node is None or node.type not in ('type_identifier', 'scoped_type_identifier', 'generic_type'):
+            return ''
+        raw = path(node)
+        head = raw.partition('::')[0]
+        if any(path(field(p, 'name')) == head for parent in parents(node)
+               if (params := field(parent, 'type_parameters')) for p in children(params)):
+            return ''  # Includes type aliases with parameters shadowing imported names.
+        return raw
 
     def resolve(self, scope, node):
         raw = self.nominal(node)
@@ -122,7 +147,7 @@ class _Names:
                     return local
                 relative = True
                 scope, raw = local, tail
-            elif scope in self.stars and head in MARKERS:
+            elif scope in self.stars and head in EXPORTS:
                 return join('dtf_seedworks', raw)
             else:
                 return join(scope, raw) if relative else raw
@@ -131,6 +156,35 @@ class _Names:
 
 def _public(item):
     return any(c.type == 'visibility_modifier' and text(c) == 'pub' for c in children(item))
+
+
+def _parameters(fn):
+    return [p for p in children(field(fn, 'parameters')) if p.type in ('parameter', 'self_parameter')]
+
+
+def _receiver(fn):
+    return any(p.type == 'self_parameter' or path(field(p, 'pattern')) == 'self' for p in _parameters(fn))
+
+
+def _async(fn):
+    return any(token.type == 'async' for part in children(fn) if part.type == 'function_modifiers'
+               for token in part.children)
+
+
+def _factory(names, scope, fn, owner, code):
+    if not _public(fn) or _receiver(fn) or _async(fn):
+        return False
+    name = path(field(fn, 'name'))
+    if name != 'create_instance' and (code == '015' or name != 'create'):
+        return False
+    target = field(fn, 'return_type')
+    if not target or not (path(target) == 'Self' and target.type == 'type_identifier'
+                          or names.resolve(scope, target) == owner):
+        return False
+    if code == '012':
+        params = _parameters(fn)
+        return bool(params) and names.resolve(scope, field(params[0], 'type')) == GUID
+    return True
 
 
 def _fields(body):
@@ -165,7 +219,8 @@ def _exposure(names, scope, item):
     for member, at, ty, public in _fields(field(item, 'body')):
         if public:
             yield member, at, 'public field'
-        elif any(names.resolve(scope, part) in CELLS for part in walk(ty)):
+        elif any(names.resolve(scope, part) in CELLS for part in walk(ty)
+                 if part.parent.type not in ('scoped_type_identifier', 'generic_type')):
             yield member, at, 'interior mutable cell'
 
 
@@ -174,28 +229,34 @@ def _inspect(entries, sources, result):
     bases = defaultdict(set)
     for name, parent in SUPERS.items():
         bases[name].add(parent)
-    declarations, surfaces = [], []
+    declarations, surfaces, functions = [], [], []
+    methods = defaultdict(list)
     for file, scope, item in entries:
         if item.type in TYPES:
             at = field(item, 'name')
             name = join(scope, path(at))
-            declarations.append((file, name, at, item.type))
+            declarations.append((file, name, at, item))
             if item.type == 'trait_item':
                 bases[name].update(names.resolve(scope, n) for n in supertraits(item))
             else:
                 surfaces.append((file, scope, item, name))
-        if item.type == 'impl_item':
+        elif item.type == 'function_item':
+            functions.append((file, scope, item, '', ''))
+        elif item.type == 'impl_item':
             target, trait = field(item, 'type'), field(item, 'trait')
-            params = field(item, 'type_parameters')
-            if params and any(path(field(p, 'name')) == path(target) for p in children(params)):
-                continue
             owner = names.resolve(scope, target)
             if not owner or any(c.type == '!' for c in item.children):
                 continue
+            interface = names.resolve(scope, trait)
             if trait:
-                bases[owner].add(names.resolve(scope, trait))
+                bases[owner].add(interface)
             else:
                 surfaces.append((file, scope, item, owner))
+            for fn in children(field(item, 'body')):
+                if fn.type == 'function_item':
+                    functions.append((file, scope, fn, owner, interface))
+                    if not trait:
+                        methods[owner].append((scope, fn))
 
     def ancestors(name):
         visited, pending = set(), list(bases[name])
@@ -206,8 +267,30 @@ def _inspect(entries, sources, result):
                 pending.extend(bases[node])
         return visited
 
-    for file, name, at, kind in declarations:
+    for file, name, at, item in declarations:
+        kind = item.type
         rule = path(at)
+        traits = ancestors(name)
+        findings = result[file].diagnostics
+        if kind != 'trait_item':
+            if _public(item) and IMPLEMENTATION.intersection(name.split('::')[1:-1]):
+                findings.append(diagnostic('QG020', f'{rule}: implementation type must not be public',
+                                           rule=rule, **position(at)))
+            required = {}
+            if AGGREGATE in traits:
+                required['005'] = 'closed construction and pub create/create_instance returning Self'
+            if rule in ('AnemicModel', 'DefaultAnemicModel'):
+                required['012'] = 'pub create/create_instance(Guid, ...) returning Self'
+            if VALUE in traits and kind == 'struct_item':
+                required['015'] = 'closed construction and pub create_instance returning Self'
+            for code, contract in required.items():
+                # QG015 reports each public field separately; unit structs have no such location.
+                fields = _fields(field(item, 'body'))
+                open_constructor = ((code == '005' and (kind != 'struct_item' or all(f[3] for f in fields)))
+                                    or (code == '015' and not any(fields)))
+                if open_constructor or not any(_factory(names, scope, fn, name, code) for scope, fn in methods[name]):
+                    findings.append(diagnostic('QG' + code, f'{rule} requires {contract}',
+                                               rule=rule, required=contract, **position(at)))
         if kind == 'trait_item' and rule.endswith('AnemicModel'):
             code, need = '010', MODEL
         elif kind == 'trait_item' and rule.endswith('Root'):
@@ -216,14 +299,33 @@ def _inspect(entries, sources, result):
             code, need = '014', VALUE
         else:
             continue
-        if need not in ancestors(name):
-            result[file].append(diagnostic('QG' + code, f'{rule} requires {need}',
-                                           rule=rule, required=need, **position(at)))
+        if need not in traits:
+            findings.append(diagnostic('QG' + code, f'{rule} requires {need}',
+                                       rule=rule, required=need, **position(at)))
+
+    for file, scope, fn, owner, interface in functions:
+        info = result[file]
+        info.returns[fn] = names.resolve(scope, field(fn, 'return_type')) == construction.RESULT
+        invalid = not info.returns[fn] or _async(fn)
+        if not owner and _public(fn) and invalid:
+            info.non_decision_exports.add(fn)
+        if not owner or not _receiver(fn):
+            continue
+        # Port methods (HasKey, AnemicModel, etc.) are not business operations.
+        if not (interface.endswith('Aggregate') or (not interface and _public(fn) and AGGREGATE in ancestors(owner))):
+            continue
+        info.business.add(fn)
+        if invalid:
+            at = field(fn, 'name')
+            name = owner.removeprefix('crate::')
+            info.diagnostics.append(diagnostic('QG007', f'{name}::{path(at)} must return {construction.RESULT}',
+                                               rule=path(at), owner=name, operation=join(name, path(at)), stage='result',
+                                               required=construction.RESULT, **position(at)))
 
     for file, scope, item, owner in surfaces:
         traits = ancestors(owner)
         codes = []
-        if AGGREGATE in traits or {'Implementation', 'implementation'}.intersection(file.absolute().parent.parts):
+        if AGGREGATE in traits or IMPLEMENTATION.intersection(file.absolute().parent.parts):
             codes.append('006')
         if MODEL in traits:
             codes.append('011')
@@ -234,12 +336,12 @@ def _inspect(entries, sources, result):
         for member, at, reason in _exposure(names, scope, item):
             for code in codes:
                 name = owner.removeprefix('crate::')
-                result[file].append(diagnostic('QG' + code, f'{name} exposes {reason}: {member}',
-                                               rule=member, owner=name, exposure=reason, **position(at)))
+                result[file].diagnostics.append(diagnostic('QG' + code, f'{name} exposes {reason}: {member}',
+                                                           rule=member, owner=name, exposure=reason, **position(at)))
 
 
 def scan(sources):
-    result = {file: [] for file in sources}
+    result = {file: TypeInfo() for file in sources}
     items = {file: list(_items(source)) for file, source in sources.items()}
     for modules in _crates(items):
         entries = [(file, join(prefix, module(n)), n) for file, prefix in modules.items() for n in items[file]]

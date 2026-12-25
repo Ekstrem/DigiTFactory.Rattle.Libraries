@@ -12,12 +12,13 @@ from analyzers.catalog import diagnostic
 
 
 def native_tests():
-    # One tests.rt module per library, plus two separate client test packages.
+    # One tests.rt module per library, plus three separate client test packages.
     tests = {}
     suites = {path: path.parents[1].name for path in ROOT.glob('*/src/tests.rt')}
     fixture = ROOT / 'parity/identity/BC-Journal/src'
     suites[fixture / 'Journal.Domain.Tests/tests.rt'] = 'journal_domain_tests'
     suites[fixture / 'Journal.IntegrationTests/tests.rt'] = 'journal_integration_tests'
+    suites[ROOT / 'parity/aggregates/tests.rt'] = 'aggregate_clients'
     for path, crate in sorted(suites.items()):
         text = path.read_text(encoding='utf-8')
         matches = list(re.finditer(r'(?m)^#\[test\]\s+fn (\w+)\(', text))

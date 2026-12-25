@@ -109,10 +109,12 @@ def analyze(data):
     return inspect_source(Source(data))
 
 
-def inspect_source(source, domain_project=False, type_issues=None):
+def inspect_source(source, domain_project=False, types=None):
     operations, gaps, hidden = [], [], set()
-    diagnostics = list(construction.diagnostics(source, domain_project, hidden))
-    diagnostics.extend(domain_types.single(source) if type_issues is None else type_issues)
+    types = types or domain_types.single(source)
+    diagnostics = list(construction.diagnostics(source, domain_project, hidden, types))
+    diagnostics.extend(types.diagnostics)
+    checked = set()
     purity = {}
     for call in source.calls:
         kind = construction.root_kind(source, call)
@@ -120,6 +122,11 @@ def inspect_source(source, domain_project=False, type_issues=None):
             continue
         owner = next((p for p in parents(call) if p.type == 'function_item'), None)
         operation = qualified(owner) if owner is not None else '<module>'
+        if (domain_project and owner in types.non_decision_exports and owner not in checked
+                and next(p for p in parents(call) if p.type in ('function_item', 'closure_expression', 'async_block')) == owner):
+            checked.add(owner)
+            diagnostics.append(diagnostic('007', field(owner, 'name'), operation, 'AggregateResult', 'result',
+                                          f'{operation} must return {construction.RESULT}'))
         args = arguments(call)
         row = {**position(call), 'operation': operation, 'skipped': []}
         if kind == construction.STAGED:

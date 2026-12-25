@@ -202,7 +202,7 @@ def notifier_diagnostics(source):
                              operation=name, rule='Notifier', **position(field(item, 'name')))
 
 
-def diagnostics(source, domain_project, hidden):
+def diagnostics(source, domain_project, hidden, types):
     implemented = traits(source)
 
     def problem(code, node, op, reason):
@@ -216,12 +216,12 @@ def diagnostics(source, domain_project, hidden):
         if node.type == 'struct_expression' and result_type(source, field(node, 'name')):
             owner = next((p for p in parents(node) if p.type == 'function_item'), None)
             yield problem('023', node, qualified(owner) if owner else '<module>', 'direct AggregateResult construction')
-        if node.type != 'function_item' or not result_type(source, field(node, 'return_type')):
+        if node.type != 'function_item' or not types.returns_result(source, node):
             continue
         parent = node.parent.parent
         target = source.resolve(field(parent, 'type')) if parent and parent.type == 'impl_item' else ''
         interfaces = implemented.get(target, set())
-        aggregate = any(i.endswith('Aggregate') for i in interfaces)
+        aggregate = node in types.business or any(i.endswith('Aggregate') for i in interfaces)
         # A public free operation is the idiomatic Rattle alternative in a domain package.
         business = aggregate or (domain_project and not target and any(
             c.type == 'visibility_modifier' for c in children(node)))

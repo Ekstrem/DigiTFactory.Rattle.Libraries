@@ -1,0 +1,42 @@
+use super::ledger::Account as Balance;
+use crate::Receipt as Decision;
+use dtf_seedworks::{AggregateOperation, AggregateResult, Model, Rules, commit};
+use dtf_serialization::Scalar;
+
+pub struct AggregateResultCopy;
+
+impl Balance {
+    pub fn create_instance(model: Model<Scalar>) -> Balance { Self(model) }
+    pub fn apply(&self, next: &Model<Scalar>) -> Decision {
+        AggregateOperation::commit(&self.0, next).without_validation()
+    }
+    pub fn preview(&self, next: &Model<Scalar>) -> AggregateResult<Scalar> {
+        commit(&self.0, next, Rules::skip(), Rules::skip())
+    }
+    pub fn unrelated_static() -> bool { true }
+    pub fn prefix_only(&self) -> AggregateResultCopy { AggregateResultCopy }
+    pub fn wrap(&self, next: &Model<Scalar>) -> Option<Decision> { Some(self.apply(next)) }
+    pub fn borrow<'a>(&self, old: &'a Decision) -> &'a Decision { old }
+    pub fn forget(&self) {}
+}
+
+pub trait BusinessAggregate {
+    fn post(&self, old: &Model<Scalar>, next: &Model<Scalar>) -> Decision;
+    fn acknowledge(&self) -> bool;
+}
+pub struct Worker;
+impl BusinessAggregate for Worker {
+    fn post(&self, old: &Model<Scalar>, next: &Model<Scalar>) -> Decision {
+        AggregateOperation::commit(old, next).without_validation()
+    }
+    fn acknowledge(&self) -> bool { true }
+}
+
+pub fn apply_change(old: &Model<Scalar>, next: &Model<Scalar>) -> Decision {
+    AggregateOperation::commit(old, next).without_validation()
+}
+
+pub fn drop_change(old: &Model<Scalar>, next: &Model<Scalar>) -> bool {
+    let result = AggregateOperation::commit(old, next).without_validation();
+    result.event().is_some()
+}

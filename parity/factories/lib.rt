@@ -1,0 +1,30 @@
+#![dialect(Rust)]
+
+//! Compile-only clients: the analyzer, not the compiler, rejects the counterexamples.
+pub mod models;
+pub mod signatures;
+pub mod arguments;
+pub mod results;
+
+// The associated factory is in the sibling models module, under an import alias.
+pub mod split {
+    pub enum DefaultAnemicModel { Absent(dtf_seedworks::Guid) }
+}
+
+pub mod implementation {
+    pub struct Entry;
+    pub mod ledger;
+}
+
+// Declared visibility matters even when the containing module is private.
+#[allow(non_snake_case)]
+mod Implementation {
+    pub enum Origin { Local }
+}
+pub const LOCAL_ORIGIN: u8 = Implementation::Origin::Local as u8;
+
+pub mod implementations {
+    pub enum Format { Compact, Full }
+}
+
+pub struct ReceiptDto { pub id: dtf_seedworks::Guid }

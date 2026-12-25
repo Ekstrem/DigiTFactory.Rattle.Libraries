@@ -36,3 +36,7 @@ impl dtf_seedworks::ValueObject for crate::controls::SplitValue {
 impl ValueMarker for RemoteAmount {
     fn context() -> Context { ledger_context() }
 }
+
+impl LedgerValue {
+    pub fn create_instance(amount: i32) -> Self { Self(amount) }
+}

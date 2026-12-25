@@ -1,0 +1,20 @@
+use dtf_seedworks::Guid;
+
+pub struct AnemicModel;
+impl AnemicModel {
+    pub fn create(_id: Guid) -> &'static Self { &Self }
+}
+
+pub enum DefaultAnemicModel { Empty(Guid) }
+impl DefaultAnemicModel {
+    pub fn create(id: Guid) -> Option<Self> { Some(Self::Empty(id)) }
+}
+
+pub mod foreign {
+    pub enum AnemicModel { Missing }
+    impl AnemicModel {
+        pub fn create(id: dtf_seedworks::Guid) -> crate::models::AnemicModel {
+            crate::models::AnemicModel::create_instance(id, 0)
+        }
+    }
+}

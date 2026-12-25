@@ -98,3 +98,7 @@ pub fn skip_all(old: &Model<Field>, next: &Model<Field>) -> AggregateResult<Fiel
 }
 
 pub fn potentially_unused(_: &Model<Field>, _: &Model<Field>) -> Check { Check::Pass }
+
+impl Field {
+    pub fn create_instance(n: i32) -> Self { Self(n) }
+}
