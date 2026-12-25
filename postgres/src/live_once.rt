@@ -8,15 +8,23 @@ use dtf_seedworks::{AggregateResult, Cancellation, Check, Command, CommandReques
 use dtf_serialization::{Scalar, ScalarCodec, Serializer, guid};
 use std::thread;
 
+fn codec() -> Serializer<ScalarCodec> {
+    Serializer::create_default(ScalarCodec, ScalarCodec::registry().unwrap())
+}
+
 fn full(dsn: &str, schema: &str) -> FullEventStore<Serializer<ScalarCodec>> {
-    let codec = Serializer::create_default(ScalarCodec, ScalarCodec::registry().unwrap());
-    FullEventStore::new(EventLog::new(Client::connect(dsn).unwrap(), schema).unwrap(), codec)
+    FullEventStore::new(EventLog::new(Client::connect(dsn).unwrap(), schema).unwrap(), codec())
+}
+
+fn connected(dsn: &str, schema: &str) -> OnceStore<ScalarCodec> {
+    let log = EventLog::new(Client::connect(dsn).unwrap(), schema).unwrap();
+    OnceStore::new(log, codec()).unwrap()
 }
 
 fn install(dsn: &str, schema: &str) -> OnceStore<ScalarCodec> {
-    let mut repo = full(dsn, schema);
-    repo.log().migrate().unwrap();
-    let mut store = OnceStore::new(repo).unwrap();
+    let mut log = EventLog::new(Client::connect(dsn).unwrap(), schema).unwrap();
+    log.migrate().unwrap();
+    let mut store = OnceStore::new(log, codec()).unwrap();
     store.migrate_claims().unwrap();
     store
 }
@@ -189,7 +197,7 @@ fn compete(dsn: &str, schema: &str, request: SetCount, version: i64) -> AttemptR
     let mut observe = |_: &DomainEvent<Scalar>| { published += 1; Ok(()) };
     let mut bus = InMemoryBus::new();
     bus.subscribe(Subscriber::Observer(&mut observe));
-    let mut store = OnceStore::new(full(dsn, schema)).unwrap();
+    let mut store = connected(dsn, schema);
     let reply = handle_count(&mut store, request, version, &mut bus, &Cancellation::new(), &mut decisions);
     drop(bus);
     (reply, decisions, published)
@@ -272,7 +280,7 @@ pub fn once_legacy_ambiguous_and_corrupt_history_fail_closed(dsn: &str) {
     let ct = Cancellation::new();
     let first = decide_count(&Model::empty(a.id), a.command.clone(), 10);
     repo.save(first.event().unwrap()).unwrap();
-    let mut store = OnceStore::new(full(dsn, "OnceLegacy")).unwrap();
+    let mut store = connected(dsn, "OnceLegacy");
     assert_eq!(store.resolve(&a, &ct), Err(OnceError::from(Error::Server(*b"42P01"))));
     store.migrate_claims().unwrap();
     assert_eq!(store.execute_once(&a, &ct, unexpected).err(), Some(OnceError::Unverified));
@@ -330,13 +338,13 @@ pub fn once_unknown_commit_and_lost_reply_require_resolution(dsn: &str) {
     assert_eq!(store.resolve(&a, &ct), Err(OnceError::from(Error::Unknown)));
     drop(store);
     admin.query(r#"DROP TRIGGER fail_commit ON "OnceUncertain"."CommandClaims""#, &[]).unwrap();
-    let mut retry = OnceStore::new(full(dsn, "OnceUncertain")).unwrap();
+    let mut retry = connected(dsn, "OnceUncertain");
     assert_eq!(retry.resolve(&a, &ct), Ok(None));
     assert_eq!(counts(dsn, "OnceUncertain"), (0, 0));
     // A second, distinct failure mode: COMMIT succeeded, the caller never got the answer.
     drop(retry.execute_once(&a, &ct, |m, c| decide_count(m, c, 11)).unwrap());
     drop(retry);
-    let mut fresh = OnceStore::new(full(dsn, "OnceUncertain")).unwrap();
+    let mut fresh = connected(dsn, "OnceUncertain");
     let confirmed = fresh.resolve(&a, &ct).unwrap().unwrap();
     assert_eq!(confirmed.key, ComplexKey::new(request.id, 42, [11; 16]));
     assert_eq!(handle_count(&mut fresh, request, 80, &mut bus, &ct, &mut decisions), Ok(Some(confirmed)));
@@ -348,7 +356,7 @@ pub fn once_unknown_commit_and_lost_reply_require_resolution(dsn: &str) {
 }
 
 pub(crate) fn resolve_after_restart(dsn: &str) {
-    let mut store = OnceStore::new(full(dsn, "OnceUncertain")).unwrap();
+    let mut store = connected(dsn, "OnceUncertain");
     let ct = Cancellation::new();
     let a = attempt(input(82, 11, 11), 121);
     let result = store.resolve(&a, &ct).unwrap().unwrap();

@@ -2,7 +2,7 @@
 //! All online writers in the schema must participate. This is not an EventWriter:
 //! a replay is not a new successful write and must not be sent to a projector.
 use crate::{Error, identifier};
-use crate::event::{FullEventStore, Rehydrator, append_locked, encode, lock_stream};
+use crate::event::{EventLog, FullEventStore, Rehydrator, append_locked, encode, lock_stream};
 use dtf_seedworks::{AggregateResult, Cancellation, Command, ComplexKey, Guid, Model, ModelRepository,
     Outcome, StoreError, ValueObject, Version, load};
 use dtf_serialization::{Codec, Format, Serializer, guid};
@@ -73,13 +73,13 @@ fn valid_label(text: &str) -> bool {
 }
 
 impl<C: Codec> OnceStore<C> {
-    /// Install the regular event schema first. Wrapping the store performs no DDL.
-    pub fn new(full: FullEventStore<Serializer<C>>) -> Result<Self, Error> {
-        if full.rehydrator.format() != Format::JsonEnvelope || !valid_label(C::Value::context().name) {
+    /// Install the regular event schema first. Constructing the store performs no DDL.
+    pub fn new(log: EventLog, codec: Serializer<C>) -> Result<Self, Error> {
+        if codec.format() != Format::JsonEnvelope || !valid_label(C::Value::context().name) {
             return Err(Error::InvalidData);
         }
-        let claims = format!(r#"{}."CommandClaims""#, identifier(&full.log.schema)?);
-        Ok(Self { full, claims })
+        let claims = format!(r#"{}."CommandClaims""#, identifier(&log.schema)?);
+        Ok(Self { full: FullEventStore::new(log, codec), claims })
     }
 
     /// Separate migration: the compatibility schema and its nonunique token index are unchanged.
