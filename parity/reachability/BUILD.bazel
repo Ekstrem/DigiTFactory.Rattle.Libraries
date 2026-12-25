@@ -1,0 +1,28 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "reach_services",
+    root = "services.rt",
+    srcs = ["services.rt"],
+    deps = ["@rattle//library/std"],
+    testonly = True,
+    tags = ["manual"],
+)
+
+rattle_library(
+    name = "reach_application",
+    root = "application.rt",
+    srcs = ["application.rt"],
+    deps = ["@rattle//library/std", ":reach_services"],
+    testonly = True,
+    tags = ["manual"],
+)
+
+rattle_library(
+    name = "reach_api",
+    root = "api.rt",
+    srcs = ["api.rt"],
+    deps = ["@rattle//library/std", ":reach_application"],
+    testonly = True,
+    tags = ["manual"],
+)

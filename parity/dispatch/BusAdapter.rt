@@ -1,0 +1,19 @@
+use dtf_eventbus::InMemoryBus;
+use dtf_seedworks::{DomainEvent, EventBusProducer};
+use dtf_serialization::Scalar;
+
+pub struct BusAdapter<'a, E> {
+    bus: &'a mut dyn EventBusProducer<Scalar, E>,
+}
+
+impl<'a, E> BusAdapter<'a, E> {
+    // The exclusive borrow keeps the registration in place for this adapter's lifetime.
+    pub fn from_bus(bus: &'a mut InMemoryBus<'_, Scalar, E>) -> Option<Self> {
+        if !bus.has_durable() { return None; }
+        Some(Self { bus })
+    }
+
+    pub fn publish(&mut self, event: &DomainEvent<Scalar>) -> Result<Vec<E>, E> {
+        self.bus.publish_durable(event)
+    }
+}

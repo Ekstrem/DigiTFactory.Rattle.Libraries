@@ -1,0 +1,14 @@
+use dtf_seedworks::{DomainEvent, EventWriter};
+use dtf_serialization::Scalar;
+
+pub struct BalanceEventStoreHandler<'a, E> {
+    writer: &'a mut dyn EventWriter<Scalar, E>,
+}
+
+impl<'a, E> BalanceEventStoreHandler<'a, E> {
+    pub fn new(writer: &'a mut dyn EventWriter<Scalar, E>) -> Self { Self { writer } }
+
+    pub fn handle(&mut self, event: &DomainEvent<Scalar>) -> Result<(), E> {
+        self.writer.save(event)
+    }
+}

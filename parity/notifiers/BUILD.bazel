@@ -1,0 +1,11 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# Compile the real service ports; deliberate policy violations are never run.
+rattle_library(
+    name = "notifier_clients",
+    root = "lib.rt",
+    srcs = glob(["*.rt"]),
+    deps = ["@rattle//library/std", "//seedworks:dtf_seedworks", "//serialization:dtf_serialization"],
+    testonly = True,
+    tags = ["manual"],
+)

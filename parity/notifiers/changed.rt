@@ -1,0 +1,75 @@
+use dtf_seedworks::{AggregateResult, Model, ResultNotifier, ResultObservers, Rules, commit};
+use dtf_serialization::Scalar;
+
+type State = Model<Scalar>;
+type Decision = AggregateResult<Scalar>;
+
+trait ChangeAggregate {
+    fn unobserved(&mut self, old: &State, next: &State) -> Decision;
+    fn reversed(&mut self, old: &State, next: &State) -> Decision;
+    fn stored(&mut self, old: &State, next: &State) -> Decision;
+    fn other_method(&mut self, old: &State, next: &State) -> Decision;
+    fn duplicate(&mut self, old: &State, next: &State) -> Decision;
+    fn synthetic(&mut self, old: &State, next: &State) -> Decision;
+}
+
+struct Notifier<'a> {
+    inner: &'a mut dyn ChangeAggregate,
+    port: ResultObservers<'a, Scalar>,
+    saved: Option<Decision>,
+}
+
+impl<'a> ResultNotifier<'a, Scalar> for Notifier<'a> {
+    fn observers(&mut self) -> &mut ResultObservers<'a, Scalar> { &mut self.port }
+}
+
+impl ChangeAggregate for Notifier<'_> {
+    fn unobserved(&mut self, old: &State, next: &State) -> Decision {
+        self.inner.unobserved(old, next)
+    }
+
+    fn reversed(&mut self, old: &State, next: &State) -> Decision {
+        let result = self.inner.reversed(next, old);
+        self.observers().observe(result)
+    }
+
+    fn stored(&mut self, _old: &State, _next: &State) -> Decision {
+        let result = self.saved.take().unwrap();
+        self.observers().observe(result)
+    }
+
+    fn other_method(&mut self, old: &State, next: &State) -> Decision {
+        let result = self.inner.unobserved(old, next);
+        self.observers().observe(result)
+    }
+
+    fn duplicate(&mut self, old: &State, next: &State) -> Decision {
+        let _ = self.inner.duplicate(old, next);
+        let result = self.inner.duplicate(old, next);
+        self.observers().observe(result)
+    }
+
+    fn synthetic(&mut self, old: &State, next: &State) -> Decision {
+        commit(old, next, Rules::skip(), Rules::skip())
+    }
+}
+
+mod shadow {
+    use crate::{Ledger, LedgerAggregate};
+    use dtf_seedworks::{AggregateResult, Model, ResultNotifier, ResultObservers};
+    use dtf_serialization::Scalar;
+
+    struct Notifier<'a> { inner: Ledger, port: ResultObservers<'a, Scalar>, other: ResultObservers<'a, Scalar> }
+    impl<'a> ResultNotifier<'a, Scalar> for Notifier<'a> {
+        fn observers(&mut self) -> &mut ResultObservers<'a, Scalar> { &mut self.port }
+    }
+    impl<'a> Notifier<'a> {
+        fn observers(&mut self) -> &mut ResultObservers<'a, Scalar> { &mut self.other }
+    }
+    impl LedgerAggregate for Notifier<'_> {
+        fn apply(&mut self, old: &Model<Scalar>, next: &Model<Scalar>) -> AggregateResult<Scalar> {
+            let result = self.inner.apply(old, next);
+            self.observers().observe(result)
+        }
+    }
+}

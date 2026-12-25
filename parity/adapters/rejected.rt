@@ -1,0 +1,165 @@
+// Compile only. Each of these otherwise valid clients must trigger one QG104.
+pub mod empty {
+    pub struct BusAdapter;
+}
+
+pub mod unused {
+    use dtf_seedworks::{DomainEvent, EventBusProducer};
+    pub struct BusAdapter<'a, V, E> { pub bus: &'a mut dyn EventBusProducer<V, E> }
+    impl<'a, V, E> BusAdapter<'a, V, E> {
+        pub fn publish(&mut self, _event: &DomainEvent<V>) -> Result<Vec<E>, E> { Ok(Vec::new()) }
+    }
+}
+
+pub mod foreign_publish {
+    use dtf_seedworks::{DomainEvent, EventBusProducer};
+    pub struct Other;
+    impl Other { pub fn publish_durable<V>(&mut self, _: &DomainEvent<V>) -> Result<Vec<()>, ()> { Ok(Vec::new()) } }
+    pub struct BusAdapter<'a, V> { pub bus: &'a mut dyn EventBusProducer<V, ()>, pub other: Other }
+    impl<'a, V> BusAdapter<'a, V> {
+        pub fn send(&mut self, event: &DomainEvent<V>) -> Result<Vec<()>, ()> {
+            self.other.publish_durable(event)
+        }
+    }
+}
+
+pub mod nested {
+    use dtf_seedworks::{DomainEvent, EventBusProducer};
+    pub struct BusAdapter;
+    impl BusAdapter {
+        pub fn send<V, E>(_bus: &mut dyn EventBusProducer<V, E>, _e: &DomainEvent<V>) -> Result<Vec<E>, E> {
+            fn unused<X, Y>(bus: &mut dyn EventBusProducer<X, Y>, e: &DomainEvent<X>) -> Result<Vec<Y>, Y> {
+                bus.publish_durable(e)
+            }
+            let _never_called = unused::<V, E>;
+            Ok(Vec::new())
+        }
+    }
+}
+
+pub mod closure {
+    use dtf_seedworks::{DomainEvent, EventBusProducer};
+    pub struct BusAdapter;
+    impl BusAdapter {
+        pub fn forward<V, E>(bus: &mut dyn EventBusProducer<V, E>, e: &DomainEvent<V>) -> Result<Vec<E>, E> {
+            let _deferred = || bus.publish_durable(e);
+            Ok(Vec::new())
+        }
+    }
+}
+
+pub mod substituted {
+    use dtf_seedworks::{DomainEvent, EventBusProducer};
+    pub struct BusAdapter<'a, V> { pub previous: &'a DomainEvent<V> }
+    impl<'a, V> BusAdapter<'a, V> {
+        pub fn send<E>(&self, bus: &mut dyn EventBusProducer<V, E>, _e: &DomainEvent<V>) -> Result<Vec<E>, E> {
+            bus.publish_durable(self.previous)
+        }
+    }
+}
+
+pub mod conditional {
+    use dtf_seedworks::{DomainEvent, EventBusProducer};
+    pub struct BusAdapter;
+    impl BusAdapter {
+        pub fn send<V, E>(bus: &mut dyn EventBusProducer<V, E>, e: &DomainEvent<V>, enabled: bool) -> Result<Vec<E>, E> {
+            if enabled { return bus.publish_durable(e); }
+            Ok(Vec::new())
+        }
+    }
+}
+
+pub mod fresh_bus {
+    use dtf_eventbus::InMemoryBus;
+    use dtf_seedworks::{DomainEvent, EventBusProducer};
+    pub struct BusAdapter;
+    impl BusAdapter {
+        pub fn send<V, E>(_bus: &mut InMemoryBus<'_, V, E>, e: &DomainEvent<V>) -> Result<Vec<E>, E> {
+            let mut empty = InMemoryBus::<V, E>::new();
+            empty.publish_durable(e)
+        }
+    }
+}
+
+pub mod duplicate {
+    use dtf_seedworks::{DomainEvent, EventBusProducer};
+    pub struct BusAdapter;
+    impl BusAdapter {
+        pub fn send<V, E>(bus: &mut dyn EventBusProducer<V, E>, e: &DomainEvent<V>) -> Result<Vec<E>, E> {
+            let _first = bus.publish_durable(e)?;
+            bus.publish_durable(e)
+        }
+    }
+}
+
+pub mod only_save {
+    use dtf_seedworks::{DomainEvent, EventWriter};
+    pub struct BusAdapter<'a, V, E> { pub writer: &'a mut dyn EventWriter<V, E> }
+    impl<'a, V, E> BusAdapter<'a, V, E> {
+        pub fn publish(&mut self, event: &DomainEvent<V>) -> Result<(), E> { self.writer.save(event) }
+    }
+}
+
+pub mod save_and_publish {
+    use dtf_seedworks::{DomainEvent, EventBusProducer, EventWriter};
+    pub struct BusAdapter;
+    impl BusAdapter {
+        pub fn send<V, E>(bus: &mut dyn EventBusProducer<V, E>, writer: &mut dyn EventWriter<V, E>,
+            event: &DomainEvent<V>) -> Result<Vec<E>, E> {
+            writer.save(event)?;
+            bus.publish_durable(event)
+        }
+    }
+}
+
+pub mod private_save {
+    use dtf_seedworks::{DomainEvent, EventBusProducer, EventWriter};
+    pub struct BusAdapter<'a, V, E> { pub writer: &'a mut dyn EventWriter<V, E> }
+    impl<'a, V, E> BusAdapter<'a, V, E> {
+        pub fn send(&mut self, bus: &mut dyn EventBusProducer<V, E>, e: &DomainEvent<V>) -> Result<Vec<E>, E> {
+            self.store(e)?;
+            bus.publish_durable(e)
+        }
+    }
+    impl<'a, V, E> BusAdapter<'a, V, E> {
+        fn store(&mut self, e: &DomainEvent<V>) -> Result<(), E> { self.writer.save(e) }
+    }
+}
+
+pub mod qualified_save {
+    use dtf_seedworks::{DomainEvent, EventBusProducer, EventWriter as Writer};
+    pub struct BusAdapter;
+    impl BusAdapter {
+        pub fn send<V, E>(bus: &mut dyn EventBusProducer<V, E>, writer: &mut dyn Writer<V, E>,
+            event: &DomainEvent<V>) -> Result<Vec<E>, E> {
+            let warnings = bus.publish_durable(event)?;
+            Writer::save(writer, event)?;
+            Ok(warnings)
+        }
+    }
+}
+
+pub mod extra_entry {
+    use dtf_seedworks::{DomainEvent, EventBusProducer};
+    pub struct BusAdapter;
+    impl BusAdapter {
+        pub fn send<V, E>(bus: &mut dyn EventBusProducer<V, E>, e: &DomainEvent<V>) -> Result<Vec<E>, E> {
+            bus.publish_durable(e)
+        }
+        pub fn publish<V, E>(_bus: &mut dyn EventBusProducer<V, E>, _e: &DomainEvent<V>) -> Result<Vec<E>, E> {
+            Ok(Vec::new())
+        }
+    }
+}
+
+pub mod alias_save {
+    use dtf_seedworks::{DomainEvent, EventBusProducer, EventWriter};
+    pub struct BusAdapter<B, W> { pub bus: B, pub store: W }
+    impl<B: EventBusProducer<i32, ()>, W: EventWriter<i32, ()>> BusAdapter<B, W> {
+        pub fn send(&mut self, e: &DomainEvent<i32>) -> Result<Vec<()>, ()> {
+            let sink = &mut self.store;
+            sink.save(e)?;
+            self.bus.publish_durable(e)
+        }
+    }
+}

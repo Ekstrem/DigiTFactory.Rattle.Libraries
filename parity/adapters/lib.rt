@@ -1,0 +1,4 @@
+#![dialect(Rust)]
+
+pub mod accepted;
+pub mod rejected;

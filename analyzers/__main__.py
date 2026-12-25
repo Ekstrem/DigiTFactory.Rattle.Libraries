@@ -5,7 +5,8 @@ import json
 import sys
 from pathlib import Path
 
-from . import completion, construction, crosscutting, domain, domain_types, identity, infrastructure, naming, publication, resilience
+from . import (adapters, completion, crosscutting, domain, domain_types, identity, infrastructure,
+               naming, notifiers, publication, resilience)
 from .syntax import Source
 
 
@@ -15,13 +16,14 @@ ADDITIONAL = ('crosscutting', 'identity', 'services', 'naming', 'resilience')
 def inspect_file(path, suite, project=None):
     source = Source(path.read_bytes())
     info = domain_types.scan({path: source})[path] if suite in ('domain', 'all') else None
-    return _inspect(path, source, suite, project, info)
+    notice = notifiers.single(source) if suite in ('domain', 'services', 'all') else None
+    return _inspect(path, source, suite, project, info, notice)
 
 
-def _inspect(path, source, suite, project, info):
+def _inspect(path, source, suite, project, info, notice):
     domain_project = (suite == 'domain' or (project or '').endswith('.Domain') or
                       any(p.name.endswith('.Domain') and p.parent.name == 'src' for p in path.resolve().parents))
-    result = (domain.inspect_source(source, domain_project, info) if suite in ('domain', 'all') else
+    result = (domain.inspect_source(source, domain_project, info, notice) if suite in ('domain', 'all') else
               {'operations': [], 'diagnostics': [], 'gaps': []})
     if suite != 'domain':
         if crosscutting.generated(source):
@@ -35,7 +37,8 @@ def _inspect(path, source, suite, project, info):
             if suite in ('services', 'resilience', 'all'):
                 types = resilience.FileTypes(source)
             if suite in ('services', 'all'):
-                result['diagnostics'].extend(construction.notifier_diagnostics(source))
+                result['diagnostics'].extend(notice.diagnostics)
+                result['diagnostics'].extend(adapters.diagnostics(source, path.resolve()))
                 result['diagnostics'].extend(publication.diagnostics(source))
                 result['diagnostics'].extend(completion.diagnostics(source, path.resolve(), types))
                 result['diagnostics'].extend(infrastructure.diagnostics(source, path.resolve()))
@@ -80,8 +83,9 @@ def main(argv=None):
             return 2
     try:
         info = domain_types.scan(sources) if args.suite in ('domain', 'all') else {}
+        notices = notifiers.scan(sources) if args.suite in ('domain', 'services', 'all') else {}
         for path, source in sources.items():
-            report[path.as_posix()] = _inspect(path, source, args.suite, args.project, info.get(path))
+            report[path.as_posix()] = _inspect(path, source, args.suite, args.project, info.get(path), notices.get(path))
     except (ValueError, OSError) as exc:
         print(str(exc), file=sys.stderr)
         return 2

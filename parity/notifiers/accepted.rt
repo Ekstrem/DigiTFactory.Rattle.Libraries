@@ -1,0 +1,36 @@
+mod glob {
+    use crate::{Ledger, LedgerAggregate};
+    use dtf_seedworks::*;
+    use dtf_serialization::Scalar;
+
+    struct Notifier<'a> { inner: Ledger, port: ResultObservers<'a, Scalar> }
+    impl<'a> ResultNotifier<'a, Scalar> for Notifier<'a> {
+        fn observers(&mut self) -> &mut ResultObservers<'a, Scalar> { &mut self.port }
+    }
+    impl<'a> LedgerAggregate for Notifier<'a> {
+        fn apply(&mut self, old: &Model<Scalar>, next: &Model<Scalar>) -> AggregateResult<Scalar> {
+            let result = self.inner.apply(old, next);
+            self.observers().observe(result)
+        }
+    }
+}
+
+mod explicit {
+    use crate::LedgerAggregate as Action;
+    use dtf_seedworks::{AggregateResult as Outcome, Model, ResultNotifier as Observer, ResultObservers};
+    use dtf_serialization::Scalar;
+
+    struct Notifier<'a> { inner: &'a mut dyn Action, port: ResultObservers<'a, Scalar> }
+    impl<'a> Observer<'a, Scalar> for self::Notifier<'a> {
+        fn observers(&mut self) -> &mut ResultObservers<'a, Scalar> { &mut self.port }
+    }
+    impl<'a> Action for Notifier<'a> {
+        fn apply(&mut self, start: &Model<Scalar>, end: &Model<Scalar>) -> Outcome<Scalar> {
+            let decision = self.inner.apply(start, end);
+            return self.observers().observe(decision);
+        }
+    }
+}
+
+struct ProxyNotifier;
+enum Notifier { Offline }

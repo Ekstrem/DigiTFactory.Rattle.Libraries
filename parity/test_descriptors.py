@@ -46,8 +46,8 @@ class HelpLinks(unittest.TestCase):
         self.assertEqual(catalog.descriptor('QG210W').help_uri, catalog.descriptor('QG210').help_uri)
         self.assertNotEqual(catalog.descriptor('QG210W').severity, catalog.descriptor('QG210').severity)
 
-    def test_domain_profile_diagnostics_are_not_roslyn_descriptors(self):
-        for code, severity in (('QG019', 'error'), ('QG022', 'warning'), ('QG605', 'error')):
+    def test_profile_diagnostics_are_not_roslyn_descriptors(self):
+        for code, severity in (('QG019', 'error'), ('QG022', 'warning'), ('QG108', 'warning'), ('QG605', 'error')):
             item = catalog.descriptor(code)
             self.assertEqual((item.assembly, item.severity), (None, severity))
             bad = dict(catalog.DESCRIPTORS, **{code: replace(item, severity='other')})

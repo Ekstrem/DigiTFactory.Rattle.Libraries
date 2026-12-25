@@ -1,0 +1,7 @@
+use dtf_seedworks::ResultObservers;
+use dtf_serialization::Scalar;
+
+pub struct Notifier<'a> {
+    pub(crate) inner: crate::Ledger,
+    pub(crate) listeners: ResultObservers<'a, Scalar>,
+}

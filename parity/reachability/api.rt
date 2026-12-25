@@ -1,0 +1,13 @@
+#![dialect(Rust)]
+
+use reach_application::apply;
+
+pub struct Host;
+
+impl Host {
+    pub fn handle(&self, n: i32) -> i32 { self.dispatch(n) }
+    fn dispatch(&self, n: i32) -> i32 { apply(n) }
+}
+
+pub fn secondary(n: i32) -> i32 { reach_application::audit(n) }
+pub fn deferred(n: i32) -> i32 { reach_application::hold(n) }

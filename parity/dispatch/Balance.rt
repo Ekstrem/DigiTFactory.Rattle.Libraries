@@ -1,0 +1,25 @@
+use crate::BalanceAggregate::BalanceAggregate;
+use dtf_seedworks::{AggregateOperation, AggregateResult, Check, Command, Model};
+use dtf_serialization::Scalar;
+
+pub struct Balance;
+
+fn advances(old: &Model<Scalar>, next: &Model<Scalar>) -> Check {
+    if next.key().version > old.key().version { Check::Pass }
+    else { Check::Block("stale version".to_string()) }
+}
+
+fn available(_: &Model<Scalar>, next: &Model<Scalar>) -> Check {
+    match next.values().get(&"balance".to_string()) {
+        Some(Some(Scalar::Int(n))) if *n > 0 => Check::Pass,
+        Some(Some(Scalar::Int(0))) => Check::Warn("zero balance".to_string()),
+        _ => Check::Block("invalid balance".to_string()),
+    }
+}
+
+impl BalanceAggregate for Balance {
+    fn set(&mut self, old: &Model<Scalar>, cmd: Command, n: i32) -> AggregateResult<Scalar> {
+        let next = old.candidate(cmd).with("balance", Some(Scalar::Int(n)));
+        AggregateOperation::commit(old, &next).validate_command(&advances).validate_state(&available).finish()
+    }
+}

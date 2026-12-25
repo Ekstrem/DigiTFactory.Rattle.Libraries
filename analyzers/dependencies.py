@@ -82,7 +82,7 @@ def _deps(attrs):
     return {_label(label) for label in labels}
 
 
-def _rules(lines, packages):
+def _rules(lines, packages, *, roots=None):
     seen, products, tests = set(), {}, set()
     for number, line in enumerate(lines, 1):
         try:
@@ -124,6 +124,8 @@ def _rules(lines, packages):
                 continue
             if source.partition(':')[0] != package:
                 raise ValueError(f'Expected a package-local root for {label}')
+            if roots is not None:
+                roots[label] = source.partition(':')[2]
             # A crate with foreign code also depends on a generated Rust shim.
             shims = _attribute(attrs, 'shims', 'LABEL') if 'shims' in attrs else {}
             if 'stringValue' in shims:

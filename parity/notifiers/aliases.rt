@@ -1,0 +1,4 @@
+pub(crate) use super::Notifier::Notifier as Local;
+pub(crate) use dtf_seedworks::ResultNotifier as Listen;
+pub(crate) type Relay<'a> = Local<'a>;
+pub(crate) type Decision = dtf_seedworks::AggregateResult<dtf_serialization::Scalar>;

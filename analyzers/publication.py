@@ -1,5 +1,6 @@
 """QG-112: trace a forced AggregateResult::event() to a known producer in one file."""
 
+from .adapters import BUSES, MEMORY, PRODUCER, PUBLISH, publication_methods
 from .catalog import diagnostic
 from .construction import STAGED, TERMINALS, direct_root, root_kind
 from .syntax import constraints, local
@@ -8,13 +9,9 @@ from .syntax import (SCOPES, Source, bare, binding, children, field, follow, mut
 
 
 RESULT = 'dtf_seedworks::AggregateResult'
-PRODUCER = 'dtf_seedworks::EventBusProducer'
-MEMORY = 'dtf_eventbus::InMemoryBus'
-BUSES = {PRODUCER, MEMORY}
 TYPES = {RESULT, PRODUCER, MEMORY}
 GLOBS = {name.split('::')[1]: name for name in TYPES}
 TYPE_ITEMS = {'type_item', 'struct_item', 'trait_item', 'enum_item', 'union_item', 'mod_item'}
-PUBLISH = {'publish', 'publish_durable'}
 FORCE = {'unwrap', 'expect', 'unwrap_unchecked', 'unwrap_or', 'unwrap_or_else', 'unwrap_or_default',
          'get_or_insert', 'get_or_insert_with', 'get_or_insert_default'}
 ADAPTERS = {'as_ref', 'as_mut', 'as_deref', 'as_deref_mut', 'cloned', 'copied', 'ok_or', 'ok_or_else',
@@ -147,7 +144,9 @@ def producer_method(source, call):
         return method
     if fun.type == 'scoped_identifier' and len(args) == 2 and _nominal(source, field(fun, 'path')) in BUSES:
         return method  # UFCS passes the receiver first.
-    return None
+    if not hasattr(source, 'field_publications'):
+        source.field_publications = publication_methods(source)
+    return source.field_publications.get(call)
 
 
 def diagnostics(source: Source):

@@ -1,0 +1,194 @@
+use crate::Balance::Balance;
+use crate::BalanceAggregate::BalanceAggregate;
+use crate::BalanceEventStoreHandler::BalanceEventStoreHandler;
+use crate::BusAdapter::BusAdapter;
+use crate::Notifier::Notifier;
+use crate::dispatch;
+use dtf_eventbus::{InMemoryBus, Subscriber};
+use dtf_seedworks::{AggregateResult, Command, DomainEvent, Model, Outcome, ResultNotifier};
+use dtf_serialization::Scalar;
+use dtf_testing::{FixtureError, Journal, View};
+use std::cell::Cell;
+
+fn command(version: i64) -> Command {
+    Command { name: "Set".to_string(), subject: "operator".to_string(),
+        version, correlation_token: [version as u8; 16] }
+}
+
+fn project(previous: Option<&i32>, event: &DomainEvent<Scalar>) -> Result<i32, FixtureError> {
+    match event.changes().get(&"balance".to_string()) {
+        Some(Some(Scalar::Int(n))) => Ok(*n),
+        None => previous.copied().ok_or(FixtureError::InvalidDelta),
+        _ => Err(FixtureError::InvalidDelta),
+    }
+}
+
+#[test]
+fn notifier_preserves_each_original_decision() {
+    let old = Model::empty([9; 16]).candidate(command(40)).with("balance", Some(Scalar::Int(3)));
+    let mut seen = Vec::new();
+    let mut events = Vec::new();
+    let mut returned = Vec::new();
+    let first_called = Cell::new(false);
+    let mut first = |result: &AggregateResult<Scalar>| {
+        assert!(!first_called.get());
+        first_called.set(true);
+        assert_eq!(result.before(), &old);
+        seen.push((result.candidate().clone(), result.outcome(), result.reasons().to_vec()));
+    };
+    let mut second = |result: &AggregateResult<Scalar>| {
+        assert!(first_called.get());
+        first_called.set(false);
+        events.push(result.event().cloned());
+    };
+    let mut balance = Balance;
+    let mut notifier = Notifier::new(&mut balance);
+    notifier.observers().subscribe(&mut first);
+    notifier.observers().subscribe(&mut second);
+    for (version, n, outcome, reasons) in [
+        (42, 8, Outcome::Success, Vec::new()),
+        (43, 0, Outcome::WithWarnings, vec!["zero balance".to_string()]),
+        (44, -1, Outcome::Exception, vec!["invalid balance".to_string()]),
+    ] {
+        let result = notifier.set(&old, command(version), n);
+        assert!(!first_called.get());
+        assert_eq!(result.before(), &old);
+        assert_eq!(result.candidate(), &old.candidate(command(version)).with("balance", Some(Scalar::Int(n))));
+        assert_eq!(result.outcome(), outcome);
+        assert_eq!(result.reasons(), reasons.as_slice());
+        assert_eq!(result.event().is_none(), outcome == Outcome::Exception);
+        returned.push(result);
+    }
+    assert_eq!(seen.len(), 3);
+    assert_eq!(events.len(), 3);
+    for (index, result) in returned.iter().enumerate() {
+        assert_eq!(seen[index], (result.candidate().clone(), result.outcome(), result.reasons().to_vec()));
+        assert_eq!(events[index].as_ref(), result.event());
+    }
+}
+
+#[test]
+fn dispatch_saves_success_and_warning_once_and_skips_refusal() {
+    let id = [1; 16];
+    let old = Model::empty(id);
+    let mut balance = Balance;
+    let mut decisions = Vec::new();
+    let mut listener = |r: &AggregateResult<Scalar>| decisions.push((r.candidate().key().version, r.outcome()));
+    let mut notifier = Notifier::new(&mut balance);
+    notifier.observers().subscribe(&mut listener);
+    let mut journal = Journal::new();
+    let mut store = BalanceEventStoreHandler::new(&mut journal);
+    let mut view = View::new(project);
+    let mut attempts = Vec::new();
+    let mut projections = Vec::new();
+    let saved = Cell::new(0);
+    let mut save = |event: &DomainEvent<Scalar>| {
+        attempts.push((event.version(), event.command().version, event.outcome(), event.reason().to_string()));
+        store.handle(event)?;
+        saved.set(event.command().version);
+        Ok(())
+    };
+    let mut apply = |event: &DomainEvent<Scalar>| {
+        assert_eq!(saved.get(), event.command().version);
+        projections.push(event.command().version);
+        view.apply(event)
+    };
+    let mut bus = InMemoryBus::new();
+    // Registration order is deliberately the opposite of the required delivery order.
+    bus.subscribe(Subscriber::Observer(&mut apply));
+    bus.subscribe(Subscriber::Durable(&mut save));
+    let mut adapter = BusAdapter::from_bus(&mut bus).expect("durable subscriber");
+    let first = notifier.set(&old, command(42), 8);
+    assert_eq!(dispatch(&mut adapter, &first), Ok(Some(Vec::new())));
+    let denied = notifier.set(first.candidate(), command(43), -1);
+    assert!(!denied.changes().is_empty());
+    assert_eq!(dispatch(&mut adapter, &denied), Ok(None));
+    let warned = notifier.set(first.candidate(), command(44), 0);
+    assert_eq!(dispatch(&mut adapter, &warned), Ok(Some(Vec::new())));
+    assert_eq!(decisions, vec![(42, Outcome::Success), (43, Outcome::Exception), (44, Outcome::WithWarnings)]);
+    assert_eq!(attempts, vec![(0, 42, Outcome::Success, String::new()),
+        (42, 44, Outcome::WithWarnings, "zero balance".to_string())]);
+    assert_eq!(projections, vec![42, 44]);
+    assert_eq!(journal.len(), 2);
+    assert_eq!(journal.at(id, 43).as_ref(), Some(first.candidate()));
+    assert_eq!(journal.load(id).as_ref(), Some(warned.candidate()));
+    assert_eq!(view.rows().get(&id), Some(&(44, 0)));
+    let mut clean = View::new(project);
+    assert_eq!(journal.rebuild(&mut clean), Ok(()));
+    assert_eq!(clean.rows(), view.rows());
+}
+
+#[test]
+fn dispatch_propagates_stale_write_without_projecting() {
+    let id = [2; 16];
+    let old = Model::empty(id);
+    let mut balance = Balance;
+    let mut seen = Vec::new();
+    let mut listener = |r: &AggregateResult<Scalar>| seen.push((r.candidate().key().version, r.outcome()));
+    let mut notifier = Notifier::new(&mut balance);
+    notifier.observers().subscribe(&mut listener);
+    let mut journal = Journal::new();
+    let mut store = BalanceEventStoreHandler::new(&mut journal);
+    let mut attempts = Vec::new();
+    let mut projections = Vec::new();
+    let mut save = |event: &DomainEvent<Scalar>| {
+        attempts.push(event.command().version);
+        store.handle(event)
+    };
+    let mut apply = |event: &DomainEvent<Scalar>| { projections.push(event.command().version); Ok(()) };
+    let mut bus = InMemoryBus::new();
+    bus.subscribe(Subscriber::Observer(&mut apply));
+    bus.subscribe(Subscriber::Durable(&mut save));
+    let mut adapter = BusAdapter::from_bus(&mut bus).expect("durable subscriber");
+    let first = notifier.set(&old, command(50), 7);
+    assert_eq!(dispatch(&mut adapter, &first), Ok(Some(Vec::new())));
+    let stale = notifier.set(&old, command(51), 8);
+    assert_eq!(dispatch(&mut adapter, &stale), Err(FixtureError::VersionConflict));
+    assert_eq!(seen, vec![(50, Outcome::Success), (51, Outcome::Success)]);
+    assert_eq!(attempts, vec![50, 51]);
+    assert_eq!(projections, vec![50]);
+    assert_eq!(journal.len(), 1);
+    assert_eq!(journal.load(id).as_ref(), Some(first.candidate()));
+}
+
+#[test]
+fn adapter_requires_a_registered_durable_handler() {
+    let mut journal = Journal::new();
+    let mut store = BalanceEventStoreHandler::new(&mut journal);
+    let mut save = |event: &DomainEvent<Scalar>| store.handle(event);
+    let mut apply = |_: &DomainEvent<Scalar>| panic!("unexpected projection");
+    let mut bus = InMemoryBus::new();
+    assert!(BusAdapter::from_bus(&mut bus).is_none());
+    bus.subscribe(Subscriber::Observer(&mut apply));
+    assert!(BusAdapter::from_bus(&mut bus).is_none());
+    let key = bus.subscribe(Subscriber::Durable(&mut save));
+    assert!(BusAdapter::from_bus(&mut bus).is_some());
+    assert!(bus.unsubscribe(key));
+    assert!(BusAdapter::from_bus(&mut bus).is_none());
+    assert_eq!(journal.len(), 0);
+}
+
+#[test]
+fn projection_failure_preserves_commit_and_continues_observers() {
+    let id = [3; 16];
+    let result = Balance.set(&Model::empty(id), command(61), 13);
+    let mut journal = Journal::new();
+    let mut store = BalanceEventStoreHandler::new(&mut journal);
+    let mut save = |event: &DomainEvent<Scalar>| store.handle(event);
+    let mut fail = |_: &DomainEvent<Scalar>| Err(FixtureError::ProjectionGap);
+    let mut healthy = View::new(project);
+    let mut apply = |event: &DomainEvent<Scalar>| healthy.apply(event);
+    let mut bus = InMemoryBus::new();
+    bus.subscribe(Subscriber::Durable(&mut save));
+    bus.subscribe(Subscriber::Observer(&mut fail));
+    bus.subscribe(Subscriber::Observer(&mut apply));
+    let mut adapter = BusAdapter::from_bus(&mut bus).expect("durable subscriber");
+    assert_eq!(dispatch(&mut adapter, &result), Ok(Some(vec![FixtureError::ProjectionGap])));
+    assert_eq!(journal.len(), 1);
+    assert_eq!(journal.load(id).as_ref(), Some(result.candidate()));
+    assert_eq!(healthy.rows().get(&id), Some(&(61, 13)));
+    let mut recovered = View::new(project);
+    assert_eq!(journal.rebuild(&mut recovered), Ok(()));
+    assert_eq!(recovered.rows(), healthy.rows());
+    assert_eq!(journal.len(), 1);
+}

@@ -109,10 +109,10 @@ def analyze(data):
     return inspect_source(Source(data))
 
 
-def inspect_source(source, domain_project=False, types=None):
+def inspect_source(source, domain_project=False, types=None, notice=None):
     operations, gaps, hidden = [], [], set()
     types = types or domain_types.single(source)
-    diagnostics = list(construction.diagnostics(source, domain_project, hidden, types))
+    diagnostics = list(construction.diagnostics(source, domain_project, hidden, types, notice))
     diagnostics.extend(types.diagnostics)
     for spec in types.declared:
         reasons = set(spec.issues)

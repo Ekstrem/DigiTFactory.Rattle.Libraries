@@ -1,0 +1,117 @@
+// Compile only. Each module has its own BusAdapter; do not merge their methods.
+pub mod field {
+    use dtf_seedworks::{DomainEvent, EventBusProducer};
+    pub struct BusAdapter<'a, V, E> { pub bus: &'a mut dyn EventBusProducer<V, E> }
+    impl<'a, V, E> BusAdapter<'a, V, E> {
+        pub fn publish(&mut self, event: &DomainEvent<V>) -> Result<Vec<E>, E> {
+            self.bus.publish_durable(event)
+        }
+    }
+}
+
+pub mod argument {
+    use dtf_seedworks::{DomainEvent as Event, EventBusProducer as Producer};
+    pub struct BusAdapter;
+    impl BusAdapter {
+        pub fn send<V, E>(port: &mut impl Producer<V, E>, e: &Event<V>) -> Result<Vec<E>, E> {
+            port.publish_durable(e)
+        }
+    }
+}
+
+pub mod field_alias {
+    use dtf_seedworks::{DomainEvent, EventBusProducer};
+    pub type Channel<'a, V, E> = &'a mut dyn EventBusProducer<V, E>;
+    pub struct BusAdapter<'a, V, E> { pub port: Channel<'a, V, E> }
+    impl<'a, V, E> BusAdapter<'a, V, E> {
+        pub fn publish(&mut self, event: &DomainEvent<V>) -> Result<Vec<E>, E> {
+            let output = &mut *self.port;
+            let message = event;
+            return output.publish_durable(message);
+        }
+    }
+}
+
+pub mod generic {
+    use dtf_seedworks::{DomainEvent, EventBusProducer};
+    pub struct BusAdapter<B> { pub output: B }
+    impl<T> BusAdapter<T> where T: EventBusProducer<i32, ()> {
+        pub fn dispatch(&mut self, e: &DomainEvent<i32>) -> Result<Vec<()>, ()> {
+            self.output.publish_durable(e)
+        }
+    }
+}
+
+pub mod qualified {
+    use dtf_seedworks::{DomainEvent, EventBusProducer as Port};
+    pub struct BusAdapter;
+    impl BusAdapter {
+        pub fn publish<V, E, B: Port<V, E>>(bus: &mut B, e: &DomainEvent<V>) -> Result<Vec<E>, E> {
+            Port::publish_durable(bus, e)
+        }
+    }
+}
+
+pub mod separate_handler {
+    use dtf_seedworks::{DomainEvent, EventBusProducer, EventWriter};
+    pub struct BusAdapter;
+    pub struct BalanceEventStoreHandler;
+    impl BusAdapter {
+        pub fn send<V, E>(bus: &mut dyn EventBusProducer<V, E>, e: &DomainEvent<V>) -> Result<Vec<E>, E> {
+            bus.publish_durable(e)
+        }
+    }
+    impl BalanceEventStoreHandler {
+        pub fn handle<V, E>(store: &mut dyn EventWriter<V, E>, e: &DomainEvent<V>) -> Result<(), E> {
+            store.save(e)
+        }
+    }
+}
+
+pub mod memory {
+    use dtf_eventbus::InMemoryBus;
+    use dtf_seedworks::{DomainEvent, EventBusProducer};
+    pub struct BusAdapter;
+    impl BusAdapter {
+        pub fn send<V, E>(bus: &mut InMemoryBus<'_, V, E>, e: &DomainEvent<V>) -> Result<Vec<E>, E> {
+            bus.publish_durable(e)
+        }
+    }
+}
+
+pub mod legacy {
+    // QG104 checks separation only: this is NOT durable command delivery.
+    use dtf_seedworks::{DomainEvent, EventBusProducer};
+    pub struct BusAdapter;
+    impl BusAdapter {
+        pub fn publish<V, E>(bus: &mut dyn EventBusProducer<V, E>, e: &DomainEvent<V>) -> Vec<E> {
+            bus.publish(e)
+        }
+    }
+}
+
+pub mod trait_method {
+    use dtf_seedworks::{DomainEvent, EventBusProducer};
+    pub trait Dispatch<V, E> {
+        fn send(&mut self, e: &DomainEvent<V>) -> Result<Vec<E>, E>;
+    }
+    pub struct BusAdapter<'a, V, E> { pub port: &'a mut dyn EventBusProducer<V, E> }
+    impl<'a, V, E> Dispatch<V, E> for BusAdapter<'a, V, E> {
+        fn send(&mut self, e: &DomainEvent<V>) -> Result<Vec<E>, E> {
+            EventBusProducer::publish_durable(self.port, e)
+        }
+    }
+}
+
+pub mod foreign_save {
+    use dtf_seedworks::{DomainEvent, EventBusProducer};
+    pub struct Label;
+    impl Label { pub fn save<V>(&self, _: &DomainEvent<V>) {} }
+    pub struct BusAdapter;
+    impl BusAdapter {
+        pub fn send<V, E>(tag: &Label, bus: &mut dyn EventBusProducer<V, E>, e: &DomainEvent<V>) -> Result<Vec<E>, E> {
+            tag.save(e);
+            bus.publish_durable(e)
+        }
+    }
+}

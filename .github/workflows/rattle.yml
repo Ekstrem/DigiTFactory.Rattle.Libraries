@@ -93,7 +93,8 @@ jobs:
         run: |
           ../bazel build --output_groups=code //parity/specifications:specification_clients //parity/shape:all //parity/compile:accepted //parity/identity/... //parity/suites:all //parity/decisions:decision_clients //parity/resilience:resilience_clients //parity/completion:completion_clients \
             //parity/markers:marker_clients //parity/mutability:mutability_clients //parity/aggregates:dtf_aggregate_clients //parity/factories:factory_clients //parity/validators:validator_clients //parity/layout:layout_clients \
-            //parity/providers:provider_clients //parity/infrastructure:infrastructure_clients
+            //parity/providers:provider_clients //parity/infrastructure:infrastructure_clients //parity/notifiers:notifier_clients //parity/adapters:adapter_clients \
+            //parity/field_ports:field_clients //parity/reachability:reach_api //parity/dispatch:dtf_dispatch_clients
           /usr/bin/python3.12 -m venv "$RUNNER_TEMP/analysis"
           py="$RUNNER_TEMP/analysis/bin/python"
           "$py" -m pip install --only-binary=:all: --require-hashes -r analyzers/requirements.txt
@@ -104,6 +105,7 @@ jobs:
           ../bazel query --output=streamed_jsonproto "//$service/src/..." > "$RUNNER_TEMP/journal.jsonl"
           "$py" -m analyzers.dependencies "$service" "$RUNNER_TEMP/journal.jsonl" --json
           "$py" -m analyzers.test_dependencies "$service" "$RUNNER_TEMP/journal.jsonl"
+          "$py" -m analyzers.reachability "$service" "$RUNNER_TEMP/journal.jsonl" --entry journal_api::Api::handle --require journal_services::submit
           "$py" -m analyzers --require-context --require-operations "$service/src/Journal.Domain"
           "$py" -m analyzers.layout "$service/src/Journal.Domain"
           "$py" -m analyzers.provider "$service/src/Journal.DomainServices/provider.rt" --domain-crate journal_domain --contracts-crate journal_contracts --entry submit=Record:record:expected
@@ -115,14 +117,15 @@ jobs:
           "$py" -m analyzers "$service/src"
           "$py" -m analyzers.testing --require-owner "$service/src/Journal.IntegrationTests"
           "$py" -m unittest -v analyzers.test_domain analyzers.test_crosscutting analyzers.test_materialization analyzers.test_identity analyzers.test_structure analyzers.test_testing analyzers.test_suites analyzers.test_construction analyzers.test_publication analyzers.test_catalog analyzers.test_dependencies analyzers.test_naming analyzers.test_coverage analyzers.test_resilience analyzers.test_completion \
-            analyzers.test_domain_types analyzers.test_factories analyzers.test_validators analyzers.test_layout analyzers.test_transitions analyzers.test_provider analyzers.test_infrastructure
+            analyzers.test_domain_types analyzers.test_factories analyzers.test_validators analyzers.test_layout analyzers.test_transitions analyzers.test_provider analyzers.test_infrastructure \
+            analyzers.test_notifiers analyzers.test_adapters analyzers.test_field_ports analyzers.test_reachability
       - name: Run native Rattle tests without proofs
         working-directory: dtf
         shell: bash
         run: |
           set -euo pipefail
           ../bazel test --color=no --curses=no --keep_going --test_output=all //seedworks:seedworks_test //eventbus:eventbus_test //testing:testing_test //serialization:serialization_test //transport:transport_test //crosscutting:crosscutting_test \
-            //parity/aggregates:factory_test //parity/transitions/BC-Ledger/src/Ledger.Domain.Tests:domain_test //parity/identity/BC-Journal/src/Journal.Domain.Tests:domain_test \
+            //parity/aggregates:factory_test //parity/dispatch:dispatch_test //parity/transitions/BC-Ledger/src/Ledger.Domain.Tests:domain_test //parity/identity/BC-Journal/src/Journal.Domain.Tests:domain_test \
             //parity/identity/BC-Journal/src/Journal.IntegrationTests:integration_test 2>&1 | tee "$RUNNER_TEMP/native.log"
           python3 parity/native.py "$RUNNER_TEMP/native.log"
           py="$RUNNER_TEMP/analysis/bin/python"

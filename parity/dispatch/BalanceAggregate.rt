@@ -1,0 +1,6 @@
+use dtf_seedworks::{AggregateResult, Command, Model};
+use dtf_serialization::Scalar;
+
+pub trait BalanceAggregate {
+    fn set(&mut self, old: &Model<Scalar>, cmd: Command, n: i32) -> AggregateResult<Scalar>;
+}

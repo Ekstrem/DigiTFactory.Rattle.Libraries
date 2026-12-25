@@ -168,46 +168,43 @@ def returned(fn):
 
 
 def delegates(fn, expr):
-    # Only `let r = self.inner.same_method(...); self.observers().observe(r)`.
+    # One direct call, with all original arguments in order. Never grant the
+    # exception to a helper, a second decision, or just one branch of a return.
     name, port = method(expr)
     if name != 'observe' or len(arguments(expr)) != 1:
         return False
     accessor, receiver = method(port)
     if accessor != 'observers' or path(receiver) != 'self' or arguments(port):
         return False
-    binding_node = local(arguments(expr)[0])
+    result = arguments(expr)[0]
+    binding_node = local(result)
     body = children(field(fn, 'body'))
-    if (len(body) != 2 or binding_node != body[0] or mutable(binding_node)
-            or binding_node.type != 'let_declaration'):
+    if (len(body) != 2 or result.type != 'identifier' or binding_node != body[0] or mutable(binding_node)
+            or binding_node.type != 'let_declaration' or field(binding_node, 'pattern').type != 'identifier'):
         return False
-    name, inner = method(field(binding_node, 'value'))
-    return (name == path(field(fn, 'name')) and inner is not None and inner.type == 'field_expression'
-            and path(field(inner, 'value')) == 'self' and text(field(inner, 'field')) == 'inner')
-
-
-def traits(source):
-    implemented = {}
-    for item in walk(source.tree.root_node):
-        if item.type == 'impl_item':
-            key = source.resolve(field(item, 'type'))
-            implemented.setdefault(key, set()).add(source.resolve(field(item, 'trait')))
-    return implemented
+    tail = body[-1]
+    while tail.type in ('expression_statement', 'parenthesized_expression', 'return_expression') and children(tail):
+        tail = children(tail)[0]
+    call = field(binding_node, 'value')
+    name, inner = method(call)
+    if (tail != expr or name != path(field(fn, 'name')) or inner is None or inner.type != 'field_expression'
+            or path(field(inner, 'value')) != 'self' or text(field(inner, 'field')) != 'inner'):
+        return False
+    params = [p for p in children(field(fn, 'parameters')) if p.type != 'self_parameter']
+    args = arguments(call)
+    return len(params) == len(args) and all(arg.type == 'identifier' and local(arg) == param
+                                            for arg, param in zip(args, params))
 
 
 def notifier_diagnostics(source):
-    implemented = traits(source)
-    for item in walk(source.tree.root_node):
-        if item.type != 'struct_item' or path(field(item, 'name')) != 'Notifier':
-            continue
-        name = qualified(item)
-        interfaces = implemented.get(name, set())
-        if NOTIFIER not in interfaces or not any(i.endswith('Aggregate') for i in interfaces):
-            yield diagnostic('QG103', 'Notifier must implement *Aggregate and dtf_seedworks::ResultNotifier',
-                             operation=name, rule='Notifier', **position(field(item, 'name')))
+    from . import notifiers
+    yield from notifiers.single(source).diagnostics
 
 
-def diagnostics(source, domain_project, hidden, types):
-    implemented = traits(source)
+def diagnostics(source, domain_project, hidden, types, notice=None):
+    if notice is None:
+        from . import notifiers
+        notice = notifiers.single(source)
 
     def problem(code, node, op, reason):
         return diagnostic('QG' + code, op + ': ' + reason, operation=op, stage='result',
@@ -223,15 +220,14 @@ def diagnostics(source, domain_project, hidden, types):
         if node.type != 'function_item' or not types.returns_result(source, node):
             continue
         parent = node.parent.parent
-        target = source.resolve(field(parent, 'type')) if parent and parent.type == 'impl_item' else ''
-        interfaces = implemented.get(target, set())
-        aggregate = node in types.business or any(i.endswith('Aggregate') for i in interfaces)
+        in_impl = parent is not None and parent.type == 'impl_item'
+        aggregate = node in types.business or node in notice.aggregate
         # A public free operation is the idiomatic Rattle alternative in a domain package.
-        business = aggregate or (domain_project and not target and any(
+        business = aggregate or (domain_project and not in_impl and any(
             c.type == 'visibility_modifier' for c in children(node)))
         operation = qualified(node)
         for expr in returned(node):
-            if aggregate and NOTIFIER in interfaces and delegates(node, expr):
+            if expr in notice.delegated:
                 continue
             root = direct_root(source, expr)
             if root is not None:

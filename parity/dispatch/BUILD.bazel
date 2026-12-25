@@ -1,0 +1,24 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "dtf_dispatch_clients",
+    root = "lib.rt",
+    srcs = glob(["*.rt"]),
+    deps = [
+        "@rattle//library/std",
+        "//seedworks:dtf_seedworks",
+        "//serialization:dtf_serialization",
+        "//eventbus:dtf_eventbus",
+    ],
+    test_deps = ["//testing:dtf_testing"],
+    testonly = True,
+    tags = ["manual"],
+)
+
+rattle_test(
+    name = "dispatch_test",
+    crate = ":dtf_dispatch_clients",
+    testonly = True,
+    proved = False,
+    size = "small",
+)

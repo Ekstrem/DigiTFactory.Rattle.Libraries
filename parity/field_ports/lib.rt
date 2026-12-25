@@ -1,0 +1,47 @@
+#![dialect(Rust)]
+
+//! Independent port controls. These methods deliberately violate the service gates; do not run them.
+use dtf_seedworks::{AggregateResult, DomainEvent, EventBusProducer as Bus, EventWriter as Writer};
+use dtf_serialization::Scalar;
+
+pub struct Handler<'a> {
+    bus: &'a mut dyn Bus<Scalar, i32>,
+    writer: &'a mut dyn Writer<Scalar, i32>,
+}
+
+impl<'a> Handler<'a> {
+    pub fn field_checked(&mut self, r: &AggregateResult<Scalar>) -> Result<Option<Vec<i32>>, i32> {
+        if let Some(event) = r.event() { return Ok(Some(self.bus.publish_durable(event)?)); }
+        Ok(None)
+    }
+
+    pub fn field_forward_write(&mut self, e: &DomainEvent<Scalar>) -> Result<(), i32> {
+        self.writer.save(e)
+    }
+
+    pub fn field_force(&mut self, r: &AggregateResult<Scalar>) -> Vec<i32> {
+        self.bus.publish(r.event().unwrap())
+    }
+
+    pub fn field_force_alias(&mut self, r: &AggregateResult<Scalar>) -> Result<Vec<i32>, i32> {
+        let b = &mut *self.bus;
+        b.publish_durable(r.event().expect("accepted"))
+    }
+
+    pub fn field_drop_publish(&mut self, e: &DomainEvent<Scalar>) {
+        let _ = self.bus.publish_durable(e);
+    }
+
+    pub fn field_drop_write(&mut self, e: &DomainEvent<Scalar>) {
+        let _ = self.writer.save(e);
+    }
+
+    pub fn field_drop_write_alias(&mut self, e: &DomainEvent<Scalar>) {
+        let sink = &mut *self.writer;
+        let _ = sink.save(e);
+    }
+
+    pub fn field_drop_and_force(&mut self, r: &AggregateResult<Scalar>) {
+        let _ = self.bus.publish_durable(r.event().unwrap());
+    }
+}

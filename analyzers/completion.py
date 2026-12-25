@@ -4,6 +4,7 @@ Follow only local, unambiguous uses. Returning a value or handing it to an
 unknown callee transfers responsibility; it does not prove delivery.
 """
 
+from . import adapters
 from .catalog import diagnostic
 from .naming import test_functions
 from .publication import producer_method
@@ -149,8 +150,11 @@ def _origin(file, call):
         return at, 'CommandQueue::' + method, 'admission'
     if method in ('wait', 'receive') and (owner == COMPLETION or (receiver and file.completion(receiver))):
         return at, 'Completion::' + method, 'reply' if method == 'wait' else 'future'
-    if method == 'save' and owner == WRITER:
-        return at, 'EventWriter::save', 'durable'
+    if method == 'save':
+        if not hasattr(file, 'field_saves'):
+            file.field_saves = adapters.writer_saves(file.source)
+        if owner == WRITER or call in file.field_saves:
+            return at, 'EventWriter::save', 'durable'
     return None
 
 

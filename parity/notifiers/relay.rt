@@ -1,0 +1,11 @@
+use super::aliases::{Decision, Listen, Relay as Wrapper};
+use crate::LedgerAggregate as Operations;
+use dtf_seedworks::Model;
+use dtf_serialization::Scalar;
+
+impl<'a> Operations for Wrapper<'a> {
+    fn apply(&mut self, old: &Model<Scalar>, next: &Model<Scalar>) -> Decision {
+        let result = self.inner.apply(old, next);
+        self.observers().observe(result)
+    }
+}

@@ -1,0 +1,30 @@
+#![dialect(Rust)]
+
+pub use inner::submit as entry;
+
+mod inner {
+    pub fn submit(n: i32) -> i32 { decorate(n) }
+    fn decorate(n: i32) -> i32 { super::shared(n) }
+}
+
+fn shared(n: i32) -> i32 { n }
+
+pub struct Bridge;
+impl Bridge {
+    pub fn forward(&self, n: i32) -> i32 { Self::validate(n) }
+    fn validate(n: i32) -> i32 { crate::shared(n) }
+}
+
+pub struct Detached;
+impl Detached {
+    pub fn forward(&self, n: i32) -> i32 { n }
+}
+
+pub fn never_called(n: i32) -> i32 { n }
+pub fn cycle_left(n: i32) -> i32 { if n > 0 { cycle_right(n - 1) } else { n } }
+fn cycle_right(n: i32) -> i32 { cycle_left(n) }
+pub fn test_only(n: i32) -> i32 { n }
+pub fn secondary_only(n: i32) -> i32 { n }
+pub fn shadowed(n: i32) -> i32 { n }
+pub fn as_callback(n: i32) -> i32 { n }
+pub fn deferred_call(n: i32) -> i32 { n }

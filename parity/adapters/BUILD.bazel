@@ -1,0 +1,10 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "adapter_clients",
+    root = "lib.rt",
+    srcs = glob(["*.rt"]),
+    deps = ["@rattle//library/std", "//seedworks:dtf_seedworks", "//eventbus:dtf_eventbus"],
+    testonly = True,
+    tags = ["manual"],
+)

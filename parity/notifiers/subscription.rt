@@ -1,0 +1,7 @@
+use crate::aliases::{Listen as Broadcast, Local};
+use dtf_seedworks::ResultObservers;
+use dtf_serialization::Scalar;
+
+impl<'a> Broadcast<'a, Scalar> for Local<'a> {
+    fn observers(&mut self) -> &mut ResultObservers<'a, Scalar> { &mut self.listeners }
+}

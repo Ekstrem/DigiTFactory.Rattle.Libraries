@@ -22,13 +22,13 @@ def _test_cfg(attribute):
     return [text(t) for t in children(parts[1])] == ['test']
 
 
-def _items(root):
+def product_items(root):
     """Omit entire test subtrees, including aliases that might hide product imports."""
     stack = [root]
     while stack:
         node = stack.pop()
+        yield node
         if node.type not in SCOPES:
-            yield node
             stack.extend(reversed(children(node)))
             continue
         items = []
@@ -99,7 +99,7 @@ def diagnostics(source, filename):
         return
     names, stars, checks = {}, {}, []
     # Imports and types have scope-wide visibility, even after the impl.
-    for item in _items(source.tree.root_node):
+    for item in product_items(source.tree.root_node):
         if item.type in NAMED or item.type in ('mod_item', 'type_item'):
             at = field(item, 'name')
             name = path(at)

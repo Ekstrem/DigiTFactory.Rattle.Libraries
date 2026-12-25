@@ -1,0 +1,29 @@
+#![dialect(Rust)]
+
+//! Several independent decorators share the same name but not their impls.
+use dtf_seedworks::{AggregateResult, Model, Rules, commit};
+use dtf_serialization::Scalar;
+
+#[allow(non_snake_case)]
+pub mod Notifier;
+mod aliases;
+mod subscription;
+mod relay;
+#[allow(dead_code)]
+mod accepted;
+#[allow(dead_code)]
+mod incomplete;
+#[allow(dead_code)]
+mod changed;
+
+#[allow(dead_code)]
+trait LedgerAggregate {
+    fn apply(&mut self, old: &Model<Scalar>, next: &Model<Scalar>) -> AggregateResult<Scalar>;
+}
+
+struct Ledger;
+impl LedgerAggregate for Ledger {
+    fn apply(&mut self, old: &Model<Scalar>, next: &Model<Scalar>) -> AggregateResult<Scalar> {
+        commit(old, next, Rules::skip(), Rules::skip())
+    }
+}

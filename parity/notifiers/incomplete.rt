@@ -1,0 +1,47 @@
+// No module can borrow a port from any other type, even in this file.
+struct Notifier;
+
+mod port_only {
+    use dtf_seedworks::{ResultNotifier, ResultObservers};
+    use dtf_serialization::Scalar;
+    struct Notifier<'a>(ResultObservers<'a, Scalar>);
+    impl<'a> ResultNotifier<'a, Scalar> for Notifier<'a> {
+        fn observers(&mut self) -> &mut ResultObservers<'a, Scalar> { &mut self.0 }
+    }
+}
+
+mod aggregate_only {
+    use dtf_seedworks::{AggregateResult, Model, Rules, commit};
+    use dtf_serialization::Scalar;
+    struct Notifier { count: u32 }
+    impl crate::LedgerAggregate for Notifier {
+        fn apply(&mut self, old: &Model<Scalar>, next: &Model<Scalar>) -> AggregateResult<Scalar> {
+            commit(old, next, Rules::skip(), Rules::skip())
+        }
+    }
+}
+
+mod foreign {
+    use dtf_seedworks::{AggregateResult, Model, Rules, commit};
+    use dtf_serialization::Scalar;
+    trait ResultNotifier {}
+    struct Notifier(bool);
+    impl ResultNotifier for Notifier {}
+    impl crate::LedgerAggregate for Notifier {
+        fn apply(&mut self, old: &Model<Scalar>, next: &Model<Scalar>) -> AggregateResult<Scalar> {
+            commit(old, next, Rules::skip(), Rules::skip())
+        }
+    }
+}
+
+mod suffix {
+    use dtf_seedworks::{ResultNotifier, ResultObservers};
+    use dtf_serialization::Scalar;
+    trait Worker {}
+    use self::Worker as FakeAggregate;
+    struct Notifier<'a> { observers: ResultObservers<'a, Scalar> }
+    impl FakeAggregate for Notifier<'_> {}
+    impl<'a> ResultNotifier<'a, Scalar> for Notifier<'a> {
+        fn observers(&mut self) -> &mut ResultObservers<'a, Scalar> { &mut self.observers }
+    }
+}

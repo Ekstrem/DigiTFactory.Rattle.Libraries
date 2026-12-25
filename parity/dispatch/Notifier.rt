@@ -1,0 +1,25 @@
+use crate::BalanceAggregate::BalanceAggregate;
+use dtf_seedworks::{AggregateResult, Command, Model, ResultNotifier, ResultObservers};
+use dtf_serialization::Scalar;
+
+pub struct Notifier<'a> {
+    inner: &'a mut dyn BalanceAggregate,
+    results: ResultObservers<'a, Scalar>,
+}
+
+impl<'a> Notifier<'a> {
+    pub fn new(inner: &'a mut dyn BalanceAggregate) -> Self {
+        Self { inner, results: ResultObservers::new() }
+    }
+}
+
+impl<'a> ResultNotifier<'a, Scalar> for Notifier<'a> {
+    fn observers(&mut self) -> &mut ResultObservers<'a, Scalar> { &mut self.results }
+}
+
+impl<'a> BalanceAggregate for Notifier<'a> {
+    fn set(&mut self, old: &Model<Scalar>, cmd: Command, n: i32) -> AggregateResult<Scalar> {
+        let result = self.inner.set(old, cmd, n);
+        self.observers().observe(result)
+    }
+}

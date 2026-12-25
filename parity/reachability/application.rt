@@ -1,0 +1,24 @@
+#![dialect(Rust)]
+
+use reach_services::{entry as run, Bridge, shadowed};
+
+pub fn apply(n: i32) -> i32 {
+    let shadowed = |x: i32| x;
+    let bridge: Bridge = Bridge;
+    let value = run(n);
+    shadowed(bridge.forward(value))
+}
+
+pub fn audit(n: i32) -> i32 { shadowed(reach_services::secondary_only(n)) }
+
+pub fn hold(n: i32) -> i32 {
+    let _callback = reach_services::as_callback;
+    let _later = || reach_services::deferred_call(n);
+    n
+}
+
+#[cfg(test)]
+mod checks {
+    #[test]
+    fn invokes_test_helper_only() { assert_eq!(reach_services::test_only(5), 5); }
+}

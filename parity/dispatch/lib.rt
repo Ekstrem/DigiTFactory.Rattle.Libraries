@@ -1,0 +1,29 @@
+#![dialect(Rust)]
+
+//! External client of the synchronous bus. This route does not use CommandQueue.
+use dtf_seedworks::AggregateResult;
+use dtf_serialization::Scalar;
+
+#[allow(non_snake_case)]
+pub mod BalanceAggregate;
+#[allow(non_snake_case)]
+pub mod Balance;
+#[allow(non_snake_case)]
+pub mod Notifier;
+#[allow(non_snake_case)]
+pub mod BusAdapter;
+#[allow(non_snake_case)]
+pub mod BalanceEventStoreHandler;
+
+/// None: domain refusal. Some: saved, with any projection errors. Err: write failed.
+pub fn dispatch<E>(adapter: &mut BusAdapter::BusAdapter<'_, E>, result: &AggregateResult<Scalar>)
+    -> Result<Option<Vec<E>>, E>
+{
+    if let Some(event) = result.event() {
+        return Ok(Some(adapter.publish(event)?));
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests;
