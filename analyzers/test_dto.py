@@ -55,7 +55,7 @@ class Contracts(unittest.TestCase):
         self.assertEqual(len(inventory), 25)
         self.assertEqual(len(actual), 21)
         lines = cases.ROOT.read_text(encoding='utf-8').splitlines()
-        special = {'ActorInQuery': 'actor:', 'FromClient': 'client_id:', 'FromOwner': 'owner_id:', 'FromSubject': 'r#subject:'}
+        special = {'ActorInQuery': 'actor:', 'FromClient': 'client_id:', 'FromOwner': 'owner_id:', 'FromSubject': 'subject:'}
         for key, (gates, kind, _) in inventory.items():
             name = key.removeprefix('dto_')
             if gates == ('205',):

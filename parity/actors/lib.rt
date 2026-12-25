@@ -128,7 +128,7 @@ impl Api {
     pub fn pattern(&self, authorization: Option<&str>, body: &str) -> Result<Command, u16> {
         let (subject, grant) = authorization.and_then(self.authenticate).ok_or(401u16)?;
         if subject.trim().is_empty() { return Err(401); }
-        let (r#subject, _) = (body, grant);
+        let (subject, _) = (body, grant);
         let (correlation_token, version) = (self.stamp)();
         let command = Command { name: grant.to_string(), subject: subject.to_string(), correlation_token, version };
         Ok(command)

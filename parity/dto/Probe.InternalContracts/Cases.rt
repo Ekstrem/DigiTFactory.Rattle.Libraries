@@ -61,7 +61,7 @@ pub struct FromClient { pub client_id: Key }
 impl Message for FromClient { type Response = Ack; }
 impl Write for FromClient {}
 
-pub struct FromSubject { pub r#subject: String }
+pub struct FromSubject { pub subject: String }
 impl Message for FromSubject { type Response = Ack; }
 impl Write for FromSubject {}
 
