@@ -5,7 +5,7 @@ import json
 import sys
 from pathlib import Path
 
-from . import construction, crosscutting, domain, identity, naming, publication, resilience
+from . import completion, construction, crosscutting, domain, identity, naming, publication, resilience
 from .syntax import Source
 
 
@@ -27,13 +27,16 @@ def inspect_file(path, suite, project=None):
                 result['diagnostics'].extend(crosscutting.diagnostics(source, path.name))
             if suite in ('identity', 'all'):
                 identity.inspect(source, path.resolve(), project, result)
+            if suite in ('services', 'resilience', 'all'):
+                types = resilience.FileTypes(source)
             if suite in ('services', 'all'):
                 result['diagnostics'].extend(construction.notifier_diagnostics(source))
                 result['diagnostics'].extend(publication.diagnostics(source))
+                result['diagnostics'].extend(completion.diagnostics(source, path.resolve(), types))
             if suite in ('naming', 'all'):
                 result['diagnostics'].extend(naming.diagnostics(source))
             if suite in ('resilience', 'all'):
-                result['diagnostics'].extend(resilience.diagnostics(source))
+                result['diagnostics'].extend(resilience.diagnostics(source, types))
             result['diagnostics'].sort(key=lambda d: (d['line'], d['column'], d['id']))
     return result
 

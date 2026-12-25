@@ -155,7 +155,7 @@ pub fn indirect_instance(bus: &mut dyn EventBusProducer<Scalar, ()>, result: &Ag
 
 pub fn force_durable(bus: &mut dyn EventBusProducer<Scalar, ()>, old: &Model<Scalar>, next: &Model<Scalar>) {
     let result = AggregateOperation::commit(old, next).without_command_validation().validate_state(&state).finish();
-    let _ = bus.publish_durable(result.event().unwrap());
+    let _ = bus.publish_durable(result.event().unwrap()).unwrap();
 }
 
 pub fn unrelated_event(bus: &mut dyn EventBusProducer<Scalar, ()>, source: &DomainEvent<Scalar>) {

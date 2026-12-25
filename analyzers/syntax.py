@@ -151,28 +151,33 @@ def local(node):
     if not node or node.type != 'identifier':
         return None
     result = binding(node)
-    if result is None:
-        return None
+    return result if result and not pattern_binding(node, result) else None
+
+
+def pattern_binding(node, stop=None):
+    """Does a pattern before `stop` hide this name? A match guard is not a pattern."""
     name = path(node)
 
     def masks(pattern):
-        return pattern and any(n.type in ('identifier', 'shorthand_field_identifier') and text(n) == name
-                               for n in walk(pattern))
+        if pattern and pattern.type == 'match_pattern':
+            return any(masks(c) for c in children(pattern) if c != field(pattern, 'condition'))
+        return pattern and any(n.type in ('identifier', 'shorthand_field_identifier') and text(n).removeprefix('r#') == name
+                                for n in walk(pattern))
 
     for scope in parents(node):
         if scope.type == 'block':
             for item in reversed(children(scope)):
                 if item.type != 'let_declaration' or item.end_byte > node.start_byte:
                     continue
-                if item == result:
-                    return result
+                if item == stop:
+                    return False
                 if masks(field(item, 'pattern')):
-                    return None
+                    return True
         elif scope.type == 'for_expression' and node.start_byte >= field(scope, 'body').start_byte:
             if masks(field(scope, 'pattern')):
-                return None
+                return True
         elif scope.type == 'match_arm' and masks(field(scope, 'pattern')):
-            return None
+            return True
         elif scope.type in ('if_expression', 'while_expression'):
             body = field(scope, 'consequence') or field(scope, 'body')
             condition = field(scope, 'condition')
@@ -180,13 +185,15 @@ def local(node):
             if node.start_byte < body.end_byte:
                 if any(c.type == 'let_condition' and c.end_byte <= node.start_byte and masks(field(c, 'pattern'))
                        for c in clauses):
-                    return None
+                    return True
         elif scope.type == 'closure_expression':
+            if stop and stop.parent == field(scope, 'parameters'):
+                return False
             if any(masks(field(p, 'pattern') or p) for p in children(field(scope, 'parameters'))):
-                return None
+                return True
         elif scope.type == 'function_item':
-            break
-    return result
+            return any(p != stop and masks(field(p, 'pattern')) for p in children(field(scope, 'parameters')))
+    return False
 
 
 def module(node):

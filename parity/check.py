@@ -10,6 +10,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from contracts import inventory as compiler_probes
+import completion
 import decisions
 import descriptors
 import identity
@@ -116,7 +117,9 @@ def report(cases, gates, diagnostics):
     postgres = live_tests()
     probes = compiler_probes()
     clients = analyzer_probes()
-    for group in (shape_probes(), identity.inventory(), suites.inventory(), decisions.inventory(), resilience.inventory()):
+    delivery = completion.inventory()
+    for group in (shape_probes(), identity.inventory(), suites.inventory(), decisions.inventory(),
+                  resilience.inventory(), delivery):
         require(not (clients.keys() & group.keys()), 'Duplicate analyzer clients')
         clients.update(group)
     identity_gates = {}
@@ -165,12 +168,15 @@ def report(cases, gates, diagnostics):
     require(not set(partial) & {'001', '107', '604', '617', '618', '701'}, 'Cannot replace CI gates with case links')
     workflow = (ROOT / '.github/workflows/rattle.yml').read_text(encoding='utf-8')
     require(all(s in workflow for s in ('//parity/resilience:resilience_clients', 'analyzers.test_resilience',
+            '//parity/completion:completion_clients', 'analyzers.test_completion',
             '-m analyzers.health --require-app "$service/src/Journal.Api"',
             'analyzers.test_coverage', 'analyzers.test_naming', '-m analyzers.coverage ', '--domain-crate journal_domain',
             '--test-crate dtf_journal_domain_tests --log "$RUNNER_TEMP/native.log"', '//parity/naming:naming_tests',
             'parity/naming/verify.py "$RUNNER_TEMP/naming.log"')), 'Missing analyzer client or coverage controls')
     require('--resilience' in (ROOT / 'compat/analyzers/verify.py').read_text(encoding='utf-8') and
             (ROOT / 'compat/analyzers/ResilienceControls.cs').is_file(), 'Missing .NET resilience controls')
+    require('--completion' in (ROOT / 'compat/analyzers/verify.py').read_text(encoding='utf-8') and
+            (ROOT / 'compat/analyzers/CompletionControls.cs').is_file(), 'Missing .NET completion controls')
     require('parity/test_descriptors.py ../source-dotnet' in workflow and 'compat/analyzers/verify.py ../source-dotnet' in workflow
             and 'def test_every_analyzer_diagnostic_contains_canonical_qg_help_link(' in
             (HERE / 'test_descriptors.py').read_text(encoding='utf-8'), 'Missing diagnostic help checks')
@@ -226,6 +232,10 @@ def report(cases, gates, diagnostics):
         '[20 контрольных компиляций Roslyn](../compat/analyzers/ResilienceControls.cs) проверяют исходные шесть анализаторов '
         'на BCL и синтаксических примерах EF, DI и регистрации health checks. Это не дополнительные xUnit. '
         'В Rattle проверяются конкретные порты платформы без эмуляции C#.', '',
+        f'[Подтверждение записи](completion/__init__.py): число клиентов QG-110/111/612 — {len(delivery)}. '
+        '[18 компиляций Roslyn](../compat/analyzers/CompletionControls.cs) подтверждают: исходный QG110 '
+        'ищет вызов GetAggregateAsync по имени и не замечает потери completion. Для QG-111 в исходнике нет '
+        'дескриптора Roslyn; диагностика Rattle дополняет регрессионные тесты, не увеличивая число исходных ID.', '',
         f'Отдельно [компиляционные проверки](contracts.py): число примеров клиента — {len(probes)}. '
         'В строках «компилятор» допуск означает компиляцию корректного API, отказ — ожидаемую причину '
         'в отмеченной строке. Это проверка конкретных ограничений типов, не перенос Roslyn один к одному. '
@@ -282,7 +292,7 @@ def report(cases, gates, diagnostics):
         if number in partial:
             note, *names = partial[number]
             require(len(set(names)) >= 2 and note, f'Need controls: QG-{number}')
-            if number in ('002', '003', '004', '017', '023', '025', '103', '112', '410', '602', '603',
+            if number in ('002', '003', '004', '017', '023', '025', '103', '110', '111', '112', '410', '602', '603',
                           '609', '610', '611', '612', '613', '614', '615', '616', '619', '706', '707'):
                 kinds = {clients[name.removeprefix('analyze::')][1] for name in names if name.startswith('analyze::')}
                 expected = {'допуск', 'отказ'}

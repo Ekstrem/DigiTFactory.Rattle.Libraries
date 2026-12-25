@@ -18,10 +18,11 @@ SLEEP = 'std::thread::sleep'
 POSTGRES = 'dtf_postgres::Client'
 COMPLETION = 'dtf_eventbus::Completion'
 QUEUE = 'dtf_eventbus::CommandQueue'
+WRITER = 'dtf_seedworks::EventWriter'
 ROUTES = 'dtf_crosscutting::routing::Routes'
 HEALTH = 'dtf_crosscutting::health::HealthChecks'
 GLOBS = {name.rpartition('::')[2]: name.rpartition('::')[0]
-         for name in (TRANSPORT, PIPELINE, RETRY, SLEEP, POSTGRES, COMPLETION, QUEUE, ROUTES, HEALTH)}
+         for name in (TRANSPORT, PIPELINE, RETRY, SLEEP, POSTGRES, COMPLETION, QUEUE, WRITER, ROUTES, HEALTH)}
 DECLARATIONS = {'function_item', 'type_item', 'struct_item', 'enum_item', 'trait_item', 'mod_item'}
 LOOPS = {'loop_expression', 'for_expression', 'while_expression'}
 
@@ -50,7 +51,7 @@ def _resolve(source, node):
             break
     # Do not mistake a local std/dtf_crosscutting imitation for the library.
     root = resolved.partition('::')[0]
-    if root in ('std', 'dtf_crosscutting', 'dtf_postgres', 'dtf_eventbus') and root in source.types:
+    if root in ('std', 'dtf_crosscutting', 'dtf_postgres', 'dtf_eventbus', 'dtf_seedworks') and root in source.types:
         return ''
     return resolved
 
@@ -59,12 +60,18 @@ class FileTypes:
     def __init__(self, source):
         self.source = source
         self.aliases = {}
+        self.block_aliases = {}
+        self.constant_names = set()
         self.structs = {}
         self.writes = {}
         impls = []
         for item in walk(source.tree.root_node):
-            if item.type == 'type_item':
+            if item.type == 'type_item' and item.parent.type == 'block':
+                self.block_aliases[item.parent, path(field(item, 'name'))] = field(item, 'type')
+            elif item.type == 'type_item':
                 self.aliases[qualified(item)] = field(item, 'type')
+            elif item.type == 'const_item':
+                self.constant_names.add(qualified(item))
             elif item.type == 'struct_item':
                 self.structs[qualified(item)] = item
             elif item.type == 'impl_item':
@@ -85,19 +92,21 @@ class FileTypes:
                 inherent.add(self.nominal(field(impl, 'type')))
         self.adapters.difference_update(inherent, {''})
 
-    def nominal(self, node, seen=()):
+    def nominal(self, node, seen=(), *, owned=False):
         """Only the outer type or a direct trait bound, never e.g. Vec<T: Transport>."""
         if node is None or node in seen or len(seen) >= 32:
             return ''
         seen = (*seen, node)
         if node.type == 'reference_type':
-            return self.nominal(field(node, 'type'), seen)
+            return '' if owned else self.nominal(field(node, 'type'), seen)
         if node.type in ('dynamic_type', 'abstract_type'):
             return self.nominal(field(node, 'trait'), seen)
         if node.type == 'bounded_type':
-            return TRANSPORT if any(self.nominal(c, seen) == TRANSPORT for c in children(node)) else ''
+            return self.bound(children(node), seen)
         if node.type in ('bracketed_type', 'tuple_type') and len(children(node)) == 1:
-            return self.nominal(children(node)[0], seen)
+            if any(c.type == ',' for c in node.children):
+                return ''
+            return self.nominal(children(node)[0], seen, owned=owned)
         if node.type == 'qualified_type':  # <T as Transport>::send
             return self.nominal(field(node, 'alias'), seen)
         name = path(node)
@@ -109,11 +118,20 @@ class FileTypes:
                     return self.nominal(field(scope, 'type'), seen)
                 params = field(scope, 'type_parameters')
                 if params and any(path(field(p, 'name')) == name for p in children(params)):
-                    return TRANSPORT if any(self.nominal(b, seen) == TRANSPORT for b in constraints(scope, name)) else ''
+                    return self.bound(constraints(scope, name), seen)
+                if scope.type == 'block':
+                    if (scope, name) in self.block_aliases:
+                        return self.nominal(self.block_aliases[scope, name], seen, owned=owned)
+                    if name in self.source.imports.get(scope, {}):
+                        break
         resolved = _resolve(self.source, node)
         if resolved in self.aliases:
-            return self.nominal(self.aliases[resolved], seen)
+            return self.nominal(self.aliases[resolved], seen, owned=owned)
         return resolved
+
+    def bound(self, items, seen):
+        traits = {self.nominal(item, seen) for item in items} & {TRANSPORT, WRITER}
+        return traits.pop() if len(traits) == 1 else ''
 
     def value(self, node):
         """Follow short let chains, including `let mut p` needed for &mut self, until a write."""
@@ -134,15 +152,21 @@ class FileTypes:
         if not node or depth >= 32:
             return ''
         if node.type == 'identifier':
-            decl = binding(node)
-            if not decl or decl.parent.type != 'closure_parameters':
-                decl = local(node)
+            decl = local(node)
             if decl:
                 if field(decl, 'type'):
                     return self.nominal(field(decl, 'type'))
                 return self.receiver_type(field(decl, 'value'), depth + 1)
         if node.type == 'unary_expression' and node.children[0].type == '*':
             return self.receiver_type(children(node)[0], depth + 1)
+        if node.type == 'block' and children(node):
+            return self.receiver_type(children(node)[-1], depth + 1)
+        inner = self.unwrapped(node)
+        if inner and inner.type == 'call_expression':
+            fun = self.value(field(inner, 'function'))
+            if (fun and fun.type == 'scoped_identifier' and path(field(fun, 'name')) == 'start'
+                    and self.nominal(field(fun, 'path')) == QUEUE):
+                return QUEUE
         if node.type == 'struct_expression':
             return self.nominal(field(node, 'name'))
         if node.type == 'call_expression':
@@ -173,22 +197,31 @@ class FileTypes:
                     return self.nominal(arg) or self.nominal(typ)
         return self.nominal(typ)
 
+    def unwrapped(self, node):
+        if node.type == 'try_expression':
+            return self.value(children(node)[0])
+        if node.type == 'call_expression' and text(field(field(node, 'function'), 'field')) in ('unwrap', 'expect'):
+            return self.value(field(field(node, 'function'), 'value'))
+        return None
+
     def completion(self, receiver):
         if self.receiver_type(receiver) == COMPLETION:
             return True
         node = self.value(receiver)
-        if node is None:
-            return False
-        if node.type == 'try_expression':
-            result = self.value(children(node)[0])
-        elif node.type == 'call_expression' and text(field(field(node, 'function'), 'field')) in ('unwrap', 'expect'):
-            result = self.value(field(field(node, 'function'), 'value'))
-        else:
-            return False
+        while node and node.type == 'block' and children(node):
+            node = self.value(children(node)[-1])
+        result = node and self.unwrapped(node)
+        for _ in range(16):
+            if (not result or result.type != 'call_expression'
+                    or text(field(field(result, 'function'), 'field')) not in ('map_err', 'inspect_err')):
+                break
+            result = self.value(field(field(result, 'function'), 'value'))
         if not result:
             return False
         if result.type == 'call_expression':
-            fun = bare(field(result, 'function'))
+            fun = self.value(field(result, 'function'))
+            if not fun:
+                return False
             if text(field(fun, 'field') or field(fun, 'name')) in ('submit', 'execute'):
                 if fun.type == 'field_expression':
                     return self.receiver_type(field(fun, 'value')) == QUEUE
@@ -277,8 +310,8 @@ def _async_body(node):
     return False
 
 
-def diagnostics(source: Source):
-    file = FileTypes(source)
+def diagnostics(source: Source, file=None):
+    file = file or FileTypes(source)
     reported = set()
     for call in source.calls:
         fun = bare(field(call, 'function'))
@@ -294,9 +327,14 @@ def diagnostics(source: Source):
                                      rule='Client::connect', **position(at))
                 if method == 'wait' and owner == COMPLETION and _async_body(call):
                     yield _blocking_wait(at)
+                if method == 'shutdown' and owner == QUEUE and _async_body(call):
+                    yield _blocking_shutdown(at)
             elif (fun.type == 'field_expression' and not args and text(field(fun, 'field')) == 'wait'
                   and _async_body(call) and file.completion(field(fun, 'value'))):
                 yield _blocking_wait(field(fun, 'field'))
+            elif (fun.type == 'field_expression' and not args and text(field(fun, 'field')) == 'shutdown'
+                  and _async_body(call) and file.receiver_type(field(fun, 'value')) == QUEUE):
+                yield _blocking_shutdown(field(fun, 'field'))
         if len(args) == 1 and path(fun):
             loop = _loop(call)
             if loop and loop not in reported and _sleep(source, file.value(fun)):
@@ -333,3 +371,8 @@ def diagnostics(source: Source):
 def _blocking_wait(at):
     return diagnostic('QG612', 'Completion::wait blocks an async body; release guards and use receive().await.',
                       rule='Completion::wait', **position(at))
+
+
+def _blocking_shutdown(at):
+    return diagnostic('QG612', 'CommandQueue::shutdown joins both workers; drain at a synchronous boundary.',
+                      rule='CommandQueue::shutdown', **position(at))

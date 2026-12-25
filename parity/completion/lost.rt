@@ -1,0 +1,38 @@
+use dtf_eventbus::{CommandQueue as Queue, Completion, DeliveryError};
+use dtf_seedworks::{AggregateResult, Cancellation, ModelRepository, Version};
+use dtf_serialization::Scalar;
+
+pub fn lost_admission(queue: &Queue<Scalar, i32>, decision: AggregateResult<Scalar>, ct: &Cancellation) {
+    let _ = queue.submit(decision, ct);
+}
+
+pub fn lost_completion(queue: &Queue<Scalar, i32>, decision: AggregateResult<Scalar>, ct: &Cancellation)
+    -> Result<(), DeliveryError<i32>>
+{
+    let pending = queue.submit(decision, ct)?;
+    let alias = pending;
+    drop(alias);
+    Ok(())
+}
+
+pub fn lost_load(queue: &Queue<Scalar, i32>, repo: &mut dyn ModelRepository<Scalar, i32>,
+    decision: AggregateResult<Scalar>, ct: &Cancellation)
+{
+    let _unused = Queue::execute(queue, repo, [1; 16], Version::Latest, ct, |_| decision).unwrap();
+}
+
+pub fn lost_success(queue: &Queue<Scalar, i32>, decision: AggregateResult<Scalar>, ct: &Cancellation) -> bool {
+    match queue.submit(decision, ct) { Ok(_) => true, Err(_) => false }
+}
+
+pub async fn lost_future(pending: Completion<Scalar, i32>) {
+    let _ = pending.receive();
+}
+
+pub async fn lost_async_reply(pending: Completion<Scalar, i32>) {
+    let _ = pending.receive().await;
+}
+
+pub fn lost_sync_reply(pending: Completion<Scalar, i32>) {
+    let _ = Completion::wait(pending);
+}

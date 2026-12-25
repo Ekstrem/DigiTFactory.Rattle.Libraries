@@ -1,0 +1,14 @@
+use dtf_eventbus::{CommandQueue, DeliveryError, Receipt};
+use dtf_seedworks::{AggregateResult, Cancellation};
+use dtf_serialization::Scalar;
+
+pub async fn blocking_local_queue(decision: AggregateResult<Scalar>, ct: &Cancellation)
+    -> Result<Receipt<Scalar>, DeliveryError<i32>>
+{
+    let queue = CommandQueue::<Scalar, i32>::start(1, |_| Err(1), |_| Err(2), |_, _| {}).unwrap();
+    queue.submit(decision, ct)?.wait()
+}
+
+pub async fn blocking_shutdown(queue: CommandQueue<Scalar, i32>) {
+    queue.shutdown();
+}

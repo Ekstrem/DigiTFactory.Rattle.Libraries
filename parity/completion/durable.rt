@@ -1,0 +1,23 @@
+use dtf_seedworks::{EventBusProducer, DomainEvent, EventWriter as Writer};
+use dtf_serialization::Scalar;
+
+pub fn lost_publish(bus: &mut dyn EventBusProducer<Scalar, i32>, event: &DomainEvent<Scalar>) -> Result<(), i32> {
+    let _ = bus.publish_durable(event);
+    Ok(())
+}
+
+pub fn lost_save<W: Writer<Scalar, i32>>(store: &mut W, event: &DomainEvent<Scalar>) -> Result<(), i32> {
+    let result = store.save(event);
+    let _ = result;
+    Ok(())
+}
+
+pub fn lost_qualified_save(store: &mut dyn Writer<Scalar, i32>, event: &DomainEvent<Scalar>) -> Result<(), i32> {
+    let _ = Writer::save(store, event);
+    Ok(())
+}
+
+pub fn lost_detached_save<W: Writer<Scalar, i32> + Send + 'static>(mut store: W, event: DomainEvent<Scalar>) -> Result<(), i32> {
+    let _ = std::thread::spawn(move || store.save(&event));
+    Ok(())
+}

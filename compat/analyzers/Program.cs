@@ -16,6 +16,12 @@ if (args.Length == 2 && args[1] == "--resilience")
     await ResilienceControls.Verify(AssemblyLoadContext.Default.LoadFromAssemblyPath(file));
     return;
 }
+if (args.Length == 2 && args[1] == "--completion")
+{
+    var file = Path.Combine(Path.GetFullPath(args[0]), "DigiTFactory.Libraries.Analyzers.DomainServices.dll");
+    await CompletionControls.Verify(AssemblyLoadContext.Default.LoadFromAssemblyPath(file));
+    return;
+}
 var directory = Path.GetFullPath(args.Single());
 var rows = new List<object>();
 // DiagnosticHelpLinkTests uses the first seven assemblies. Inspect Api and Master too.

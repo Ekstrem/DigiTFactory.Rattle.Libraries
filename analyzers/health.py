@@ -14,8 +14,6 @@ from .testing import _sources
 
 
 def evidence(source):
-    if generated(source):
-        return
     types = FileTypes(source)
     for call in source.calls:
         fun = bare(field(call, 'function'))

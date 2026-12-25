@@ -1,0 +1,14 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# Compile the clients; never execute the deliberate acknowledgement failures.
+rattle_library(
+    name = "completion_clients",
+    root = "lib.rt",
+    srcs = glob(["*.rt"]),
+    deps = [
+        "@rattle//library/std", "//seedworks:dtf_seedworks", "//serialization:dtf_serialization",
+        "//eventbus:dtf_eventbus",
+    ],
+    testonly = True,
+    tags = ["manual"],
+)

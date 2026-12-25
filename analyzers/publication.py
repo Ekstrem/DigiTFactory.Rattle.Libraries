@@ -77,11 +77,7 @@ def _origin(source, node, depth=0):
     if node is None or depth >= 32:
         return None  # Only short local chains, not arbitrary data flow.
     if node.type == 'identifier':
-        decl = binding(node)
-        # A typed closure parameter is a source in its own right; otherwise respect
-        # pattern shadowing (including `if let Some(e)` over an earlier `let e`).
-        if decl is None or decl.parent.type != 'closure_parameters':
-            decl = local(node)
+        decl = local(node)
         if decl is None:
             return None
         nominal = _nominal(source, field(decl, 'type'))
@@ -141,23 +137,24 @@ def _origin(source, node, depth=0):
     return None
 
 
+def producer_method(source, call):
+    fun = bare(field(call, 'function'))
+    method = text(field(fun, 'field') or field(fun, 'name')).removeprefix('r#')
+    if method not in PUBLISH:
+        return None
+    args = children(field(call, 'arguments'))
+    if fun.type == 'field_expression' and len(args) == 1 and _origin(source, field(fun, 'value')) in BUSES:
+        return method
+    if fun.type == 'scoped_identifier' and len(args) == 2 and _nominal(source, field(fun, 'path')) in BUSES:
+        return method  # UFCS passes the receiver first.
+    return None
+
+
 def diagnostics(source: Source):
     for call in source.calls:
-        fun = bare(field(call, 'function'))
-        if fun.type == 'field_expression':
-            method = text(field(fun, 'field')).removeprefix('r#')
-            if method not in PUBLISH or _origin(source, field(fun, 'value')) not in BUSES:
-                continue
-            arity = 1
-        elif fun.type == 'scoped_identifier':
-            method = path(field(fun, 'name'))
-            if method not in PUBLISH or _nominal(source, field(fun, 'path')) not in BUSES:
-                continue
-            arity = 2  # UFCS passes the receiver first.
-        else:
-            continue
+        method = producer_method(source, call)
         args = children(field(call, 'arguments'))
-        if len(args) != arity or _origin(source, args[-1]) != 'forced':
+        if not method or _origin(source, args[-1]) != 'forced':
             continue
         owner = next((p for p in parents(call) if p.type == 'function_item'), None)
         yield diagnostic('QG112', 'Do not force AggregateResult::event() for publication; '

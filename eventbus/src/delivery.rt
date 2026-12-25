@@ -37,7 +37,7 @@ type WakeSlot = Arc<Mutex<Option<Waker>>>;
 
 // One sender. Even a discarded job must disconnect the channel *before* waking
 // its receiver. Neither wake nor destruction of a previous task runs under lock.
-struct Responder<V, E> {
+pub(crate) struct Responder<V, E> {
     sender: Option<Sender<Reply<V, E>>>,
     slot: WakeSlot,
 }
@@ -60,6 +60,13 @@ impl<V, E> Drop for Responder<V, E> {
 pub struct Completion<V, E> {
     pub(crate) reply: Receiver<Reply<V, E>>,
     slot: WakeSlot,
+}
+
+pub(crate) fn completion_pair<V, E>() -> (Responder<V, E>, Completion<V, E>) {
+    let (tx, reply) = mpsc::channel();
+    let slot = Arc::new(Mutex::new(None));
+    let responder = Responder { sender: Some(tx), slot: slot.clone() };
+    (responder, Completion { reply, slot })
 }
 
 impl<V, E> Completion<V, E> {
@@ -170,9 +177,7 @@ impl<V: ValueObject + Send + 'static, E: Send + 'static> CommandQueue<V, E> {
         if result.candidate().key().id != result.before().key().id {
             return Err(DeliveryError::WrongBase);
         }
-        let (tx, reply) = mpsc::channel();
-        let slot = Arc::new(Mutex::new(None));
-        let responder = Responder { sender: Some(tx), slot: slot.clone() };
+        let (responder, completion) = completion_pair();
         if result.event().is_none() {
             responder.send(Ok(Receipt { result, projection: Projection::NotPublished }));
         } else {
@@ -183,13 +188,15 @@ impl<V: ValueObject + Send + 'static, E: Send + 'static> CommandQueue<V, E> {
                 Err(TrySendError::Disconnected(_)) => return Err(DeliveryError::Closed),
             }
         }
-        Ok(Completion { reply, slot })
+        Ok(completion)
     }
 
     /// Stop admission, finish writes, then drain the accepted projection jobs.
     pub fn shutdown(self) {
         drop(self.requests);
-        self.writer.join().unwrap();
-        self.projector.join().unwrap();
+        let writer = self.writer.join();
+        let projector = self.projector.join();
+        writer.unwrap();
+        projector.unwrap();
     }
 }

@@ -91,37 +91,72 @@ fn accepted(version: i64) -> AggregateResult<Field> {
 }
 
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll, Wake, Waker};
+use std::time::Duration;
 
-struct Signal(Mutex<u32>);
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+struct Signal(mpsc::Sender<()>);
 
 impl Wake for Signal {
-    fn wake(self: Arc<Self>) { *self.0.lock().unwrap() += 1; }
+    fn wake(self: Arc<Self>) { self.0.send(()).unwrap(); }
+}
+
+fn wake_channel() -> (Arc<Signal>, mpsc::Receiver<()>) {
+    let (tx, rx) = mpsc::channel();
+    (Arc::new(Signal(tx)), rx)
 }
 
 #[test]
 fn asynchronous_completion_wakes_only_the_latest_waiter_after_save() {
     let (release, gate) = mpsc::channel();
+    let (projecting, observed) = mpsc::channel();
+    let (resume, blocked) = mpsc::channel();
     let queue = CommandQueue::<Field, i32>::start(1,
-        move |_| { gate.recv().unwrap(); Ok(()) }, |_| Ok(()), |_, _| panic!("projection")).unwrap();
+        move |_| { gate.recv_timeout(TIMEOUT).unwrap(); Ok(()) },
+        move |event| {
+            projecting.send(event.command().version).unwrap();
+            blocked.recv_timeout(TIMEOUT).unwrap();
+            Ok(())
+        },
+        |_, _| panic!("projection"),
+    ).unwrap();
     let ct = Cancellation::new();
     let mut pending = Box::pin(queue.submit(accepted(42), &ct).unwrap().receive());
-    let first = Arc::new(Signal(Mutex::new(0)));
-    let last = Arc::new(Signal(Mutex::new(0)));
-    let w1 = Waker::from(first.clone());
-    let w2 = Waker::from(last.clone());
+    let (first, stale) = wake_channel();
+    let (last, woken) = wake_channel();
+    let w1 = Waker::from(first);
+    let w2 = Waker::from(last);
     let mut cx = TaskContext::from_waker(&w2);
     assert!(pending.as_mut().poll(&mut TaskContext::from_waker(&w1)).is_pending());
     assert!(pending.as_mut().poll(&mut cx).is_pending());
-    assert_eq!(*last.0.lock().unwrap(), 0);
+    assert_eq!(woken.try_recv(), Err(TryRecvError::Empty));
     release.send(()).unwrap();
-    queue.shutdown();
-    assert_eq!(*first.0.lock().unwrap(), 0);
-    assert_eq!(*last.0.lock().unwrap(), 1);
+    assert_eq!(observed.recv_timeout(TIMEOUT).unwrap(), 42);
+    woken.recv_timeout(TIMEOUT).unwrap();
     let Poll::Ready(Ok(receipt)) = pending.as_mut().poll(&mut cx) else { panic!("missing reply") };
     assert_eq!(receipt.projection, Projection::Queued);
     assert_eq!(receipt.result.event().unwrap().command().version, 42);
+    resume.send(()).unwrap();
+    queue.shutdown();
+    assert_eq!(stale.try_recv(), Err(TryRecvError::Empty));
+    assert_eq!(woken.try_recv(), Err(TryRecvError::Empty));
+}
+
+#[test]
+fn asynchronous_completion_wakes_with_unknown_when_responder_drops() {
+    let (responder, completion) = crate::delivery::completion_pair::<Field, i32>();
+    let mut pending = Box::pin(completion.receive());
+    let (signal, woken) = wake_channel();
+    let wake = Waker::from(signal);
+    let mut cx = TaskContext::from_waker(&wake);
+    assert!(pending.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(woken.try_recv(), Err(TryRecvError::Empty));
+    drop(responder);
+    woken.recv_timeout(TIMEOUT).unwrap();
+    assert!(matches!(pending.as_mut().poll(&mut cx), Poll::Ready(Err(DeliveryError::Unknown))));
+    assert_eq!(woken.try_recv(), Err(TryRecvError::Empty));
 }
 
 #[test]
@@ -129,26 +164,29 @@ fn asynchronous_completion_handles_early_failure_and_drop_without_cancelling_wri
     let (release, gate) = mpsc::channel();
     let (sent, writes) = mpsc::channel();
     let queue = CommandQueue::<Field, i32>::start(2, move |event| {
-        gate.recv().unwrap();
+        gate.recv_timeout(TIMEOUT).unwrap();
         sent.send(event.command().version).unwrap();
         Err(7)
     }, |_| panic!("durable failure projected"), |_, _| panic!("projection")).unwrap();
-    let signal = Arc::new(Signal(Mutex::new(0)));
+    let (signal, woken) = wake_channel();
     let wake = Waker::from(signal.clone());
     let mut cx = TaskContext::from_waker(&wake);
+    let baseline = Arc::strong_count(&signal);
     let ct = Cancellation::new();
     let mut abandoned = Box::pin(queue.submit(accepted(42), &ct).unwrap().receive());
     assert!(abandoned.as_mut().poll(&mut cx).is_pending());
+    assert!(Arc::strong_count(&signal) > baseline);
     drop(abandoned);
+    assert_eq!(Arc::strong_count(&signal), baseline);
     let later = queue.submit(accepted(93), &ct).unwrap();
     release.send(()).unwrap();
     release.send(()).unwrap();
     queue.shutdown();
-    assert_eq!(writes.recv().unwrap(), 42);
-    assert_eq!(writes.recv().unwrap(), 93);
+    assert_eq!(writes.recv_timeout(TIMEOUT).unwrap(), 42);
+    assert_eq!(writes.recv_timeout(TIMEOUT).unwrap(), 93);
     let mut ready = Box::pin(later.receive());
     assert!(matches!(ready.as_mut().poll(&mut cx), Poll::Ready(Err(DeliveryError::Durable(7)))));
-    assert_eq!(*signal.0.lock().unwrap(), 0);
+    assert_eq!(woken.try_recv(), Err(TryRecvError::Empty));
 }
 
 #[test]
@@ -160,25 +198,25 @@ fn completion_waits_for_durable_but_not_for_projection() {
     let queue = CommandQueue::<Field, i32>::start(1,
         move |event| {
             saving.send(event.command().version).unwrap();
-            gate.recv().unwrap();
+            gate.recv_timeout(TIMEOUT).unwrap();
             Ok(())
         },
         move |event| {
             projecting.send(event.command().version).unwrap();
-            blocked.recv().unwrap();
+            blocked.recv_timeout(TIMEOUT).unwrap();
             Ok(())
         },
         |_, _| panic!("unexpected projection failure"),
     ).unwrap();
     let ct = Cancellation::new();
     let pending = queue.submit(accepted(42), &ct).unwrap();
-    assert_eq!(started.recv().unwrap(), 42);
+    assert_eq!(started.recv_timeout(TIMEOUT).unwrap(), 42);
     assert!(matches!(pending.reply.try_recv(), Err(TryRecvError::Empty)));
     assert!(matches!(observed.try_recv(), Err(TryRecvError::Empty)));
     // The writer is already inside save. A late cancellation must not mask a commit.
     ct.cancel();
     release.send(()).unwrap();
-    assert_eq!(observed.recv().unwrap(), 42);
+    assert_eq!(observed.recv_timeout(TIMEOUT).unwrap(), 42);
     let receipt = pending.wait().unwrap();
     assert_eq!(receipt.projection, Projection::Queued);
     assert_eq!(receipt.result.event().unwrap().command().version, 42);
@@ -194,7 +232,7 @@ fn queued_cancellation_and_busy_admission_never_reach_the_writer() {
         move |event| {
             assert_eq!(event.command().version, 42);
             saving.send(()).unwrap();
-            gate.recv().unwrap();
+            gate.recv_timeout(TIMEOUT).unwrap();
             Ok(())
         },
         |event| { assert_eq!(event.command().version, 42); Ok(()) },
@@ -202,7 +240,7 @@ fn queued_cancellation_and_busy_admission_never_reach_the_writer() {
     ).unwrap();
     let ct = Cancellation::new();
     let first = queue.submit(accepted(42), &ct).unwrap();
-    started.recv().unwrap();
+    started.recv_timeout(TIMEOUT).unwrap();
     let cancelled = Cancellation::new();
     let second = queue.submit(accepted(43), &cancelled).unwrap();
     assert!(matches!(queue.submit(accepted(44), &ct), Err(DeliveryError::Busy)));
@@ -223,14 +261,14 @@ fn projection_backlog_does_not_turn_a_commit_into_a_rejection() {
         move |event| { saved.send(event.command().version).unwrap(); Ok(()) },
         move |event| {
             projecting.send(event.command().version).unwrap();
-            if event.command().version == 42 { blocked.recv().unwrap(); }
+            if event.command().version == 42 { blocked.recv_timeout(TIMEOUT).unwrap(); }
             Ok(())
         },
         |_, _| panic!("unexpected projection failure"),
     ).unwrap();
     let ct = Cancellation::new();
     let first = queue.submit(accepted(42), &ct).unwrap();
-    assert_eq!(observed.recv().unwrap(), 42);
+    assert_eq!(observed.recv_timeout(TIMEOUT).unwrap(), 42);
     assert_eq!(first.wait().unwrap().projection, Projection::Queued);
     let second = queue.submit(accepted(43), &ct).unwrap();
     assert_eq!(second.wait().unwrap().projection, Projection::Queued);

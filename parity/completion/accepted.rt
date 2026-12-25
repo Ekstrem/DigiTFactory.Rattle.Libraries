@@ -1,0 +1,43 @@
+use dtf_eventbus::{CommandQueue, Completion, DeliveryError, Receipt};
+use dtf_seedworks::{AggregateResult, Cancellation, DomainEvent, EventBusProducer, EventWriter};
+use dtf_serialization::Scalar;
+
+pub fn forward_completion(queue: &CommandQueue<Scalar, i32>, decision: AggregateResult<Scalar>, ct: &Cancellation)
+    -> Result<Completion<Scalar, i32>, DeliveryError<i32>>
+{
+    queue.submit(decision, ct)
+}
+
+pub async fn await_delivery(queue: &CommandQueue<Scalar, i32>, decision: AggregateResult<Scalar>, ct: &Cancellation)
+    -> Result<Receipt<Scalar>, DeliveryError<i32>>
+{
+    let pending = queue.submit(decision, ct)?;
+    pending.receive().await
+}
+
+pub fn forward_sync_reply(pending: Completion<Scalar, i32>) -> Result<Receipt<Scalar>, DeliveryError<i32>> {
+    let answer = pending.wait();
+    answer
+}
+
+pub fn forward_durable(bus: &mut dyn EventBusProducer<Scalar, i32>, event: &DomainEvent<Scalar>) -> Result<Vec<i32>, i32> {
+    bus.publish_durable(event)
+}
+
+pub fn propagate_save(store: &mut dyn EventWriter<Scalar, i32>, event: &DomainEvent<Scalar>) -> Result<(), i32> {
+    store.save(event)?;
+    Ok(())
+}
+
+pub fn forward_save<W: EventWriter<Scalar, i32>>(store: &mut W, event: &DomainEvent<Scalar>) -> Result<(), i32> {
+    EventWriter::save(store, event)
+}
+
+pub fn sync_shutdown(queue: CommandQueue<Scalar, i32>) {
+    queue.shutdown();
+}
+
+pub fn forward_joined_save<W: EventWriter<Scalar, i32> + Send + 'static>(mut store: W, event: DomainEvent<Scalar>) -> Result<(), i32> {
+    let worker = std::thread::spawn(move || store.save(&event));
+    worker.join().unwrap()
+}
