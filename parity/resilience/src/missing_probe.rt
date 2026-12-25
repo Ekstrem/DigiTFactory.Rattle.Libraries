@@ -1,0 +1,8 @@
+use dtf_crosscutting::{health::HealthChecks, http::Response, routing::Routes};
+use dtf_seedworks::Cancellation;
+
+pub fn res_no_probe(method: &str, path: &str, ct: &Cancellation) -> Option<Response> {
+    let _routes = Routes::new();
+    let mut health = HealthChecks::<()>::new();
+    health.map_health_checks(method, path, ct)
+}

@@ -4,6 +4,9 @@
 #include <libpq-fe.h>
 #else
 #include <postgresql/libpq-fe.h>
+#include <errno.h>
+#include <stdlib.h>
+#include <sys/stat.h>
 #endif
 #include <stdint.h>
 #include <string.h>
@@ -27,6 +30,47 @@ PGconn *dtf_pg_open(const uint8_t *config, size_t size) {
         return NULL;
     }
     return db;
+}
+
+#ifndef _WIN32
+static int socket_missing(const uint8_t *path) {
+    struct stat info;
+    return stat((const char *)path, &info) == -1 && errno == ENOENT;
+}
+#endif
+
+// One libpq open, never a probe followed by a second open. The policy supplies a
+// canonical single-host DSN and its corresponding Unix-domain socket pathname.
+PGconn *dtf_pg_open_socket(const uint8_t *config, size_t size, const uint8_t *path, size_t path_len,
+                           uint8_t *missing, size_t out_len) {
+    if (out_len != 1) return NULL;
+    missing[0] = 0;
+    if (size <= 1 || !terminated(config, size) || path_len <= 1 || !terminated(path, path_len)) return NULL;
+#ifdef _WIN32
+    return NULL;
+#else
+    // Neither a service file nor a numeric address may redirect a socket open.
+    if (!PQisthreadsafe() || getenv("PGSERVICE") || getenv("PGHOSTADDR")) return NULL;
+    if (socket_missing(path)) {
+        // Start a real connection, but never proceed to the authentication exchange
+        // in this branch. Fail closed if the socket appeared in the meantime.
+        PGconn *db = PQconnectStart((const char *)config);
+        if (!db) return NULL;
+        if (PQstatus(db) == CONNECTION_BAD && socket_missing(path)) missing[0] = 1;
+        PQfinish(db);
+        return NULL;
+    }
+    PGconn *db = PQconnectdb((const char *)config);
+    if (!db) return NULL;
+    PQsetNoticeProcessor(db, discard_notice, NULL);
+    // Request UTF8 in startup parameters, not with a replayable SET statement.
+    const char *encoding = PQparameterStatus(db, "client_encoding");
+    if (PQstatus(db) != CONNECTION_OK || !encoding || strcmp(encoding, "UTF8") != 0) {
+        PQfinish(db);
+        return NULL;
+    }
+    return db;
+#endif
 }
 
 void dtf_pg_close(PGconn *db) { PQfinish(db); }

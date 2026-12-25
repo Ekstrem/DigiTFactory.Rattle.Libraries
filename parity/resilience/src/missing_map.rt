@@ -1,0 +1,9 @@
+use dtf_crosscutting::{health::HealthChecks, routing::{Role, Routes}};
+use dtf_seedworks::Cancellation;
+
+pub fn res_no_map(probe: &mut dyn FnMut(&Cancellation) -> Result<bool, ()>) -> Routes<'static> {
+    let routes = Routes::for_role(Role::All);
+    let mut health = HealthChecks::new();
+    health.add_dependency("journal", &[], probe).unwrap();
+    routes
+}

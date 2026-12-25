@@ -90,6 +90,67 @@ fn accepted(version: i64) -> AggregateResult<Field> {
     commit(&old, &next, Rules::skip(), Rules::skip())
 }
 
+use std::future::Future;
+use std::sync::{Arc, Mutex};
+use std::task::{Context as TaskContext, Poll, Wake, Waker};
+
+struct Signal(Mutex<u32>);
+
+impl Wake for Signal {
+    fn wake(self: Arc<Self>) { *self.0.lock().unwrap() += 1; }
+}
+
+#[test]
+fn asynchronous_completion_wakes_only_the_latest_waiter_after_save() {
+    let (release, gate) = mpsc::channel();
+    let queue = CommandQueue::<Field, i32>::start(1,
+        move |_| { gate.recv().unwrap(); Ok(()) }, |_| Ok(()), |_, _| panic!("projection")).unwrap();
+    let ct = Cancellation::new();
+    let mut pending = Box::pin(queue.submit(accepted(42), &ct).unwrap().receive());
+    let first = Arc::new(Signal(Mutex::new(0)));
+    let last = Arc::new(Signal(Mutex::new(0)));
+    let w1 = Waker::from(first.clone());
+    let w2 = Waker::from(last.clone());
+    let mut cx = TaskContext::from_waker(&w2);
+    assert!(pending.as_mut().poll(&mut TaskContext::from_waker(&w1)).is_pending());
+    assert!(pending.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(*last.0.lock().unwrap(), 0);
+    release.send(()).unwrap();
+    queue.shutdown();
+    assert_eq!(*first.0.lock().unwrap(), 0);
+    assert_eq!(*last.0.lock().unwrap(), 1);
+    let Poll::Ready(Ok(receipt)) = pending.as_mut().poll(&mut cx) else { panic!("missing reply") };
+    assert_eq!(receipt.projection, Projection::Queued);
+    assert_eq!(receipt.result.event().unwrap().command().version, 42);
+}
+
+#[test]
+fn asynchronous_completion_handles_early_failure_and_drop_without_cancelling_write() {
+    let (release, gate) = mpsc::channel();
+    let (sent, writes) = mpsc::channel();
+    let queue = CommandQueue::<Field, i32>::start(2, move |event| {
+        gate.recv().unwrap();
+        sent.send(event.command().version).unwrap();
+        Err(7)
+    }, |_| panic!("durable failure projected"), |_, _| panic!("projection")).unwrap();
+    let signal = Arc::new(Signal(Mutex::new(0)));
+    let wake = Waker::from(signal.clone());
+    let mut cx = TaskContext::from_waker(&wake);
+    let ct = Cancellation::new();
+    let mut abandoned = Box::pin(queue.submit(accepted(42), &ct).unwrap().receive());
+    assert!(abandoned.as_mut().poll(&mut cx).is_pending());
+    drop(abandoned);
+    let later = queue.submit(accepted(93), &ct).unwrap();
+    release.send(()).unwrap();
+    release.send(()).unwrap();
+    queue.shutdown();
+    assert_eq!(writes.recv().unwrap(), 42);
+    assert_eq!(writes.recv().unwrap(), 93);
+    let mut ready = Box::pin(later.receive());
+    assert!(matches!(ready.as_mut().poll(&mut cx), Poll::Ready(Err(DeliveryError::Durable(7)))));
+    assert_eq!(*signal.0.lock().unwrap(), 0);
+}
+
 #[test]
 fn completion_waits_for_durable_but_not_for_projection() {
     let (saving, started) = mpsc::channel();

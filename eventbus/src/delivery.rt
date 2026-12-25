@@ -1,7 +1,9 @@
 //! One ordered writer and one independent projection worker per queue.
 use dtf_seedworks::{AggregateResult, Cancellation, DomainEvent, Guid, Model, ModelRepository,
     StoreError, ValueObject, Version, load};
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError, TrySendError};
+use std::sync::{Arc, Mutex};
+use std::task::{Poll, Waker};
 use std::thread::{self, JoinHandle};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,25 +33,73 @@ pub struct Receipt<V> {
 }
 
 type Reply<V, E> = Result<Receipt<V>, DeliveryError<E>>;
+type WakeSlot = Arc<Mutex<Option<Waker>>>;
+
+// One sender. Even a discarded job must disconnect the channel *before* waking
+// its receiver. Neither wake nor destruction of a previous task runs under lock.
+struct Responder<V, E> {
+    sender: Option<Sender<Reply<V, E>>>,
+    slot: WakeSlot,
+}
+
+impl<V, E> Responder<V, E> {
+    fn send(mut self, answer: Reply<V, E>) {
+        let _ = self.sender.take().unwrap().send(answer);
+    }
+}
+
+impl<V, E> Drop for Responder<V, E> {
+    fn drop(&mut self) {
+        drop(self.sender.take());
+        let wake = self.slot.lock().unwrap().take();
+        if let Some(task) = wake { task.wake(); }
+    }
+}
 
 /// Waiting consumes the handle. Dropping it does not cancel an admitted command.
 pub struct Completion<V, E> {
     pub(crate) reply: Receiver<Reply<V, E>>,
+    slot: WakeSlot,
 }
 
 impl<V, E> Completion<V, E> {
+    /// Blocks the caller. Use only on a synchronous boundary, after releasing any locks.
     pub fn wait(self) -> Reply<V, E> {
         match self.reply.recv() {
             Ok(reply) => reply,
             Err(_) => Err(DeliveryError::Unknown),
         }
     }
+
+    /// One-shot, executor-neutral alternative to wait. Never blocks on the writer.
+    /// The executor's waker must be safe to signal from the writer thread.
+    pub async fn receive(self) -> Reply<V, E> {
+        std::future::poll_fn(move |cx| {
+            let wake = cx.waker().clone();
+            // Register before checking. A concurrent send either sees the waker
+            // or is already visible to try_recv; no spin or wakeup gap.
+            let old = self.slot.lock().unwrap().replace(wake);
+            drop(old);
+            match self.reply.try_recv() {
+                Ok(answer) => Poll::Ready(answer),
+                Err(TryRecvError::Disconnected) => Poll::Ready(Err(DeliveryError::Unknown)),
+                Err(TryRecvError::Empty) => Poll::Pending,
+            }
+        }).await
+    }
+}
+
+impl<V, E> Drop for Completion<V, E> {
+    fn drop(&mut self) {
+        let stale = self.slot.lock().unwrap().take();
+        drop(stale);
+    }
 }
 
 struct Work<V, E> {
     result: AggregateResult<V>,
     ct: Cancellation,
-    reply: Sender<Reply<V, E>>,
+    reply: Responder<V, E>,
 }
 
 pub struct CommandQueue<V, E> {
@@ -95,7 +145,7 @@ impl<V: ValueObject + Send + 'static, E: Send + 'static> CommandQueue<V, E> {
                     Ok(projection) => Ok(Receipt { result: job.result, projection }),
                     Err(error) => Err(error),
                 };
-                let _ = job.reply.send(answer);
+                job.reply.send(answer);
             }
         });
         Some(Self { requests, writer, projector })
@@ -121,17 +171,19 @@ impl<V: ValueObject + Send + 'static, E: Send + 'static> CommandQueue<V, E> {
             return Err(DeliveryError::WrongBase);
         }
         let (tx, reply) = mpsc::channel();
+        let slot = Arc::new(Mutex::new(None));
+        let responder = Responder { sender: Some(tx), slot: slot.clone() };
         if result.event().is_none() {
-            let _ = tx.send(Ok(Receipt { result, projection: Projection::NotPublished }));
+            responder.send(Ok(Receipt { result, projection: Projection::NotPublished }));
         } else {
-            let work = Work { result, ct: ct.clone(), reply: tx };
+            let work = Work { result, ct: ct.clone(), reply: responder };
             match self.requests.try_send(work) {
                 Ok(()) => (),
                 Err(TrySendError::Full(_)) => return Err(DeliveryError::Busy),
                 Err(TrySendError::Disconnected(_)) => return Err(DeliveryError::Closed),
             }
         }
-        Ok(Completion { reply })
+        Ok(Completion { reply, slot })
     }
 
     /// Stop admission, finish writes, then drain the accepted projection jobs.

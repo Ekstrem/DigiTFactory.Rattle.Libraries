@@ -1,0 +1,5 @@
+use dtf_crosscutting::routing::Routes;
+
+pub fn res_no_health() -> Routes<'static> {
+    Routes::new()
+}

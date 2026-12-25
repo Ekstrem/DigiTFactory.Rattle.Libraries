@@ -156,8 +156,9 @@ fn http_record_and_find_enforce_grants_and_preserve_read_only_state() {
     let mut stamp = 41u8;
     {
         let mut clock = || { stamp += 1; ([stamp; 16], stamp as i64) };
+        let mut probe = |_: &Cancellation| panic!("a business request must not execute a readiness probe");
         let api = Api::new(&queue, &*store, &*view, authenticate, &mut clock,
-            |error| *error == FixtureError::VersionConflict).unwrap();
+            |error| *error == FixtureError::VersionConflict, &mut probe).unwrap();
         let mut client = WebApplicationFactory::new(Host(api));
         reject_bad_requests(&mut client);
         assert_eq!(store.lock().unwrap().len(), 0);
@@ -190,4 +191,34 @@ fn http_record_and_find_enforce_grants_and_preserve_read_only_state() {
     assert_eq!(store.lock().unwrap().len(), 1);
     assert!(matches!(applied.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
     assert_eq!(view.lock().unwrap().rows().get(&id), Some(&(42, 17)));
+}
+
+#[test]
+fn http_health_observes_failure_and_recovery_without_command_access() {
+    let store = Mutex::new(Journal::<Field>::new());
+    let view = Mutex::new(amounts());
+    let queue = CommandQueue::<Field, FixtureError>::start(1,
+        |_| panic!("write"), |_| panic!("project"), |_, _| panic!("report")).unwrap();
+    let mut calls = 0;
+    {
+        let mut stamp = || panic!("metadata");
+        let mut probe = |_: &Cancellation| {
+            calls += 1;
+            match calls { 1 => Err(()), 2 => Ok(false), _ => Ok(true) }
+        };
+        let api = Api::new(&queue, &store, &view, authenticate, &mut stamp, |_| false, &mut probe).unwrap();
+        let mut client = WebApplicationFactory::new(Host(api));
+        expect_failure(&mut client, "POST", "/hc", Some(WRITE), NEW, 405);
+        expect_failure(&mut client, "GET", "/HC", None, &[], 404);
+        for expected in [503u16, 503, 200] {
+            let reply = client.request("GET", "/hc", None, &[]).unwrap();
+            assert_eq!(reply.status, expected);
+            assert!(reply.body.is_empty());
+        }
+        expect_failure(&mut client, "POST", RECORD, None, NEW, 401);
+    }
+    queue.shutdown();
+    assert_eq!(calls, 3);
+    assert_eq!(store.lock().unwrap().len(), 0);
+    assert!(view.lock().unwrap().rows().is_empty());
 }

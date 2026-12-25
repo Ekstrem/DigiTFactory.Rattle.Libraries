@@ -1,0 +1,28 @@
+use dtf_postgres::Client as Pg;
+use dtf_eventbus::{CommandQueue, Completion as Done, DeliveryError, Receipt};
+use dtf_seedworks::{AggregateResult, Cancellation, ValueObject};
+
+pub fn res_raw_pg(dsn: &str) -> Result<Pg, dtf_postgres::Error> {
+    Pg::connect(dsn)
+}
+
+pub fn res_pg_pointer(dsn: &str) -> Result<Pg, dtf_postgres::Error> {
+    let open = dtf_postgres::Client::connect;
+    open(dsn)
+}
+
+pub async fn res_wait_in_async<V>(reply: Done<V, ()>) -> Result<Receipt<V>, DeliveryError<()>> {
+    let pending = reply;
+    pending.wait()
+}
+
+pub async fn res_wait_qualified<V>(reply: Done<V, ()>) -> Result<Receipt<V>, DeliveryError<()>> {
+    Done::wait(reply)
+}
+
+pub async fn res_wait_after_submit<V: ValueObject + Send + 'static>(queue: &CommandQueue<V, ()>,
+    result: AggregateResult<V>, ct: &Cancellation) -> Result<Receipt<V>, DeliveryError<()>>
+{
+    let pending = queue.submit(result, ct)?;
+    pending.wait()
+}

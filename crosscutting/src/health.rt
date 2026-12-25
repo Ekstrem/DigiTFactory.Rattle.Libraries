@@ -1,5 +1,6 @@
-//! Named dependency probes, not an HTTP endpoint. Probes run sequentially and
+//! Named dependency probes and an optional HTTP readiness handler. Probes run sequentially and
 //! observe the caller's cancellation token. Return Err(E) for a failed probe.
+use crate::http::Response;
 use dtf_seedworks::Cancellation;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,6 +59,20 @@ impl<'a, E> HealthChecks<'a, E> {
     /// An empty selection produces an empty healthy report unless cancelled.
     pub fn run_tag(&mut self, tag: &str, ct: &Cancellation) -> Report<E> {
         self.collect(Some(tag), ct)
+    }
+
+    /// Handle the exact GET /hc route or defer to the application. No dependency
+    /// names, error messages or payloads are exposed. A missing probe is not success.
+    pub fn map_health_checks(&mut self, method: &str, path: &str, ct: &Cancellation) -> Option<Response> {
+        if path != "/hc" { return None; }
+        let status = if method != "GET" {
+            405
+        } else if self.checks.is_empty() || self.run(ct).status != HealthStatus::Healthy {
+            503
+        } else {
+            200
+        };
+        Some(Response { status, body: Vec::new() })
     }
 
     fn collect(&mut self, tag: Option<&str>, ct: &Cancellation) -> Report<E> {

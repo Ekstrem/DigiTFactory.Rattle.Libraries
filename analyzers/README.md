@@ -21,6 +21,7 @@ python -m analyzers parity/identity/BC-Journal/src
 python -m analyzers.testing --require-owner --json parity/identity/BC-Journal/src/Journal.IntegrationTests
 python -m analyzers.coverage parity/identity/BC-Journal/src/Journal.Domain.Tests --domain-crate journal_domain --json
 python -m analyzers --suite resilience parity/resilience/src/accepted.rt
+python -m analyzers.health --require-app parity/identity/BC-Journal/src/Journal.Api
 python -m analyzers --suite naming parity/naming/lib.rt
 python -m unittest -v analyzers.test_domain analyzers.test_crosscutting analyzers.test_materialization analyzers.test_identity analyzers.test_structure analyzers.test_testing analyzers.test_suites analyzers.test_construction analyzers.test_publication analyzers.test_catalog analyzers.test_dependencies analyzers.test_naming analyzers.test_coverage analyzers.test_resilience
 ```
@@ -102,11 +103,17 @@ python -m analyzers.coverage "$service/src/Journal.Domain.Tests" --domain-crate 
 
 ## Устойчивость (`--suite resilience`)
 
-Проверки относятся к **клиенту** [типизированной библиотеки](../crosscutting/src/http.rt). В [десяти компилируемых примерах](../parity/resilience/src) [тест](test_resilience.py) требует двух ошибок QG609, двух предупреждений QG611 и одного QG613. Сгенерированные файлы пропускаются. Нет полного вывода типов, анализа чужих фабрик и межфайловых вызовов.
+Проверки относятся к **клиенту** платформы. [22 компилируемых примера](../parity/resilience/src) включают четыре независимых примера компоновки HTTP-приложения. [Тесты](test_resilience.py) требуют две ошибки QG609, две QG610, три QG612, по два предупреждения QG611 и одному QG613 на весь набор и три отдельных предупреждения QG614. Сгенерированные файлы пропускаются. Нет полного вывода типов, анализа чужих фабрик и межфайловых вызовов.
 
 * **QG-609** — прямой вызов `Transport::send` в обход `http::resilient`/`http::with_clock`, включая UFCS и известные ограничения generic. Делегация из самого `impl Transport` в `send` допустима. Одного имени `send` недостаточно.
+* **QG-610** — прямой `dtf_postgres::Client::connect` либо его локальный псевдоним в обход [ConnectPolicy](../postgres/src/connect.rt). Политика повторяет только открытие отсутствующего Unix-сокета. Не оборачивай произвольный SQL или транзакцию в retry. Для другой среды явно согласуй стратегию на границе подключения.
 * **QG-611** — при вызове `Pipeline::once` или `replayable` нет заведомо действующей политики: обнаружена свежая цепочка без таймаута и breaker, у `replayable` также нет retry или последний retry равен нулю. `once` не делает повтор даже при настроенном retry. Не включай повтор записи ради устранения предупреждения: задай таймаут или breaker. Фабрика HTTP ставит обе защиты и при нуле повторов. Неизвестная политика не считается пустой.
+* **QG-612** — блокирующий `dtf_eventbus::Completion::wait` внутри `async fn`, блока или замыкания `async`. Используй `pending.receive().await` после освобождения блокировок. Проверяются явные типы, локальные псевдонимы, UFCS, простые цепочки `CommandQueue::submit/execute` с `?`, `unwrap` или `expect`. Не диагностирует синхронные границы и вложенные обычные функции, даже если вызываются из async. Не проверяет все операции блокирующего ввода-вывода.
 * **QG-613** — один сигнал на ближайший `loop`/`for`/`while` со `std::thread::sleep`. Это может быть и polling. Не диагностирует `Clock::sleep`, `Attempt::wait`, косвенную задержку внутри другого метода и отложенные замыкания.
+
+**QG-614** запускается [отдельно](health.py) на *одном* пакете API: `python -m analyzers.health --require-app --json PATH`. Конструктор `Routes::new` или `Routes::for_role` соответствует точке сборки приложения. Требуются `HealthChecks::add_dependency` и `map_health_checks` где-либо в проекте. Одна диагностика Warning у первого конструктора (код 0); без конструктора при `--require-app`, ошибке разбора или вложенном пакете — код 2. Сверяй `diagnostics` и места вызовов; наличие кода не доказывает тождество экземпляра, достижимость, выдачу ответа наружу и состав целей. Отдельно проверяй **GET /hc** через HTTP, включая недоступность зависимости и отсутствие подробностей в ответе.
+
+[Контроль исходных анализаторов](../compat/analyzers/ResilienceControls.cs) запускает шесть оригинальных классов на 20 компиляциях. В .NET QG610 видит также `UseSqlite`, проверяет первую inline-лямбду. QG612 срабатывает на `Task.Wait`, `TaskAwaiter.GetResult` и чтение `Task/ValueTask.Result` даже из синхронного кода. QG614 требует `CreateBuilder`, `AddHealthChecks` и `MapHealthChecks`/`UseHealthChecks`, но не проверяет путь. Данные различия не скрыты за одинаковыми ID.
 
 ## Сквозные правила (`--suite crosscutting`)
 

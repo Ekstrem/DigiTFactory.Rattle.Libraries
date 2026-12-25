@@ -4,12 +4,14 @@
 //! Do not put SQL, parameters, connection strings or server messages in errors.
 
 mod aggregate;
+pub mod connect;
 pub mod event;
 pub mod read;
 pub mod strategy;
 
 unsafe extern "C" {
     fn dtf_pg_open(config: &[u8]) -> *mut u8;
+    fn dtf_pg_open_socket(config: &[u8], path: &[u8], missing: &mut [u8]) -> *mut u8;
     fn dtf_pg_close(db: *mut u8);
     fn dtf_pg_idle(db: *mut u8) -> i32;
     fn dtf_pg_committed(result: *mut u8) -> i32;
@@ -33,6 +35,7 @@ pub enum Error {
 pub struct Client {
     raw: *mut u8,
     usable: bool,
+    connect_attempts: u32,
 }
 
 pub struct Rows {
@@ -41,7 +44,7 @@ pub struct Rows {
 
 impl Drop for Client {
     fn drop(&mut self) {
-        // Only connect creates a Client. The connection is unique and never exposed.
+        // The connection is unique and never exposed.
         unsafe { dtf_pg_close(self.raw); }
     }
 }
@@ -70,7 +73,8 @@ fn identifier(name: &str) -> Result<String, Error> {
 }
 
 impl Client {
-    /// Trusted libpq connection parameters. Choose a finite connect_timeout at the caller.
+    /// Low-level single attempt with trusted libpq parameters. Set a finite connect_timeout.
+    /// Application code should use connect::ConnectPolicy for new connections.
     pub fn connect(config: &str) -> Result<Self, Error> {
         if config.trim().is_empty() { return Err(Error::Connect); }
         let mut bytes = Vec::new();
@@ -78,8 +82,11 @@ impl Client {
         // The C adapter validates the terminator and retains no references to bytes.
         let raw = unsafe { dtf_pg_open(&bytes) };
         if raw.is_null() { return Err(Error::Connect); }
-        Ok(Self { raw, usable: true })
+        Ok(Self { raw, usable: true, connect_attempts: 1 })
     }
+
+    /// Includes the successful attempt. Queries never reopen this connection.
+    pub fn connect_attempts(&self) -> u32 { self.connect_attempts }
 
     /// One trusted statement, PostgreSQL $1..$128 text parameters. No COPY or pipeline.
     pub fn query(&mut self, sql: &str, values: &[Option<&str>]) -> Result<Rows, Error> {

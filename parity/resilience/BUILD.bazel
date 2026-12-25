@@ -3,6 +3,10 @@ load("@rattle//bazel:rules.bzl", "rattle_library")
 rattle_library(
     name = "resilience_clients",
     srcs = glob(["src/*.rt"]),
-    deps = ["@rattle//library/std", "//seedworks:dtf_seedworks", "//crosscutting:dtf_crosscutting"],
+    deps = [
+        "@rattle//library/std", "//seedworks:dtf_seedworks", "//crosscutting:dtf_crosscutting",
+        "//eventbus:dtf_eventbus", "//postgres:dtf_postgres",
+    ],
+    cc_deps = [],
     testonly = True,
 )

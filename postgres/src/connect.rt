@@ -1,0 +1,139 @@
+//! Bounded opening of a fresh libpq session on a trusted Unix socket. Never takes
+//! an operation or an existing Client. No SQL or uncertain outcome is replayable.
+use crate::{Client, dtf_pg_open_socket};
+use dtf_crosscutting::resilience::{Failure, Fault, Pipeline, Retry};
+use dtf_seedworks::Cancellation;
+use std::time::Duration;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectError {
+    InvalidPolicy,
+    InvalidDsn,
+    Cancelled { attempts: u32 },
+    MissingSocket { attempts: u32 },
+    /// Includes authentication, server rejection, timeout and unclassified failures.
+    Failed { attempts: u32 },
+}
+
+pub struct ConnectPolicy {
+    max_attempts: u32,
+    first_delay: Duration,
+}
+
+impl ConnectPolicy {
+    /// 2..=4 total attempts. The first median delay must be 1..=250 ms.
+    /// With exponential jitter the three waits together request at most 2625 ms.
+    pub fn new(max_attempts: u32, first_delay: Duration) -> Result<Self, ConnectError> {
+        if max_attempts < 2 || max_attempts > 4 || first_delay < Duration::from_millis(1)
+            || first_delay > Duration::from_millis(250) {
+            return Err(ConnectError::InvalidPolicy);
+        }
+        Ok(Self { max_attempts, first_delay })
+    }
+
+    /// Example: `host=/run/postgresql port=5432 dbname=name user=name connect_timeout=5`.
+    /// Exactly these keys in any order. Absolute Unix socket directory, numeric
+    /// port 1..=65535 and timeout 2..=10 seconds. Database and user names are
+    /// 1..=63 ASCII letters, digits, underscores or hyphens. No quotes, URI,
+    /// passwords, multi-host lists or extra options.
+    /// Use a trusted libpq environment without PGSERVICE or PGHOSTADDR. Only a
+    /// missing socket at initial open can be retried. Cancellation is cooperative
+    /// between attempts and during backoff; it cannot interrupt blocking PQconnectdb.
+    pub fn connect(&self, dsn: &str, ct: &Cancellation) -> Result<Client, ConnectError> {
+        let endpoint = Endpoint::parse(dsn)?;
+        self.open(&endpoint, &endpoint, ct)
+    }
+
+    /// Validate both trusted endpoints first. Only the first attempt uses primary;
+    /// fallback uses the remaining budget, never a new one.
+    pub fn connect_failover(&self, primary: &str, fallback: &str, ct: &Cancellation)
+        -> Result<Client, ConnectError>
+    {
+        let primary = Endpoint::parse(primary)?;
+        let fallback = Endpoint::parse(fallback)?;
+        self.open(&primary, &fallback, ct)
+    }
+
+    fn open(&self, primary: &Endpoint, fallback: &Endpoint, ct: &Cancellation) -> Result<Client, ConnectError> {
+        // No Pipeline deadline: an elapsed deadline must never turn a completed
+        // connection into another attempt. The single-host DSN bounds libpq's wait.
+        let retry = Retry::new(self.max_attempts - 1, self.first_delay);
+        let mut pipeline = Pipeline::new().with_retry(retry);
+        let mut attempts = 0;
+        let result = pipeline.replayable(ct, |_| {
+            attempts += 1;
+            let endpoint = if attempts == 1 { primary } else { fallback };
+            let mut missing = [0];
+            // NUL-terminated inputs are borrowed only for this call. On success
+            // Client owns the session, even if cancellation then causes its drop.
+            let raw = unsafe {
+                dtf_pg_open_socket(endpoint.config.as_bytes(), endpoint.path.as_bytes(), &mut missing)
+            };
+            if !raw.is_null() { return Ok(Client { raw, usable: true, connect_attempts: attempts }); }
+            if missing[0] == 1 { return Err(Fault::Transient(())); }
+            Err(Fault::Permanent(()))
+        });
+        match result {
+            Ok(client) => Ok(client),
+            Err(Failure::Cancelled) => Err(ConnectError::Cancelled { attempts }),
+            Err(Failure::Dependency(Fault::Transient(()))) => Err(ConnectError::MissingSocket { attempts }),
+            Err(_) => Err(ConnectError::Failed { attempts }),
+        }
+    }
+}
+
+struct Endpoint {
+    config: String,
+    path: String,
+}
+
+fn name(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 63
+        && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn directory(host: &str) -> bool {
+    let path = match host.strip_prefix('/') { Some(path) => path, None => return false };
+    path.split('/').all(|part| !part.is_empty() && part != "." && part != ".."
+        && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.'))
+}
+
+// Zero is invalid for both fields. Require canonical unsigned decimal so the
+// path checked for ENOENT and the port interpreted by libpq cannot disagree.
+fn number(value: &str) -> u16 {
+    if value.starts_with('0') || !value.bytes().all(|b| b.is_ascii_digit()) { return 0; }
+    value.parse::<u16>().unwrap_or(0)
+}
+
+impl Endpoint {
+    fn parse(dsn: &str) -> Result<Self, ConnectError> {
+        let invalid = ConnectError::InvalidDsn;
+        if dsn.is_empty() || dsn.len() > 512 || dsn.as_bytes().contains(&0) { return Err(invalid); }
+        let (mut host, mut port, mut db, mut user, mut timeout) = ("", "", "", "", "");
+        for field in dsn.split_ascii_whitespace() {
+            let (key, value) = field.split_once('=').ok_or(invalid)?;
+            let slot = match key {
+                "host" => &mut host,
+                "port" => &mut port,
+                "dbname" => &mut db,
+                "user" => &mut user,
+                "connect_timeout" => &mut timeout,
+                _ => return Err(invalid),
+            };
+            if value.is_empty() || !slot.is_empty() { return Err(invalid); }
+            *slot = value;
+        }
+        let port = number(port);
+        let timeout = number(timeout);
+        if !directory(host) || !name(db) || !name(user) || port == 0 || timeout < 2 || timeout > 10 {
+            return Err(invalid);
+        }
+        let path = format!("{}/.s.PGSQL.{}\0", host, port);
+        if path.len() > 104 { return Err(invalid); }
+        // Never forward the original text to libpq. Pin session attributes to
+        // avoid additional target-selection queries and request UTF8 at startup.
+        let config = format!("host={} port={} dbname={} user={} connect_timeout={} target_session_attrs=any client_encoding=UTF8\0",
+            host, port, db, user, timeout);
+        Ok(Self { config, path })
+    }
+}

@@ -12,7 +12,10 @@ cc_library(
 rattle_library(
     name = "dtf_postgres",
     srcs = glob(["src/*.rt"], exclude = ["src/live*.rt"]),
-    deps = ["@rattle//library/std", "//seedworks:dtf_seedworks", "//serialization:dtf_serialization"],
+    deps = [
+        "@rattle//library/std", "//seedworks:dtf_seedworks", "//serialization:dtf_serialization",
+        "//crosscutting:dtf_crosscutting",
+    ],
     cc_deps = [":dtf_pq_adapter"],
     visibility = ["//visibility:public"],
 )

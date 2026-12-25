@@ -1,4 +1,5 @@
 use super::{Read, Search, Write, routes};
+use dtf_crosscutting::health::HealthChecks;
 use dtf_crosscutting::http::Response;
 use dtf_crosscutting::routing::{MatchError, RouteError, Routes};
 use dtf_eventbus::{CommandQueue, DeliveryError};
@@ -14,6 +15,7 @@ type Authenticate = fn(&str) -> Option<(&'static str, &'static str)>;
 
 pub struct Program<'a, W, R, E> {
     routes: Routes<'static>,
+    health: HealthChecks<'a, ()>,
     queue: &'a CommandQueue<Field, E>,
     store: &'a Mutex<W>,
     view: &'a Mutex<R>,
@@ -25,13 +27,19 @@ pub struct Program<'a, W, R, E> {
 impl<'a, W, R, E> Program<'a, W, R, E>
 where W: ModelRepository<Field, E>, R: ReadRepository<i32, E>, E: Send + 'static {
     pub fn new(queue: &'a CommandQueue<Field, E>, store: &'a Mutex<W>, view: &'a Mutex<R>,
-        authenticate: Authenticate, stamp: &'a mut dyn FnMut() -> (Guid, i64), conflict: fn(&E) -> bool)
+        authenticate: Authenticate, stamp: &'a mut dyn FnMut() -> (Guid, i64), conflict: fn(&E) -> bool,
+        ready: &'a mut dyn FnMut(&Cancellation) -> Result<bool, ()>)
         -> Result<Self, RouteError>
     {
-        Ok(Self { routes: routes()?, queue, store, view, authenticate, stamp, conflict })
+        let mut health = HealthChecks::new();
+        health.add_dependency("journal", &["ready"], ready).expect("first named probe");
+        Ok(Self { routes: routes()?, health, queue, store, view, authenticate, stamp, conflict })
     }
 
     pub fn handle(&mut self, method: &str, path: &str, authorization: Option<&str>, body: &[u8]) -> Response {
+        if let Some(response) = self.health.map_health_checks(method, path, &Cancellation::new()) {
+            return response;
+        }
         match self.dispatch(method, path, authorization, body) {
             Ok(data) => Response { status: 200, body: data.into_bytes() },
             Err(status) => Response { status, body: Vec::new() },

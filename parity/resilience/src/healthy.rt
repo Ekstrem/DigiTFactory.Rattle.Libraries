@@ -1,0 +1,11 @@
+use dtf_crosscutting::{health::HealthChecks, http::Response, routing::Routes};
+use dtf_seedworks::Cancellation;
+
+pub fn res_health(method: &str, path: &str, ct: &Cancellation,
+    probe: &mut dyn FnMut(&Cancellation) -> Result<bool, ()>) -> Option<Response>
+{
+    let _routes = Routes::new();
+    let mut health = HealthChecks::new();
+    health.add_dependency("journal", &["ready"], probe).unwrap();
+    health.map_health_checks(method, path, ct)
+}

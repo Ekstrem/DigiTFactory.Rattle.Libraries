@@ -165,9 +165,12 @@ def report(cases, gates, diagnostics):
     require(not set(partial) & {'001', '107', '604', '617', '618', '701'}, 'Cannot replace CI gates with case links')
     workflow = (ROOT / '.github/workflows/rattle.yml').read_text(encoding='utf-8')
     require(all(s in workflow for s in ('//parity/resilience:resilience_clients', 'analyzers.test_resilience',
+            '-m analyzers.health --require-app "$service/src/Journal.Api"',
             'analyzers.test_coverage', 'analyzers.test_naming', '-m analyzers.coverage ', '--domain-crate journal_domain',
             '--test-crate dtf_journal_domain_tests --log "$RUNNER_TEMP/native.log"', '//parity/naming:naming_tests',
             'parity/naming/verify.py "$RUNNER_TEMP/naming.log"')), 'Missing analyzer client or coverage controls')
+    require('--resilience' in (ROOT / 'compat/analyzers/verify.py').read_text(encoding='utf-8') and
+            (ROOT / 'compat/analyzers/ResilienceControls.cs').is_file(), 'Missing .NET resilience controls')
     require('parity/test_descriptors.py ../source-dotnet' in workflow and 'compat/analyzers/verify.py ../source-dotnet' in workflow
             and 'def test_every_analyzer_diagnostic_contains_canonical_qg_help_link(' in
             (HERE / 'test_descriptors.py').read_text(encoding='utf-8'), 'Missing diagnostic help checks')
@@ -197,7 +200,7 @@ def report(cases, gates, diagnostics):
         f'**{len(mapped)} из {len(cases)} сценариев имеют связь с Rattle.** '
         f'Нативных тестов с клиентами: {len(native)}. Связь фиксирует проверяемое поведение, '
         'а не тождество API. Несколько проверок могут находиться в одном тесте. '
-        'У InMemory есть синхронный API и отдельный путь с фоновыми записью и проекцией; ожидание Completion блокирует вызывающий поток. '
+        'У InMemory есть синхронный API и отдельный путь с фоновыми записью и проекцией; Completion::wait блокирует поток, receive().await — нет. '
         'Ошибки выражены через Result/Option вместо исключений. Проверки .NET-эталонов не засчитаны.', '',
         'Устаревшие сценарии Hive.Employee сопоставлены с [миграционным стендом](../testing/src/migration.rt), '
         'не с публичными конструкторами результатов. Стенд запрещает подмену исхода и воспроизводит проверку '
@@ -219,6 +222,10 @@ def report(cases, gates, diagnostics):
         'В CI [шесть исходных Fact вызываются напрямую](../compat/crosscutting/verify.py), не через VSTest. '
         '[VSTest: 5/6](https://github.com/Ekstrem/DigiTFactory.Rattle.Libraries/actions/runs/51669493082), '
         'таймаут при ожидании уведомления об отмене на строке 53. Повторить с `--vstest`.', '',
+        '[Устойчивость](resilience/__init__.py): 22 компилируемых клиента QG-609–614. '
+        '[20 контрольных компиляций Roslyn](../compat/analyzers/ResilienceControls.cs) проверяют исходные шесть анализаторов '
+        'на BCL и синтаксических примерах EF, DI и регистрации health checks. Это не дополнительные xUnit. '
+        'В Rattle проверяются конкретные порты платформы без эмуляции C#.', '',
         f'Отдельно [компиляционные проверки](contracts.py): число примеров клиента — {len(probes)}. '
         'В строках «компилятор» допуск означает компиляцию корректного API, отказ — ожидаемую причину '
         'в отмеченной строке. Это проверка конкретных ограничений типов, не перенос Roslyn один к одному. '
@@ -275,7 +282,8 @@ def report(cases, gates, diagnostics):
         if number in partial:
             note, *names = partial[number]
             require(len(set(names)) >= 2 and note, f'Need controls: QG-{number}')
-            if number in ('002', '003', '004', '017', '023', '025', '103', '112', '410', '602', '603', '609', '611', '613', '615', '616', '619', '706', '707'):
+            if number in ('002', '003', '004', '017', '023', '025', '103', '112', '410', '602', '603',
+                          '609', '610', '611', '612', '613', '614', '615', '616', '619', '706', '707'):
                 kinds = {clients[name.removeprefix('analyze::')][1] for name in names if name.startswith('analyze::')}
                 expected = {'допуск', 'отказ'}
                 if number in ('706', '707'):

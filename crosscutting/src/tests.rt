@@ -579,3 +579,24 @@ fn matching_rejects_noncanonical_paths_and_ambiguous_routes_in_both_orders() {
         }
     }
 }
+
+#[test]
+fn health_handler_rejects_empty_registry_cancellation_and_any_failed_dependency() {
+    let ct = Cancellation::new();
+    let mut ok = |_: &Cancellation| Ok(true);
+    let mut fail = |_: &Cancellation| Err("private backend detail");
+    let mut health = HealthChecks::new();
+    let failed = || Some(Response { status: 503, body: Vec::new() });
+    assert_eq!(health.map_health_checks("GET", "/hc", &ct), failed());
+    health.add_dependency("first", &["ready"], &mut ok).unwrap();
+    for path in ["/HC", "/hc/", "/hc?q=1", "/hc#fragment", "/health", "//hc"] {
+        assert_eq!(health.map_health_checks("GET", path, &ct), None);
+    }
+    assert_eq!(health.map_health_checks("HEAD", "/hc", &ct).unwrap().status, 405);
+    assert_eq!(health.map_health_checks("GET", "/hc", &ct).unwrap().status, 200);
+    let cancelled = Cancellation::new();
+    cancelled.cancel();
+    assert_eq!(health.map_health_checks("GET", "/hc", &cancelled), failed());
+    health.add_dependency("second", &[], &mut fail).unwrap();
+    assert_eq!(health.map_health_checks("GET", "/hc", &ct), failed());
+}

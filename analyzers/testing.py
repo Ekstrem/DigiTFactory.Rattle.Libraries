@@ -111,7 +111,7 @@ def _sources(root):
         directory = pending.pop()
         entries = list(directory.iterdir())
         if directory != root and any(p.name in ('BUILD', 'BUILD.bazel') for p in entries):
-            raise ValueError(f'Scan one test package at a time; nested BUILD in {directory}')
+            raise ValueError(f'Scan one package at a time; nested BUILD in {directory}')
         for item in entries:
             info = item.lstat()
             if _linked(info):

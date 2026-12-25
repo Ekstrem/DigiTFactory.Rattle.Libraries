@@ -1,4 +1,4 @@
-"""Client-side checks for the typed HTTP boundary, local policies and blocking retry loops.
+"""Client-side checks for HTTP, database connections, blocking waits and retries.
 
 Require evidence in this file. In particular a policy received from a caller is not
 known to be empty, and a method named send does not by itself identify HTTP.
@@ -15,13 +15,19 @@ TRANSPORT = 'dtf_crosscutting::http::Transport'
 PIPELINE = 'dtf_crosscutting::resilience::Pipeline'
 RETRY = 'dtf_crosscutting::resilience::Retry'
 SLEEP = 'std::thread::sleep'
-GLOBS = {name.rpartition('::')[2]: name.rpartition('::')[0] for name in (TRANSPORT, PIPELINE, RETRY, SLEEP)}
+POSTGRES = 'dtf_postgres::Client'
+COMPLETION = 'dtf_eventbus::Completion'
+QUEUE = 'dtf_eventbus::CommandQueue'
+ROUTES = 'dtf_crosscutting::routing::Routes'
+HEALTH = 'dtf_crosscutting::health::HealthChecks'
+GLOBS = {name.rpartition('::')[2]: name.rpartition('::')[0]
+         for name in (TRANSPORT, PIPELINE, RETRY, SLEEP, POSTGRES, COMPLETION, QUEUE, ROUTES, HEALTH)}
 DECLARATIONS = {'function_item', 'type_item', 'struct_item', 'enum_item', 'trait_item', 'mod_item'}
 LOOPS = {'loop_expression', 'for_expression', 'while_expression'}
 
 
 def _resolve(source, node):
-    """Extend Source's ordinary imports with the three relevant wildcard imports."""
+    """Extend Source's ordinary imports with the relevant wildcard imports."""
     name = path(node)
     if not name:
         return ''
@@ -44,12 +50,12 @@ def _resolve(source, node):
             break
     # Do not mistake a local std/dtf_crosscutting imitation for the library.
     root = resolved.partition('::')[0]
-    if root in ('std', 'dtf_crosscutting') and root in source.types:
+    if root in ('std', 'dtf_crosscutting', 'dtf_postgres', 'dtf_eventbus') and root in source.types:
         return ''
     return resolved
 
 
-class _File:
+class FileTypes:
     def __init__(self, source):
         self.source = source
         self.aliases = {}
@@ -141,6 +147,10 @@ class _File:
             return self.nominal(field(node, 'name'))
         if node.type == 'call_expression':
             fun = bare(field(node, 'function'))
+            if fun.type == 'scoped_identifier' and path(field(fun, 'name')) == 'new':
+                constructor = self.nominal(field(fun, 'path'))
+                if constructor == HEALTH:
+                    return HEALTH
             return self.nominal(field(self.source.functions.get(self.source.resolve(fun)), 'return_type') or fun)
         if node.type == 'field_expression' and path(field(node, 'value')) == 'self':
             return self.member_type(node)
@@ -162,6 +172,33 @@ class _File:
                 if path(field(param, 'name')) == path(typ):
                     return self.nominal(arg) or self.nominal(typ)
         return self.nominal(typ)
+
+    def completion(self, receiver):
+        if self.receiver_type(receiver) == COMPLETION:
+            return True
+        node = self.value(receiver)
+        if node is None:
+            return False
+        if node.type == 'try_expression':
+            result = self.value(children(node)[0])
+        elif node.type == 'call_expression' and text(field(field(node, 'function'), 'field')) in ('unwrap', 'expect'):
+            result = self.value(field(field(node, 'function'), 'value'))
+        else:
+            return False
+        if not result:
+            return False
+        if result.type == 'call_expression':
+            fun = bare(field(result, 'function'))
+            if text(field(fun, 'field') or field(fun, 'name')) in ('submit', 'execute'):
+                if fun.type == 'field_expression':
+                    return self.receiver_type(field(fun, 'value')) == QUEUE
+                return self.nominal(field(fun, 'path')) == QUEUE
+            typ = field(self.source.functions.get(self.source.resolve(fun)), 'return_type')
+        else:
+            typ = field(local(result), 'type')
+        args = field(typ, 'type_arguments')
+        return (self.nominal(typ) in ('Result', 'std::result::Result', 'core::result::Result')
+                and args and children(args) and self.nominal(children(args)[0]) == COMPLETION)
 
     def adapter_body(self, call):
         fn = next((p for p in parents(call) if p.type == 'function_item'), None)
@@ -227,12 +264,39 @@ def _sleep(source, target):
     return True
 
 
+def _async_body(node):
+    # A nested synchronous function or worker closure is a separate execution context.
+    for scope in parents(node):
+        if scope.type == 'async_block':
+            return True
+        if scope.type == 'closure_expression':
+            return any(c.type == 'async' for c in scope.children)
+        if scope.type == 'function_item':
+            return any(c.type == 'async' for mod in children(scope) if mod.type == 'function_modifiers'
+                       for c in mod.children)
+    return False
+
+
 def diagnostics(source: Source):
-    file = _File(source)
+    file = FileTypes(source)
     reported = set()
     for call in source.calls:
         fun = bare(field(call, 'function'))
         args = children(field(call, 'arguments'))
+        if len(args) <= 1:
+            target = file.value(fun)
+            if target is not None and target.type == 'scoped_identifier' and len(args) == 1:
+                owner = file.nominal(field(target, 'path'))
+                method = path(field(target, 'name'))
+                at = fun if fun != target else field(target, 'name')
+                if method == 'connect' and owner == POSTGRES:
+                    yield diagnostic('QG610', 'Client::connect bypasses ConnectPolicy; only retry opening a new session.',
+                                     rule='Client::connect', **position(at))
+                if method == 'wait' and owner == COMPLETION and _async_body(call):
+                    yield _blocking_wait(at)
+            elif (fun.type == 'field_expression' and not args and text(field(fun, 'field')) == 'wait'
+                  and _async_body(call) and file.completion(field(fun, 'value'))):
+                yield _blocking_wait(field(fun, 'field'))
         if len(args) == 1 and path(fun):
             loop = _loop(call)
             if loop and loop not in reported and _sleep(source, file.value(fun)):
@@ -264,3 +328,8 @@ def diagnostics(source: Source):
             advice = 'a timeout or breaker' if method == 'once' else 'a timeout, breaker or replay-safe retry'
             yield diagnostic('QG611', f'{rule} has no effective policy; configure {advice}.',
                              rule=rule, **position(at))
+
+
+def _blocking_wait(at):
+    return diagnostic('QG612', 'Completion::wait blocks an async body; release guards and use receive().await.',
+                      rule='Completion::wait', **position(at))

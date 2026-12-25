@@ -1,0 +1,57 @@
+use dtf_postgres::connect::{ConnectError, ConnectPolicy};
+use dtf_postgres::Error;
+use dtf_seedworks::Cancellation;
+use std::time::Duration;
+
+pub fn connect_retries_missing_socket(dsn: &str) {
+    let ct = Cancellation::new();
+    let policy = ConnectPolicy::new(3, Duration::from_millis(1)).unwrap();
+    // Both endpoints are inside live.sh's private directory. No race with a
+    // background process: nothing ever listens in the missing subdirectory.
+    let missing = dsn.replace(" port=", "/missing port=");
+    assert_eq!(policy.connect(&missing, &ct).err(), Some(ConnectError::MissingSocket { attempts: 3 }));
+    let mut db = policy.connect_failover(&missing, dsn, &ct).unwrap();
+    assert_eq!(db.connect_attempts(), 2);
+    let row = db.query("SELECT current_user, current_database(), inet_server_addr()", &[]).unwrap();
+    assert_eq!(row.required(0, 0).unwrap(), "dtf_ci");
+    assert_eq!(row.required(0, 1).unwrap(), "postgres");
+    assert_eq!(row.get(0, 2).unwrap(), None);
+}
+
+pub fn connect_rejects_invalid_configuration(dsn: &str) {
+    for (attempts, ms) in [(0, 1), (1, 1), (5, 1), (2, 0), (2, 251)] {
+        assert_eq!(ConnectPolicy::new(attempts, Duration::from_millis(ms)).err(), Some(ConnectError::InvalidPolicy));
+    }
+    let policy = ConnectPolicy::new(4, Duration::from_millis(250)).unwrap();
+    let ct = Cancellation::new();
+    ct.cancel();
+    assert_eq!(policy.connect(dsn, &ct).err(), Some(ConnectError::Cancelled { attempts: 0 }));
+    // Validate before I/O, even on a cancelled call. None of these inputs may
+    // fall back to a default libpq connection or redirect to another host.
+    for bad in [String::new(), "   ".to_string(), format!("{}\0", dsn), format!("{} port=5432", dsn),
+        format!("{} service=x", dsn), format!("{} hostaddr=1", dsn), format!("{} password=x", dsn),
+        dsn.replace("host=/", "host="), dsn.replace(" port=", ",/other port="),
+        dsn.replace("5432", "0"), dsn.replace("5432", "65536"), dsn.replace("5432", "+5432"),
+        dsn.replace("dtf_ci", ""), dsn.replace("dtf_ci", "'dtf_ci'"), dsn.replace("postgres", "db\\x"),
+        dsn.replace("connect_timeout=5", ""), dsn.replace("timeout=5", "timeout=1"),
+        dsn.replace("timeout=5", "timeout=11")] {
+        assert_eq!(policy.connect(&bad, &ct).err(), Some(ConnectError::InvalidDsn));
+    }
+    assert_eq!(policy.connect_failover(dsn, "", &Cancellation::new()).err(), Some(ConnectError::InvalidDsn));
+}
+
+pub fn connect_stops_on_server_rejection(dsn: &str) {
+    let policy = ConnectPolicy::new(2, Duration::from_millis(1)).unwrap();
+    let ct = Cancellation::new();
+    let rejected = dsn.replace("user=dtf_ci", "user=dtf_absent_role");
+    assert_eq!(policy.connect_failover(&rejected, dsn, &ct).err(), Some(ConnectError::Failed { attempts: 1 }));
+
+    let mut db = policy.connect(dsn, &ct).unwrap();
+    assert_eq!(db.connect_attempts(), 1);
+    // Exercise the existing statement-completion-unknown boundary on a live
+    // server. Even the next ordinary query must not obtain a new session.
+    let unknown = "DO $$ BEGIN RAISE SQLSTATE '40003'; END $$";
+    assert_eq!(db.query(unknown, &[]).err(), Some(Error::Unknown));
+    assert_eq!(db.query("SELECT 1", &[]).err(), Some(Error::Unknown));
+    assert_eq!(db.connect_attempts(), 1);
+}

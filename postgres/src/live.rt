@@ -7,6 +7,7 @@ mod live_event;
 mod live_read;
 mod live_flow;
 mod live_strategy;
+mod live_connect;
 
 fn main() {
     let socket = std::env::var("DTF_TEST_PG_SOCKET").expect("missing isolated database socket");
@@ -101,4 +102,10 @@ fn main() {
     println!("ok postgres::state_only_merges_deltas_and_tracks_current_tokens");
     live_strategy::state_only_rejects_invalid_and_corrupt_data(&dsn);
     println!("ok postgres::state_only_rejects_invalid_and_corrupt_data");
+    live_connect::connect_retries_missing_socket(&dsn);
+    println!("ok postgres::connect_retries_missing_socket");
+    live_connect::connect_rejects_invalid_configuration(&dsn);
+    println!("ok postgres::connect_rejects_invalid_configuration");
+    live_connect::connect_stops_on_server_rejection(&dsn);
+    println!("ok postgres::connect_stops_on_server_rejection");
 }

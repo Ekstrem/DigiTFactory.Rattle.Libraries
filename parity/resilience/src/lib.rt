@@ -18,3 +18,10 @@ pub fn res_qualified_send<T: Transport>(wire: &mut T, request: &Request, attempt
 {
     Transport::send(wire, request, attempt)
 }
+
+pub mod blocked;
+pub mod hosted;
+pub mod missing_health;
+pub mod missing_probe;
+pub mod missing_map;
+pub mod healthy;

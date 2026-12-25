@@ -1,0 +1,17 @@
+use dtf_eventbus::{Completion, DeliveryError, Receipt};
+use dtf_postgres::{Client, connect::{ConnectError, ConnectPolicy}};
+use dtf_seedworks::Cancellation;
+use std::time::Duration;
+
+pub fn res_socket(dsn: &str, ct: &Cancellation) -> Result<Client, ConnectError> {
+    let policy = ConnectPolicy::new(3, Duration::from_millis(25))?;
+    policy.connect(dsn, ct)
+}
+
+pub async fn res_receive<V>(pending: Completion<V, ()>) -> Result<Receipt<V>, DeliveryError<()>> {
+    pending.receive().await
+}
+
+pub fn res_on_sync_worker<V>(pending: Completion<V, ()>) -> Result<Receipt<V>, DeliveryError<()>> {
+    pending.wait()
+}
