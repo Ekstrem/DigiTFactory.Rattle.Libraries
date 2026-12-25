@@ -1,0 +1,25 @@
+use dtf_crosscutting::resilience::{Attempt, Clock, Failure, Fault, Pipeline, Retry};
+use dtf_seedworks::Cancellation;
+use std::time::Duration;
+
+pub fn res_empty_pipeline(ct: &Cancellation, write: impl FnMut(&Attempt) -> Result<u32, Fault<()>>)
+    -> Result<u32, Failure<()>>
+{
+    let mut policy = Pipeline::new();
+    policy.once(ct, write)
+}
+
+pub fn res_retry_off<C: Clock>(clock: C, ct: &Cancellation, read: impl FnMut(&Attempt) -> Result<u32, Fault<()>>)
+    -> Result<u32, Failure<()>>
+{
+    let mut policy = Pipeline::with_clock(clock).with_retry(Retry::new(0, Duration::from_secs(1)));
+    policy.replayable(ct, read)
+}
+
+pub fn res_backoff_loop(mut ready: impl FnMut() -> bool) -> bool {
+    for _ in 0..3 {
+        if ready() { return true; }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    ready()
+}

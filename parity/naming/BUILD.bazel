@@ -1,0 +1,18 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# Keep the deliberate QG701 warning out of the regular native test inventory.
+rattle_library(
+    name = "dtf_naming",
+    root = "lib.rt",
+    srcs = ["lib.rt"],
+    deps = ["@rattle//library/std"],
+    testonly = True,
+)
+
+rattle_test(
+    name = "naming_tests",
+    crate = ":dtf_naming",
+    testonly = True,
+    proved = False,
+    size = "small",
+)

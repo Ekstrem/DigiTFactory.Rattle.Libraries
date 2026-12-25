@@ -91,7 +91,7 @@ jobs:
       - name: Compile analyzer clients and check diagnostics, project layout and identities
         working-directory: dtf
         run: |
-          ../bazel build --output_groups=code //parity/specifications:specification_clients //parity/shape:all //parity/compile:accepted //parity/identity/... //parity/suites:all //parity/decisions:decision_clients
+          ../bazel build --output_groups=code //parity/specifications:specification_clients //parity/shape:all //parity/compile:accepted //parity/identity/... //parity/suites:all //parity/decisions:decision_clients //parity/resilience:resilience_clients
           /usr/bin/python3.12 -m venv "$RUNNER_TEMP/analysis"
           py="$RUNNER_TEMP/analysis/bin/python"
           "$py" -m pip install --only-binary=:all: --require-hashes -r analyzers/requirements.txt
@@ -106,7 +106,7 @@ jobs:
           "$py" -m analyzers --require-controller "$service/src/Journal.Api"
           "$py" -m analyzers "$service/src"
           "$py" -m analyzers.testing --require-owner "$service/src/Journal.IntegrationTests"
-          "$py" -m unittest -v analyzers.test_domain analyzers.test_crosscutting analyzers.test_materialization analyzers.test_identity analyzers.test_structure analyzers.test_testing analyzers.test_suites analyzers.test_construction analyzers.test_publication analyzers.test_catalog analyzers.test_dependencies
+          "$py" -m unittest -v analyzers.test_domain analyzers.test_crosscutting analyzers.test_materialization analyzers.test_identity analyzers.test_structure analyzers.test_testing analyzers.test_suites analyzers.test_construction analyzers.test_publication analyzers.test_catalog analyzers.test_dependencies analyzers.test_naming analyzers.test_coverage analyzers.test_resilience
       - name: Run native Rattle tests without proofs
         working-directory: dtf
         shell: bash
@@ -116,6 +116,11 @@ jobs:
             //parity/identity/BC-Journal/src/Journal.Domain.Tests:domain_test \
             //parity/identity/BC-Journal/src/Journal.IntegrationTests:integration_test 2>&1 | tee "$RUNNER_TEMP/native.log"
           python3 parity/native.py "$RUNNER_TEMP/native.log"
+          py="$RUNNER_TEMP/analysis/bin/python"
+          service=parity/identity/BC-Journal
+          "$py" -m analyzers.coverage "$service/src/Journal.Domain.Tests" --domain-crate journal_domain --test-crate dtf_journal_domain_tests --log "$RUNNER_TEMP/native.log"
+          ../bazel test --color=no --curses=no --nocache_test_results --test_output=all //parity/naming:naming_tests 2>&1 | tee "$RUNNER_TEMP/naming.log"
+          "$py" parity/naming/verify.py "$RUNNER_TEMP/naming.log"
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: 8.0.x

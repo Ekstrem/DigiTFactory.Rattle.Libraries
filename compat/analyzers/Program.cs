@@ -4,6 +4,12 @@ using System.Text.Json;
 using Microsoft.CodeAnalysis.Diagnostics;
 
 CultureInfo.CurrentUICulture = CultureInfo.InvariantCulture;
+if (args.Length == 2 && args[1] == "--testing")
+{
+    var file = Path.Combine(Path.GetFullPath(args[0]), "DigiTFactory.Libraries.Analyzers.Testing.dll");
+    await TestingControls.Verify(AssemblyLoadContext.Default.LoadFromAssemblyPath(file));
+    return;
+}
 var directory = Path.GetFullPath(args.Single());
 var rows = new List<object>();
 // DiagnosticHelpLinkTests uses the first seven assemblies. Inspect Api and Master too.

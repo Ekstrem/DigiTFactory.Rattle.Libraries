@@ -13,6 +13,7 @@ from contracts import inventory as compiler_probes
 import decisions
 import descriptors
 import identity
+import resilience
 from live import live_tests
 from native import ROOT, native_tests
 from shape import ORIGINS, inventory as shape_probes
@@ -115,7 +116,7 @@ def report(cases, gates, diagnostics):
     postgres = live_tests()
     probes = compiler_probes()
     clients = analyzer_probes()
-    for group in (shape_probes(), identity.inventory(), suites.inventory(), decisions.inventory()):
+    for group in (shape_probes(), identity.inventory(), suites.inventory(), decisions.inventory(), resilience.inventory()):
         require(not (clients.keys() & group.keys()), 'Duplicate analyzer clients')
         clients.update(group)
     identity_gates = {}
@@ -163,6 +164,10 @@ def report(cases, gates, diagnostics):
     require(set(partial) <= set(gates), 'Unknown QG')
     require(not set(partial) & {'001', '107', '604', '617', '618', '701'}, 'Cannot replace CI gates with case links')
     workflow = (ROOT / '.github/workflows/rattle.yml').read_text(encoding='utf-8')
+    require(all(s in workflow for s in ('//parity/resilience:resilience_clients', 'analyzers.test_resilience',
+            'analyzers.test_coverage', 'analyzers.test_naming', '-m analyzers.coverage ', '--domain-crate journal_domain',
+            '--test-crate dtf_journal_domain_tests --log "$RUNNER_TEMP/native.log"', '//parity/naming:naming_tests',
+            'parity/naming/verify.py "$RUNNER_TEMP/naming.log"')), 'Missing analyzer client or coverage controls')
     require('parity/test_descriptors.py ../source-dotnet' in workflow and 'compat/analyzers/verify.py ../source-dotnet' in workflow
             and 'def test_every_analyzer_diagnostic_contains_canonical_qg_help_link(' in
             (HERE / 'test_descriptors.py').read_text(encoding='utf-8'), 'Missing diagnostic help checks')
@@ -245,6 +250,11 @@ def report(cases, gates, diagnostics):
         'ожидается QG-707. Ещё два примера с единственной проверкой проекций и [Journal](identity/BC-Journal/src) '
         'не увеличивают число xUnit. Проверяются отдельно вызовы контроллеров и HTTP через loopback '
         'с тестовыми субъектами и хранилищем в памяти.', '',
+        '[Покрытие домена](../analyzers/coverage.py) сравнивает [проверки](../testing/src/coverage.rt) с исходником '
+        'и результатами одного тестового пакета. [Контрпримеры](../analyzers/test_coverage.py). '
+        '[Эталон .NET](../compat/analyzers/TestingControls.cs) отдельно проверяет Roslyn и исходную рефлексию: '
+        'поиск подстрок принимает даже NotRecorded_NotPositive_Either. Это не дополнительные xUnit. '
+        'Два нативных теста [контрольного пакета имён](naming/lib.rt) не входят в штатное число тестов.', '',
         '| Проект .NET | Случаев | Есть связь | Нет связи |', '|---|---:|---:|---:|',
     ]
     for project, total in sorted(projects.items()):
@@ -255,7 +265,9 @@ def report(cases, gates, diagnostics):
         'В таблице сохранены требования исходной платформы, а не указания применять C# или старые маршруты к Rattle. '
         'Для новых HTTP-контрактов учитывать ADR-008.', '',
         'Для каждой строки нужны область действия, исполняемая проверка и контроль её отказа. '
-        'Частичное покрытие не заменяет анализатора. «Открыто» означает, что соответствие ещё не подтверждено.', '',
+        '«Проверяется в Rattle» означает полный контроль в указанном профиле только при зелёном CI данной ревизии, '
+        'не тождество платформ и не доказательство AnTT. Частичное покрытие не заменяет анализатора. '
+        '«Открыто» означает, что соответствие ещё не подтверждено.', '',
         '| ID | Требование .NET | Roslyn | Rattle |', '|---|---|---|---|'])
     for number, (path, rule, severity) in sorted(gates.items()):
         codes = ' / '.join(f'[{code}]({UPSTREAM}/{source})' for code, source in diagnostics.get(number, []))
@@ -263,7 +275,7 @@ def report(cases, gates, diagnostics):
         if number in partial:
             note, *names = partial[number]
             require(len(set(names)) >= 2 and note, f'Need controls: QG-{number}')
-            if number in ('002', '003', '004', '017', '023', '025', '103', '112', '410', '602', '603', '615', '616', '619', '706', '707'):
+            if number in ('002', '003', '004', '017', '023', '025', '103', '112', '410', '602', '603', '609', '611', '613', '615', '616', '619', '706', '707'):
                 kinds = {clients[name.removeprefix('analyze::')][1] for name in names if name.startswith('analyze::')}
                 expected = {'допуск', 'отказ'}
                 if number in ('706', '707'):
@@ -297,11 +309,22 @@ def report(cases, gates, diagnostics):
                      'links_cannot_supply_a_project_or_source')), 'Missing QG-618 controls')
             status = ('Частично: [структура](../analyzers/structure.py) и [отрицательные проверки](../analyzers/test_structure.py). '
                       'Восемь [пакетов Journal](identity/BC-Journal/src) собираются отдельно. Нет сверки всех исходников с целями Bazel')
-        elif number in ('604', '701'):
-            what = 'сборка и наличие каждого теста в логе' if number == '604' else 'предупреждение для имён с менее чем двумя `_`'
-            status = f'Частично: {what}, только для текущих библиотек. [CI](native.py), [контроли](test_native.py)'
-            if number == '604':
-                status += ', [PostgreSQL](live.py), [контроли live](test_live.py)'
+        elif number == '604':
+            require(all(cmd in workflow for cmd in ('../bazel build --output_groups=code $LIBRARIES',
+                    'set -euo pipefail', 'python3 parity/native.py "$RUNNER_TEMP/native.log"', 'bash postgres/live.sh',
+                    'parity/test_native.py', 'parity/test_live.py')) and 'exact=True' in
+                    (HERE / 'native.py').read_text(encoding='utf-8'), 'Missing QG-604 controls')
+            status = ('Проверяется в Rattle: [сборка и тесты](../.github/workflows/rattle.yml) семи библиотек и Journal. '
+                      'Ровно по одному успешному результату на [штатный тест](native.py) и [сценарий PostgreSQL](live.py). '
+                      '[Подмены](test_native.py), [проверки live](test_live.py). Не зачёт VSTest .NET или внешних сервисов')
+        elif number == '701':
+            require((ROOT / 'analyzers/naming.py').is_file() and (HERE / 'naming/verify.py').is_file()
+                    and 'def test_all_registered_sources_match_the_native_inventory(' in
+                    (ROOT / 'analyzers/test_naming.py').read_text(encoding='utf-8') and '--testing' in
+                    (ROOT / 'compat/analyzers/verify.py').read_text(encoding='utf-8'), 'Missing QG-701 controls')
+            status = ('Проверяется в Rattle: [явные `#[test]`](../analyzers/naming.py), порог Roslyn — минимум два `_`, '
+                      'иначе warning на имени. [Запуск допуска и нарушения](naming/verify.py), [границы](../analyzers/test_naming.py). '
+                      'Без макросов, cfg_attr и сгенерированных файлов; смысл имени не выводится')
         lines.append(f'| [QG-{number}]({UPSTREAM}/{path}#qg-{number}) {severity} | {rule} | {codes or "—"} | {status} |')
     lines.extend(['', '## Сценарии .NET → Rattle'])
     for project in sorted(projects):

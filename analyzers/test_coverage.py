@@ -1,0 +1,146 @@
+"""Exercise the same domain and test sources used by the native Journal target."""
+
+import io
+import json
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+
+from . import coverage
+
+
+SRC = Path(__file__).resolve().parents[1] / 'parity/identity/BC-Journal/src'
+HAPPY = 'record_when_positive_emits_journal_amount'
+BLOCK = 'record_rejects_positive_when_amount_is_zero'
+ORDER = 'record_when_rejected_between_writes_preserves_the_previous_version'
+CRATE = 'dtf_journal_domain_tests'
+LOG = ''.join(f'ok      {CRATE}::tests::{name}\n' for name in (HAPPY, BLOCK, ORDER))
+
+
+class CoverageTests(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name) / 'Journal.Domain.Tests'
+        self.root.mkdir()
+        self.domain = self.root.with_name('Journal.Domain')
+        self.domain.mkdir()
+        self.code = (SRC / self.domain.name / 'IJournal.rt').read_text(encoding='utf-8')
+        self.tests = (SRC / self.root.name / 'tests.rt').read_text(encoding='utf-8')
+        self.only = self.tests[:self.tests.index('#[test]\nfn ' + ORDER)]
+
+    def scan(self, tests=None, code=None, log=None):
+        (self.domain / 'IJournal.rt').write_text(self.code if code is None else code, encoding='utf-8')
+        (self.root / 'tests.rt').write_text(self.tests if tests is None else tests, encoding='utf-8')
+        return coverage.analyze(self.root, 'journal_domain', CRATE if log is not None else None, log)
+
+    def missing(self, expected, *args, **kwargs):
+        [issue] = self.scan(*args, **kwargs)['diagnostics']
+        self.assertEqual(issue['id'], 'QG702')
+        self.assertEqual(issue['severity'], 'error')
+        self.assertNotIn('line', issue)
+        self.assertEqual(issue['missing'], expected)
+        self.assertIn('#qg-702', issue['help_uri'])
+
+    def test_journal_inventory_and_all_executed_checks(self):
+        result = coverage.analyze(SRC / self.root.name, 'journal_domain', CRATE, LOG + 'ok dtf_other::tests::extra\n')
+        self.assertTrue(result['executed'])
+        self.assertFalse(result['diagnostics'])
+        self.assertEqual(result['operations']['record']['invariants'], ['positive'])
+        self.assertEqual({w['invariant']: [d['test'] for d in w['checks']] for w in result['witnesses']},
+                         {None: [HAPPY, ORDER], 'positive': [BLOCK]})
+        self.assertFalse(self.scan()['executed'])
+
+    def test_missing_operation_or_invariant_is_not_a_name_match(self):
+        i = self.only.index('#[test]\nfn ' + BLOCK)
+        self.missing(['record:verify_invariants(positive)'], self.only[:i])
+        self.missing(['record:verify'], self.only.replace(HAPPY, 'unrecord_when_positive_emits_journal_amount'))
+        self.missing(['record:verify_invariants(positive)'], self.only.replace('rejects_positive', 'rejects_nonpositive'))
+        self.missing(['record:verify', 'record:verify_invariants(positive)'], self.only.replace('#[test]', ''))
+
+    def test_split_sources_and_explicit_aliases_are_supported(self):
+        i = self.only.index('#[test]\nfn ' + BLOCK)
+        imports = self.only.split('#[test]')[0]
+        (self.root / 'extra.rt').write_text((imports + self.only[i:]).replace('AggregateCoverage,', 'AggregateCoverage as Gate,')
+            .replace('AggregateCoverage::', 'Gate::').replace('Field, record', 'Field, record as change')
+            .replace('= record(', '= change('), encoding='utf-8')
+        self.assertEqual(self.scan(self.only[:i])['diagnostics'], [])
+
+    def test_ignored_result_dead_or_shadowed_call_is_not_evidence(self):
+        check = 'AggregateCoverage::verify(&result).unwrap();'
+        for bad in ['let _ = AggregateCoverage::verify(&result);', 'if false { ' + check + ' }',
+                    'return; ' + check, 'let _ = || ' + check, '/* ' + check + ' */',
+                    'struct AggregateCoverage; ' + check, 'let result = other(); ' + check,
+                    'let result = other(); dtf_testing::AggregateCoverage::verify(&result).unwrap();',
+                    '#[cfg(any())] ' + check, 'let name = "AggregateCoverage::verify";']:
+            with self.subTest(bad=bad):
+                self.missing(['record:verify'], self.only.replace(check, bad))
+        self.missing(['record:verify'], self.only.replace('= record(&Model', '= other::record(&Model'))
+        self.missing(['record:verify'], self.only.replace('let result = record(&Model', 'let mut result = record(&Model'))
+
+    def test_unrelated_or_ambiguous_block_reason_is_not_evidence(self):
+        self.missing(['record:verify_invariants(positive)'], self.only.replace('positive amount required', 'wrong'))
+        extra = 'fn second(_: &Model<Field>, _: &Model<Field>) -> Check { Check::Block("positive amount required".into()) }'
+        changed = self.code.replace('.finish()', '.validate_state(&second).finish()') + extra
+        self.missing(['record:verify_invariants(positive)', 'record:verify_invariants(second)'], code=changed)
+        self.missing(['record:verify_invariants(positive)'], code=self.code.replace('Check::Block', 'Check::Warn'))
+
+    def test_adding_a_business_method_or_check_cannot_silently_pass(self):
+        method = self.code[self.code.index('pub fn record'):].replace('record(', 'reverse(')
+        self.missing(['reverse:verify', 'reverse:verify_invariants(positive)'], code=self.code + method)
+        extra = 'fn forgotten(_: &Model<Field>, _: &Model<Field>) -> Check { Check::Pass }'
+        self.missing(['unregistered Check: IJournal.rt:forgotten'], code=self.code + extra)
+        self.missing(['record:verify_invariants(forgotten)'],
+                     code=self.code.replace('.finish()', '.validate_state(&forgotten).finish()') + extra)
+        self.missing(['record:verify_invariants(positive)'], code=self.code.replace('positive amount required', 'different'))
+
+    def test_unknown_registrations_empty_inventory_and_ambiguous_operations_stop_analysis(self):
+        for code in ['', 'fn private() {}', self.code.replace('&positive', '&other'),
+                     self.code.replace('&positive', '&|_, _| Check::Pass'), self.code + self.code, 'fn broken(']:
+            with self.subTest(code=code), self.assertRaises(ValueError):
+                self.scan(code=code)
+        with self.assertRaises(ValueError):
+            self.scan(self.tests + self.tests)
+
+    def test_only_complete_unambiguous_native_results_count(self):
+        for log in ['', LOG + LOG, LOG.replace('ok', 'ignored', 1), LOG.replace(ORDER, 'another_case'),
+                    LOG.replace(CRATE, CRATE + 'x', 1), LOG.replace('::tests::', '::foreign::', 1),
+                    LOG + 'FAILED ' + CRATE + '::tests::' + BLOCK, LOG.splitlines()[0], LOG.replace('ok', 'skip')]:
+            with self.subTest(log=log), self.assertRaises(ValueError):
+                self.scan(log=log)
+
+    def test_wrong_project_nested_package_or_invalid_source_cannot_pass(self):
+        for root in (self.domain, self.root.with_name('Journal.domain.tests'), self.root.with_name('x.IntegrationTests')):
+            with self.assertRaisesRegex(ValueError, 'X.Domain.Tests'):
+                coverage.analyze(root, 'journal_domain')
+        with self.assertRaises(ValueError):
+            self.scan('fn broken(')
+        nested = self.root / 'nested'
+        nested.mkdir()
+        (nested / 'BUILD').touch()
+        with self.assertRaisesRegex(ValueError, 'nested BUILD'):
+            self.scan()
+
+    def test_cli_separates_static_evidence_execution_and_failures(self):
+        self.scan()
+        def cli(*extra):
+            output, error = io.StringIO(), io.StringIO()
+            with redirect_stdout(output), redirect_stderr(error):
+                code = coverage.main([str(self.root), '--domain-crate', 'journal_domain', *extra])
+            return code, output.getvalue(), error.getvalue()
+        native = self.root.parent / 'log'
+        native.write_text(LOG, encoding='utf-8')
+        self.assertEqual(cli('--log', str(native))[0], 2)
+        self.assertEqual(cli('--test-crate', CRATE)[0], 2)
+        self.assertIn('syntax only', cli()[1])
+        self.assertIn('executed', cli('--log', str(native), '--test-crate', CRATE)[1])
+        self.scan('// <auto-generated />\n' + self.tests)
+        code, output, error = cli('--json')
+        self.assertEqual((code, error), (1, ''))
+        self.assertEqual(json.loads(output)['diagnostics'][0]['id'], 'QG702')
+        self.assertIn('error QG702:', cli()[1])
+
+
+if __name__ == '__main__':
+    unittest.main()

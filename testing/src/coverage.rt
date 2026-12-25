@@ -1,0 +1,63 @@
+//! QG-702 checks outcomes here. The project checker discovers the required tests
+//! from domain sources and checks their execution, without CLR reflection.
+use dtf_seedworks::{AggregateResult, Outcome};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoverageFailure {
+    ExpectedSuccess,
+    ExpectedRejection,
+    WrongReason,
+    EmptyId,
+    WrongStream,
+    WrongVersion,
+    WrongCommand,
+}
+
+pub struct AggregateCoverage;
+
+impl AggregateCoverage {
+    /// Strict happy path. Warnings are publishable, but not a clean success.
+    pub fn verify<V>(result: &AggregateResult<V>) -> Result<(), CoverageFailure> {
+        if result.outcome() != Outcome::Success || !result.reasons().is_empty() {
+            return Err(CoverageFailure::ExpectedSuccess);
+        }
+        Self::verify_event(result)
+    }
+
+    /// Isolate the failing predicate. An unrelated or additional failure is not evidence.
+    pub fn verify_invariants<V>(result: &AggregateResult<V>, reason: &str) -> Result<(), CoverageFailure> {
+        if result.outcome() != Outcome::Exception || result.event().is_some() {
+            return Err(CoverageFailure::ExpectedRejection);
+        }
+        if reason.trim().is_empty() || result.reasons().len() != 1 || result.reasons()[0] != reason {
+            return Err(CoverageFailure::WrongReason);
+        }
+        Ok(())
+    }
+
+    /// QG-705: a record ID identifies the stream, not a separately allocated event UUID.
+    /// Validate the two keys even for a publishable result carrying warnings.
+    pub fn verify_event<V>(result: &AggregateResult<V>) -> Result<(), CoverageFailure> {
+        let event = result.event().ok_or(CoverageFailure::ExpectedSuccess)?;
+        let old = result.before().key();
+        let next = result.candidate().key();
+        let acted = event.acted_on_key();
+        let recorded = event.recorded_key();
+        if old.id == [0; 16] {
+            return Err(CoverageFailure::EmptyId);
+        }
+        if next.id != old.id || event.id() != old.id || acted.id != old.id || recorded.id != old.id {
+            return Err(CoverageFailure::WrongStream);
+        }
+        if old.version < 0 || next.version <= old.version || acted.version != old.version
+            || event.version() != old.version || recorded.version != next.version
+            || event.command().version != recorded.version {
+            return Err(CoverageFailure::WrongVersion);
+        }
+        if event.command() != result.candidate().command() || acted.correlation_token != next.correlation_token
+            || recorded.correlation_token != next.correlation_token {
+            return Err(CoverageFailure::WrongCommand);
+        }
+        Ok(())
+    }
+}

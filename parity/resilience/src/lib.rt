@@ -1,0 +1,20 @@
+#![dialect(Rust)]
+
+//! Compile-only clients. Both raw sends bypass the origin and policy of http::Client.
+pub mod accepted;
+pub mod warnings;
+
+use dtf_crosscutting::http::{Request, Response, Transport};
+use dtf_crosscutting::resilience::{Attempt, Fault};
+
+pub fn res_direct_send<T: Transport>(wire: &mut T, request: &Request, attempt: &Attempt)
+    -> Result<Response, Fault<T::Error>>
+{
+    wire.send(request, attempt)
+}
+
+pub fn res_qualified_send<T: Transport>(wire: &mut T, request: &Request, attempt: &Attempt)
+    -> Result<Response, Fault<T::Error>>
+{
+    Transport::send(wire, request, attempt)
+}

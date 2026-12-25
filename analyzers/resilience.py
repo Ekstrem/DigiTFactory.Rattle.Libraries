@@ -1,0 +1,266 @@
+"""Client-side checks for the typed HTTP boundary, local policies and blocking retry loops.
+
+Require evidence in this file. In particular a policy received from a caller is not
+known to be empty, and a method named send does not by itself identify HTTP.
+"""
+
+import re
+
+from .catalog import diagnostic
+from .syntax import (SCOPES, Source, bare, binding, children, constraints, field, join,
+                     local, parents, path, position, qualified, text, walk)
+
+
+TRANSPORT = 'dtf_crosscutting::http::Transport'
+PIPELINE = 'dtf_crosscutting::resilience::Pipeline'
+RETRY = 'dtf_crosscutting::resilience::Retry'
+SLEEP = 'std::thread::sleep'
+GLOBS = {name.rpartition('::')[2]: name.rpartition('::')[0] for name in (TRANSPORT, PIPELINE, RETRY, SLEEP)}
+DECLARATIONS = {'function_item', 'type_item', 'struct_item', 'enum_item', 'trait_item', 'mod_item'}
+LOOPS = {'loop_expression', 'for_expression', 'while_expression'}
+
+
+def _resolve(source, node):
+    """Extend Source's ordinary imports with the three relevant wildcard imports."""
+    name = path(node)
+    if not name:
+        return ''
+    first, _, tail = name.partition('::')
+    resolved = source.resolve(node)
+    for scope in parents(node):
+        if scope.type not in SCOPES:
+            continue
+        if first in source.imports.get(scope, {}):
+            break
+        # A local declaration wins over an outer use or a glob.
+        item = next((c for c in children(scope) if c.type in DECLARATIONS and path(field(c, 'name')) == first), None)
+        if item:
+            resolved = join(qualified(item), tail)
+            break
+        if GLOBS.get(first) in source.globs.get(scope, ()):
+            resolved = join(GLOBS[first], name)
+            break
+        if scope.parent is not None and scope.parent.type == 'mod_item':
+            break
+    # Do not mistake a local std/dtf_crosscutting imitation for the library.
+    root = resolved.partition('::')[0]
+    if root in ('std', 'dtf_crosscutting') and root in source.types:
+        return ''
+    return resolved
+
+
+class _File:
+    def __init__(self, source):
+        self.source = source
+        self.aliases = {}
+        self.structs = {}
+        self.writes = {}
+        impls = []
+        for item in walk(source.tree.root_node):
+            if item.type == 'type_item':
+                self.aliases[qualified(item)] = field(item, 'type')
+            elif item.type == 'struct_item':
+                self.structs[qualified(item)] = item
+            elif item.type == 'impl_item':
+                impls.append(item)
+            elif item.type == 'assignment_expression':
+                decl = local(field(item, 'left'))
+                if decl:
+                    self.writes.setdefault(decl, item.end_byte)
+        # An inherent send wins over a trait method. Only explicit Transport UFCS
+        # is unambiguous in that case.
+        self.adapters = set()
+        inherent = set()
+        for impl in impls:
+            trait, body = field(impl, 'trait'), field(impl, 'body')
+            if self.nominal(trait) == TRANSPORT:
+                self.adapters.add(self.nominal(field(impl, 'type')))
+            elif trait is None and body and any(path(field(c, 'name')) == 'send' for c in children(body)):
+                inherent.add(self.nominal(field(impl, 'type')))
+        self.adapters.difference_update(inherent, {''})
+
+    def nominal(self, node, seen=()):
+        """Only the outer type or a direct trait bound, never e.g. Vec<T: Transport>."""
+        if node is None or node in seen or len(seen) >= 32:
+            return ''
+        seen = (*seen, node)
+        if node.type == 'reference_type':
+            return self.nominal(field(node, 'type'), seen)
+        if node.type in ('dynamic_type', 'abstract_type'):
+            return self.nominal(field(node, 'trait'), seen)
+        if node.type == 'bounded_type':
+            return TRANSPORT if any(self.nominal(c, seen) == TRANSPORT for c in children(node)) else ''
+        if node.type in ('bracketed_type', 'tuple_type') and len(children(node)) == 1:
+            return self.nominal(children(node)[0], seen)
+        if node.type == 'qualified_type':  # <T as Transport>::send
+            return self.nominal(field(node, 'alias'), seen)
+        name = path(node)
+        if not name:
+            return ''
+        if '::' not in name:
+            for scope in parents(node):
+                if name in ('Self', 'self') and scope.type == 'impl_item':
+                    return self.nominal(field(scope, 'type'), seen)
+                params = field(scope, 'type_parameters')
+                if params and any(path(field(p, 'name')) == name for p in children(params)):
+                    return TRANSPORT if any(self.nominal(b, seen) == TRANSPORT for b in constraints(scope, name)) else ''
+        resolved = _resolve(self.source, node)
+        if resolved in self.aliases:
+            return self.nominal(self.aliases[resolved], seen)
+        return resolved
+
+    def value(self, node):
+        """Follow short let chains, including `let mut p` needed for &mut self, until a write."""
+        node = bare(node)
+        for _ in range(32):
+            if not node or node.type != 'identifier':
+                break
+            decl = local(node)
+            if not decl or decl.type != 'let_declaration':
+                break
+            if decl in self.writes and self.writes[decl] <= node.start_byte:
+                break
+            node = bare(field(decl, 'value'))
+        return node
+
+    def receiver_type(self, node, depth=0):
+        node = bare(node)
+        if not node or depth >= 32:
+            return ''
+        if node.type == 'identifier':
+            decl = binding(node)
+            if not decl or decl.parent.type != 'closure_parameters':
+                decl = local(node)
+            if decl:
+                if field(decl, 'type'):
+                    return self.nominal(field(decl, 'type'))
+                return self.receiver_type(field(decl, 'value'), depth + 1)
+        if node.type == 'unary_expression' and node.children[0].type == '*':
+            return self.receiver_type(children(node)[0], depth + 1)
+        if node.type == 'struct_expression':
+            return self.nominal(field(node, 'name'))
+        if node.type == 'call_expression':
+            fun = bare(field(node, 'function'))
+            return self.nominal(field(self.source.functions.get(self.source.resolve(fun)), 'return_type') or fun)
+        if node.type == 'field_expression' and path(field(node, 'value')) == 'self':
+            return self.member_type(node)
+        return self.nominal(node)
+
+    def member_type(self, node):
+        owner = next((p for p in parents(node) if p.type == 'impl_item'), None)
+        target = field(owner, 'type')
+        struct = self.structs.get(self.nominal(target))
+        body = field(struct, 'body')
+        if not body:
+            return ''
+        member = next((c for c in children(body) if text(field(c, 'name')) == text(field(node, 'field'))), None)
+        typ = field(member, 'type')
+        # `struct Gateway<T> { wire: T } impl<U: Transport> Gateway<U>`
+        params, args = field(struct, 'type_parameters'), field(target, 'type_arguments')
+        if params and args and path(typ):
+            for param, arg in zip(children(params), children(args)):
+                if path(field(param, 'name')) == path(typ):
+                    return self.nominal(arg) or self.nominal(typ)
+        return self.nominal(typ)
+
+    def adapter_body(self, call):
+        fn = next((p for p in parents(call) if p.type == 'function_item'), None)
+        owner = fn.parent.parent if fn and fn.parent else None
+        return (path(field(fn, 'name')) == 'send' and owner is not None and owner.type == 'impl_item'
+                and self.nominal(field(owner, 'trait')) == TRANSPORT)
+
+    def zero_retry(self, node):
+        retry = self.value(node)
+        if not retry or retry.type != 'call_expression':
+            return False
+        fun = bare(field(retry, 'function'))
+        args = children(field(retry, 'arguments'))
+        if len(args) != 2 or path(field(fun, 'name')) != 'new' or self.nominal(field(fun, 'path')) != RETRY:
+            return False
+        count = self.value(args[0])
+        return (count and count.type == 'integer_literal'
+                and re.fullmatch(r'(?:0[box])?0+(?:u32)?', text(count).replace('_', '')) is not None)
+
+    def empty_pipeline(self, receiver, operation):
+        # Prove an empty policy from a fresh constructor. Unknown steps, a breaker
+        # or a timeout stop the proof. Only the last with_retry applies; once ignores it.
+        check_retry = operation == 'replayable'
+        for _ in range(32):
+            node = self.value(receiver)
+            if not node or node.type != 'call_expression':
+                return False
+            fun = bare(field(node, 'function'))
+            args = children(field(node, 'arguments'))
+            if fun.type == 'scoped_identifier' and self.nominal(field(fun, 'path')) == PIPELINE:
+                method = path(field(fun, 'name'))
+                if method != 'with_retry' or len(args) != 2:
+                    return (method, len(args)) in {('new', 0), ('with_clock', 1)}
+                receiver, retry = args
+            elif text(field(fun, 'field')) == 'with_retry' and len(args) == 1:
+                receiver, retry = field(fun, 'value'), args[0]
+            else:
+                return False
+            if check_retry and not self.zero_retry(retry):
+                return False
+            check_retry = False
+        return False
+
+
+def _loop(call):
+    for parent in parents(call):
+        if parent.type in ('function_item', 'closure_expression', 'async_block', 'const_block'):
+            return None  # The operation may execute later, outside this loop.
+        if parent.type in LOOPS:
+            if parent.type != 'for_expression' or call.start_byte >= field(parent, 'body').start_byte:
+                return parent  # The iterator expression is evaluated once.
+    return None
+
+
+def _sleep(source, target):
+    if not target or binding(target) is not None or _resolve(source, target) != SLEEP:
+        return False
+    if target.type == 'identifier':
+        for scope in parents(target):
+            if scope.type in ('for_expression', 'match_arm') and any(
+                    path(n) == path(target) for n in walk(field(scope, 'pattern'))):
+                return False
+    return True
+
+
+def diagnostics(source: Source):
+    file = _File(source)
+    reported = set()
+    for call in source.calls:
+        fun = bare(field(call, 'function'))
+        args = children(field(call, 'arguments'))
+        if len(args) == 1 and path(fun):
+            loop = _loop(call)
+            if loop and loop not in reported and _sleep(source, file.value(fun)):
+                reported.add(loop)
+                yield diagnostic('QG613', 'Blocking std::thread::sleep in a loop; use a configured Pipeline for retries.',
+                                 rule=SLEEP, **position(loop))
+            continue
+        at = field(fun, 'field') or field(fun, 'name')
+        method = text(at).removeprefix('r#')
+        if method not in ('send', 'once', 'replayable'):
+            continue
+        if fun.type == 'field_expression' and len(args) == 2:
+            receiver = field(fun, 'value')
+            if method == 'send':
+                owner = file.receiver_type(receiver)
+        elif fun.type == 'scoped_identifier' and len(args) == 3:
+            receiver = args[0]  # UFCS passes the receiver explicitly.
+            owner = file.nominal(field(fun, 'path'))
+            if method != 'send' and owner != PIPELINE:
+                continue
+        else:
+            continue
+        if method == 'send':
+            if (owner == TRANSPORT or owner in file.adapters) and not file.adapter_body(call):
+                yield diagnostic('QG609', 'Direct Transport::send bypasses http::resilient / http::with_clock.',
+                                 rule='Transport::send', **position(at))
+        elif file.empty_pipeline(receiver, method):
+            rule = 'Pipeline::' + method
+            advice = 'a timeout or breaker' if method == 'once' else 'a timeout, breaker or replay-safe retry'
+            yield diagnostic('QG611', f'{rule} has no effective policy; configure {advice}.',
+                             rule=rule, **position(at))

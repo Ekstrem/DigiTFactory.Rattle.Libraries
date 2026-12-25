@@ -1,6 +1,8 @@
 #![dialect(Rust)]
 
 //! In-process fixtures for event-sourcing tests, not durable storage.
+pub mod coverage;
+pub use coverage::{AggregateCoverage, CoverageFailure};
 pub mod migration;
 pub mod web;
 pub use web::{WebApplication, WebApplicationFactory, WebError, WebRequest, WebResponse};

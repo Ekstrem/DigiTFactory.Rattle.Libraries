@@ -254,7 +254,7 @@ class Source:
                 if local not in self.functions and local not in self.types:
                     if ('dtf_seedworks' in self.globs[scope] and first in
                             ('commit', 'Rules', 'ValueObject', 'Aggregate', 'BoundedContext',
-                             'AggregateOperation', 'AggregateResult', 'ResultNotifier', 'EventBusProducer')):
+                             'AggregateOperation', 'AggregateResult', 'ResultNotifier', 'EventBusProducer', 'Check')):
                         return join('dtf_seedworks', name)
                     if 'dtf_crosscutting::routing' in self.globs[scope] and first == 'ApiController':
                         return join('dtf_crosscutting::routing', name)

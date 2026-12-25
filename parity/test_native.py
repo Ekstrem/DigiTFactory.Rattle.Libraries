@@ -16,6 +16,15 @@ class NativeGateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'QG-604'):
             check_log('FAILED dtf_demo::tests::case_when_bad', ['demo::case_when_bad'])
 
+    def test_exact_inventory_blocks_duplicates_other_results_and_hidden_failures(self):
+        row = 'ok  dtf_demo::tests::good_when_valid\n'
+        names = ['demo::good_when_valid']
+        self.assertEqual(check_log(row, names, exact=True), [])
+        for status in ('FAILED', 'FAIL', 'ignored', 'skipped', 'ok'):
+            for other in (row, row.replace('demo', 'another'), row.replace('tests::', 'tests::other::')):
+                with self.subTest(status=status, other=other), self.assertRaisesRegex(ValueError, 'QG-604'):
+                    check_log(row + other.replace('ok', status), names, exact=True)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1,0 +1,39 @@
+use dtf_crosscutting::http::{self, Method, Options, Response, Transport};
+use dtf_crosscutting::resilience::{Attempt, Clock, Failure, Fault, Pipeline, Retry};
+use dtf_seedworks::Cancellation;
+use std::time::Duration;
+
+// Even without retries the HTTP factory always installs a breaker and a deadline.
+pub fn res_factory_once<T: Transport>(wire: T, ct: &Cancellation) -> Result<Response, http::Error<T::Error>> {
+    let options = Options { retries: 0, ..Options::default() };
+    let mut client = http::resilient("https://journal.test", wire, options).unwrap();
+    client.once(Method::Post, "entries", &[], ct)
+}
+
+pub fn res_factory_with_clock<T: Transport, C: Clock>(wire: T, clock: C, ct: &Cancellation)
+    -> Result<Response, http::Error<T::Error>>
+{
+    let mut client = http::with_clock("https://journal.test", wire, Options::default(), clock).unwrap();
+    client.replayable(Method::Get, "health", &[], ct)
+}
+
+pub fn res_deadline(ct: &Cancellation, write: impl FnMut(&Attempt) -> Result<u32, Fault<()>>)
+    -> Result<u32, Failure<()>>
+{
+    let mut policy = Pipeline::new().with_timeout(Duration::from_secs(2)).unwrap();
+    policy.once(ct, write)
+}
+
+pub fn res_policy_retry(ct: &Cancellation, read: impl FnMut(&Attempt) -> Result<u32, Fault<()>>)
+    -> Result<u32, Failure<()>>
+{
+    let mut policy = Pipeline::new().with_retry(Retry::new(2, Duration::from_millis(10)));
+    policy.replayable(ct, read)
+}
+
+pub fn res_cooperative_wait(attempt: &Attempt, slices: u32) -> bool {
+    for _ in 0..slices {
+        if !attempt.wait(Duration::from_millis(10)) { return false; }
+    }
+    true
+}

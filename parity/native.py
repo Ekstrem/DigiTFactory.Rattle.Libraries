@@ -2,6 +2,7 @@
 
 import re
 import sys
+from collections import Counter
 from pathlib import Path
 
 
@@ -33,12 +34,18 @@ def native_tests():
     return tests
 
 
-def check_log(text, expected):
-    passed = {f'{crate}::{name}' for crate, name in re.findall(
-        r'(?m)^\s*ok[ \t]+dtf_(\w+)::tests::(\w+)\s*$', text)}
-    missing = set(expected) - passed
-    if not expected or missing:
-        error = diagnostic('QG604', f'no successful native result for {sorted(missing)}')
+def check_log(text, expected, *, exact=False):
+    passed = Counter(f'{crate}::{name}' for crate, name in re.findall(
+        r'(?m)^[ \t]*ok[ \t]+dtf_(\w+)::tests::(\w+)[ \t]*\r?$', text))
+    missing = set(expected) - passed.keys()
+    invalid = []
+    if exact:
+        invalid = [line for line in text.splitlines() if re.match(
+            r'(?i)^\s*(?:ok|failed|fail|ignored|skipped)\s+dtf_', line) and not re.fullmatch(
+            r'\s*ok[ \t]+dtf_\w+::tests::\w+\s*', line)]
+        invalid += [name for name, count in passed.items() if count != 1 or name not in expected]
+    if not expected or missing or invalid:
+        error = diagnostic('QG604', f'missing native results: {sorted(missing)}, unexpected: {invalid}')
         raise ValueError('QG-604: ' + error['formatted'])
     # Same threshold and severity as TestNamingAnalyzer. Inspect executed tests only.
     return sorted(name for name in passed if name.split('::')[-1].count('_') < 2)
@@ -46,7 +53,7 @@ def check_log(text, expected):
 
 if __name__ == '__main__':
     tests = native_tests()
-    warnings = check_log(Path(sys.argv[1]).read_text(encoding='utf-8'), tests)
+    warnings = check_log(Path(sys.argv[1]).read_text(encoding='utf-8'), tests, exact=True)
     for name in warnings:
         item = diagnostic('QG701', f'{name}: expected at least two underscores')
         print(f'::{item["severity"]} title=QG-701::{item["formatted"]}')

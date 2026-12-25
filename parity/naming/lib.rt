@@ -1,0 +1,17 @@
+#![dialect(Rust)]
+
+#[cfg(test)]
+mod tests {
+    fn double(value: i32) -> i32 { value * 2 }
+
+    #[test]
+    // One underscore: a QG701 warning, not a harness failure.
+    fn double_value() {
+        assert_eq!(double(3), 6);
+    }
+
+    #[test]
+    fn double_zero_returns_zero() {
+        assert_eq!(double(0), 0);
+    }
+}

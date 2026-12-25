@@ -125,10 +125,11 @@ def verify_descriptors(source, directory, work):
     reader = Path(__file__).resolve().with_name('Descriptors.csproj')
     output = Path(work) / 'reader'
     subprocess.run(['dotnet', 'build', reader, '-c', 'Release', '-warnaserror',
-                    f'-p:AnalyzerBin={directory}', f'-p:BaseIntermediateOutputPath={Path(work) / "obj"}/',
+                    f'-p:AnalyzerBin={directory}', f'-p:DtfSource={source}', f'-p:BaseIntermediateOutputPath={Path(work) / "obj"}/',
                     '-o', output], check=True, timeout=120)
     raw = subprocess.check_output(['dotnet', output / 'Descriptors.dll', directory], timeout=60)
     compare_roslyn(json.loads(raw), diagnostics)
+    subprocess.run(['dotnet', output / 'Descriptors.dll', directory, '--testing'], check=True, timeout=60)
     print('Descriptors OK: 57 original + Api and Master = 59 Roslyn IDs; '
           'assembly, class, severity, HelpLinkUri and message suffix verified')
 

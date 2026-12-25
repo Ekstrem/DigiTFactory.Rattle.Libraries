@@ -19,12 +19,15 @@ python -m analyzers --require-context --require-operations parity/identity/BC-Jo
 python -m analyzers --require-controller parity/identity/BC-Journal/src/Journal.Api
 python -m analyzers parity/identity/BC-Journal/src
 python -m analyzers.testing --require-owner --json parity/identity/BC-Journal/src/Journal.IntegrationTests
-python -m unittest -v analyzers.test_domain analyzers.test_crosscutting analyzers.test_materialization analyzers.test_identity analyzers.test_structure analyzers.test_testing analyzers.test_suites analyzers.test_construction analyzers.test_publication analyzers.test_catalog analyzers.test_dependencies
+python -m analyzers.coverage parity/identity/BC-Journal/src/Journal.Domain.Tests --domain-crate journal_domain --json
+python -m analyzers --suite resilience parity/resilience/src/accepted.rt
+python -m analyzers --suite naming parity/naming/lib.rt
+python -m unittest -v analyzers.test_domain analyzers.test_crosscutting analyzers.test_materialization analyzers.test_identity analyzers.test_structure analyzers.test_testing analyzers.test_suites analyzers.test_construction analyzers.test_publication analyzers.test_catalog analyzers.test_dependencies analyzers.test_naming analyzers.test_coverage analyzers.test_resilience
 ```
 
-Для сервиса передай свои файлы или каталоги. Без `--suite` (или `--suite all`) действуют `domain`, `services`, `crosscutting`, `identity`. Структура — отдельная команда. Проверяй состав домена и API по отдельности: иначе пример из тестов может заполнить пробел в продуктовом слое. Каталог обходится рекурсивно, включая тесты. В тестах самой платформы есть намеренные нарушения. Компилируй клиент независимо. `--json` сохраняет в stdout по каждому файлу списки `operations`, `diagnostics` и `gaps`, при наличии — `excluded`, `contexts`, `descriptions`, `controllers`. Строки и столбцы считаются от единицы, столбцы — в байтах UTF-8. Коды выхода:
+Для сервиса передай свои файлы или каталоги. Без `--suite` (или `--suite all`) действуют `domain`, `services`, `crosscutting`, `identity`, `naming`, `resilience`. Структура и покрытие проекта — отдельные команды. Проверяй состав домена и API по отдельности: иначе пример из тестов может заполнить пробел в продуктовом слое. Каталог обходится рекурсивно, включая тесты. В тестах самой платформы есть намеренные нарушения. Компилируй клиент независимо. `--json` сохраняет в stdout по каждому файлу списки `operations`, `diagnostics` и `gaps`, при наличии — `excluded`, `contexts`, `descriptions`, `controllers`. Строки и столбцы считаются от единицы, столбцы — в байтах UTF-8. Коды выхода:
 
-* `0` — на распознанном подмножестве нет нарушений;
+* `0` — на распознанном подмножестве нет ошибок; предупреждения возможны;
 * `1` — ошибка QG, включая идентификатор, место, причину и ссылку на норму;
 * `2` — ошибка входа, неполное разрешение операции, контроллера или контекста, отсутствие операций при `--require-operations` либо контроллеров при `--require-controller`. Не засчитывать как ожидаемую ошибку QG.
 
@@ -53,6 +56,23 @@ python -m unittest -v analyzers.test_domain analyzers.test_crosscutting analyzer
 
 Поддерживаются прямые пути, обычные импорты и алиасы, `dtf_seedworks::*`, `dtf_crosscutting::routing::*`, простые локальные `type` для контроллеров. Нет раскрытия макросов, полноценного разрешения между файлами, проверки активной конфигурации, HTTP-диспетчеризации и прав. Не используй `--project` на разных проектах одновременно.
 
+## Имена и покрытие домена
+
+**QG-701** (`--suite naming`) проверяет свободные функции с явным `#[test]` в файле и вложенных модулях. Даже у `#[ignore]` или соседнего `#[cfg]` имя с менее чем двумя `_` даёт одно предупреждение на идентификаторе. Как в Roslyn, слова When и Should не обязательны, `two__` формально проходит. Не выводит смысл имени, не раскрывает макросы и `cfg_attr`, пропускает сгенерированные файлы. [Два намеренных контроля](../parity/naming/lib.rt) в CI компилируются и исполняются отдельно. [Сверка](../parity/naming/verify.py) требует ровно одного предупреждения и совпадения результата с анализом лога. У штатных тестов сравниваются также реестр и дерево объявлений по имени и строке.
+
+**QG-702** проверяй командой [coverage](coverage.py) после успешного нативного запуска, не только при сканировании файлов. Пример для Bash, `python` из окружения выше:
+
+```sh
+set -euo pipefail
+service=parity/identity/BC-Journal
+../bazel test --color=no --curses=no --test_output=all "//$service/src/Journal.Domain.Tests:domain_test" 2>&1 | tee .tools/domain.log
+python -m analyzers.coverage "$service/src/Journal.Domain.Tests" --domain-crate journal_domain --test-crate dtf_journal_domain_tests --log .tools/domain.log --json
+```
+
+* Независимо от `BC-` проверяются соседние пакеты `X.Domain.Tests` и `X.Domain`. Без двух последних параметров (`--test-crate`, `--log`) получишь только `executed=false`. C ними требуется ровно одна строка `ok CRATE::tests::NAME` для каждого объявленного теста этого проекта, без лишних результатов его crate. Недостоверный ввод, неизвестные цепочки и неоднозначные имена — код 2. Сведения из лога не доказывают его происхождение: используй вывод именно этой сборки. Не подавай `rustc --test`.
+* В домене ищутся публичные функции, методы и реализации `*Aggregate` с результатом `AggregateResult` и прямым `commit`. Для каждой операции нужен `<op>_when_<сценарий>` с `AggregateCoverage::verify(&result).unwrap();`, для каждого зарегистрированного предиката — `<op>_rejects_<predicate>_when_<сценарий>` с `AggregateCoverage::verify_invariants(&result, "причина").unwrap();`. Допустим `expect` вместо `unwrap`. Для разных операций с общим предикатом нужны независимые проверки. Неиспользуемая двухаргументная функция с явным `Check` также мешает зачёту. Нет ни одного инварианта на проект — ручной разбор пропусков, а не автоматическое прохождение обоих контролей. При неполном покрытии одна ошибка QG702 на проект без фиктивной строки. [Контрпримеры](test_coverage.py).
+* Поддержаны прямой вызов из указанного crate или один простой неизменяемый `let`, вызов проверки отдельной инструкцией на верхнем уровне теста, именованные предикаты в файле операции и уникальные строковые литералы в `Check::Block("…".to_string())` (также `into` или `to_owned`). Это соглашение строже исходного [поиска по подстроке](../compat/analyzers/TestingControls.cs). Нет полного анализа потока данных, достижимости, межфайловых алиасов, замыканий, динамических причин, состава цели и регистрации от макросов. Проверяй JSON `operations` и `witnesses` вместе с канвасом; порядок переходов проверяется отдельным [тестом](../parity/identity/BC-Journal/src/Journal.Domain.Tests/tests.rt), не выводится по именам.
+
 ## Тесты сервиса (`python -m analyzers.testing PROJECT_DIR`)
 
 Передавай корень **одного** тестового проекта, не всего `src`. Область действия — точное совпадение `BC-X/src/X.IntegrationTests/` в пути исходника, включая регистр. `X` состоит из букв и десятичных цифр (как `Char.IsLetterOrDigit` в исходнике); для совместимости с QG-618 также разрешён ASCII-префикс `[A-Za-z][A-Za-z0-9_]*`. Учитываются разделители Windows и Linux. `--project NAME` задаёт логическое имя вместо имени папки, не позволяя переименовать канонический проект для обхода проверки.
@@ -79,6 +99,14 @@ python -m unittest -v analyzers.test_domain analyzers.test_crosscutting analyzer
 * **QG-112** — [анализатор](publication.py) отмечает аргумент `publish` или `publish_durable` у распознанного `EventBusProducer` или `InMemoryBus`, если событие принудительно извлечено через `unwrap`, `expect`, запасное значение и т. п. Учтены короткие локальные цепочки, алиасы, прямые ограничения generic, UFCS, геттер через ссылку на метод или замыкание. Для выбора по имени моделируется одна ветвь `match`, остальные немедленно возвращают управление. Не моделируются произвольная рефлексия, скрытые за вызовами связи, переменные после присваивания и весь граф типов. Непосредственную передачу `Option`, причин отказа и ручную сборку события отвергает компилятор. Используй `if let Some(event) = result.event()` или ветви `DecisionRef`. Не публикуй отказ даже при непустой дельте.
 
 В `services` заголовок сгенерированного файла действует как в `crosscutting`. [Проверка](test_construction.py) ожидает девять доменных и восемь сервисных ошибок на 24 [компилируемых клиентах](../parity/decisions/src/lib.rt) (`//parity/decisions:decision_clients`). Ещё десять примеров независимо проверяются анализатором **и** как `compile-fail`.
+
+## Устойчивость (`--suite resilience`)
+
+Проверки относятся к **клиенту** [типизированной библиотеки](../crosscutting/src/http.rt). В [десяти компилируемых примерах](../parity/resilience/src) [тест](test_resilience.py) требует двух ошибок QG609, двух предупреждений QG611 и одного QG613. Сгенерированные файлы пропускаются. Нет полного вывода типов, анализа чужих фабрик и межфайловых вызовов.
+
+* **QG-609** — прямой вызов `Transport::send` в обход `http::resilient`/`http::with_clock`, включая UFCS и известные ограничения generic. Делегация из самого `impl Transport` в `send` допустима. Одного имени `send` недостаточно.
+* **QG-611** — при вызове `Pipeline::once` или `replayable` нет заведомо действующей политики: обнаружена свежая цепочка без таймаута и breaker, у `replayable` также нет retry или последний retry равен нулю. `once` не делает повтор даже при настроенном retry. Не включай повтор записи ради устранения предупреждения: задай таймаут или breaker. Фабрика HTTP ставит обе защиты и при нуле повторов. Неизвестная политика не считается пустой.
+* **QG-613** — один сигнал на ближайший `loop`/`for`/`while` со `std::thread::sleep`. Это может быть и polling. Не диагностирует `Clock::sleep`, `Attempt::wait`, косвенную задержку внутри другого метода и отложенные замыкания.
 
 ## Сквозные правила (`--suite crosscutting`)
 

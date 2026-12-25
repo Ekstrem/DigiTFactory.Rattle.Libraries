@@ -7,6 +7,7 @@
     <IsPackable>false</IsPackable>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="$(DtfSource)/Testing/AggregateCoverage.cs" Link="Original/AggregateCoverage.cs" />
     <!-- Reuse Roslyn from the tested build, not a second package resolution. -->
     <Reference Include="Microsoft.CodeAnalysis" HintPath="$(AnalyzerBin)/Microsoft.CodeAnalysis.dll" />
     <Reference Include="Microsoft.CodeAnalysis.CSharp" HintPath="$(AnalyzerBin)/Microsoft.CodeAnalysis.CSharp.dll" />

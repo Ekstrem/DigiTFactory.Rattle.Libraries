@@ -1,4 +1,5 @@
 use dtf_seedworks::{Command, Context, Model, Outcome};
+use dtf_testing::{AggregateCoverage, FixtureError, Journal};
 use journal_domain::{Field, record};
 
 fn metadata() -> Command {
@@ -8,21 +9,48 @@ fn metadata() -> Command {
 #[test]
 fn record_when_positive_emits_journal_amount() {
     let result = record(&Model::empty([2; 16]), metadata(), 15);
+    AggregateCoverage::verify(&result).unwrap();
     assert_eq!(result.outcome(), Outcome::Success);
     let event = result.event().unwrap();
     assert_eq!(event.context(), Context { name: "Journal", microservice_version: 1 });
     assert_eq!(event.changes().get(&"Amount".to_string()), Some(&Some(Field(15))));
     assert_eq!(event.command(), &metadata());
+    assert_eq!(event.acted_on_key().version, 0);
+    assert_eq!(event.recorded_key().version, 42);
+    assert_eq!(event.id(), [2; 16]);
 }
 
 #[test]
-fn record_when_nonpositive_blocks_without_event() {
+fn record_rejects_positive_when_amount_is_zero() {
     let old = Model::empty([2; 16]);
-    for n in [0, -1] {
-        let result = record(&old, metadata(), n);
-        assert_eq!(result.outcome(), Outcome::Exception);
-        assert_eq!(result.reasons()[0], "positive amount required");
-        assert!(result.event().is_none());
-        assert!(old.values().is_empty());
-    }
+    let result = record(&old, metadata(), 0);
+    AggregateCoverage::verify_invariants(&result, "positive amount required").unwrap();
+    assert_eq!(result.outcome(), Outcome::Exception);
+    assert_eq!(result.reasons()[0], "positive amount required");
+    assert!(result.event().is_none());
+    assert!(old.values().is_empty());
+}
+
+#[test]
+fn record_when_rejected_between_writes_preserves_the_previous_version() {
+    let id = [2; 16];
+    let mut store = Journal::new();
+    let first = record(&Model::empty(id), metadata(), 15);
+    store.append(first.event().unwrap()).unwrap();
+    let at_42 = store.load(id).unwrap();
+    let rejected = record(&at_42, Command { version: 50, correlation_token: [5; 16], ..metadata() }, -1);
+    AggregateCoverage::verify_invariants(&rejected, "positive amount required").unwrap();
+    assert_eq!(store.load(id).unwrap(), at_42);
+    let later = record(&at_42, Command { version: 93, correlation_token: [6; 16], ..metadata() }, 21);
+    AggregateCoverage::verify(&later).unwrap();
+    let event = later.event().unwrap();
+    assert_eq!(event.acted_on_key().version, 42);
+    assert_eq!(event.acted_on_key().correlation_token, [6; 16]);
+    assert_eq!(event.recorded_key().version, 93);
+    store.append(event).unwrap();
+    let stale = record(&at_42, Command { version: 100, correlation_token: [7; 16], ..metadata() }, 30);
+    assert_eq!(store.append(stale.event().unwrap()), Err(FixtureError::VersionConflict));
+    assert_eq!(store.len(), 2);
+    assert_eq!(store.at(id, 50).unwrap(), at_42);
+    assert_eq!(store.load(id).unwrap().values().get(&"Amount".to_string()), Some(&Some(Field(21))));
 }

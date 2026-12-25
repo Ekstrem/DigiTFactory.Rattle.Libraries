@@ -5,8 +5,11 @@ import json
 import sys
 from pathlib import Path
 
-from . import construction, crosscutting, domain, identity, publication
+from . import construction, crosscutting, domain, identity, naming, publication, resilience
 from .syntax import Source
+
+
+ADDITIONAL = ('crosscutting', 'identity', 'services', 'naming', 'resilience')
 
 
 def inspect_file(path, suite, project=None):
@@ -17,7 +20,7 @@ def inspect_file(path, suite, project=None):
               {'operations': [], 'diagnostics': [], 'gaps': []})
     if suite != 'domain':
         if crosscutting.generated(source):
-            groups = ['crosscutting', 'identity', 'services'] if suite == 'all' else [suite]
+            groups = ADDITIONAL if suite == 'all' else [suite]
             result['excluded'] = [f'{group}: generated header' for group in groups]
         else:
             if suite in ('crosscutting', 'all'):
@@ -27,6 +30,10 @@ def inspect_file(path, suite, project=None):
             if suite in ('services', 'all'):
                 result['diagnostics'].extend(construction.notifier_diagnostics(source))
                 result['diagnostics'].extend(publication.diagnostics(source))
+            if suite in ('naming', 'all'):
+                result['diagnostics'].extend(naming.diagnostics(source))
+            if suite in ('resilience', 'all'):
+                result['diagnostics'].extend(resilience.diagnostics(source))
             result['diagnostics'].sort(key=lambda d: (d['line'], d['column'], d['id']))
     return result
 
@@ -35,7 +42,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('paths', nargs='+', type=Path)
     parser.add_argument('--json', action='store_true', help='emit the full matrix and diagnostics as JSON')
-    parser.add_argument('--suite', choices=('all', 'domain', 'crosscutting', 'identity', 'services'), default='all',
+    parser.add_argument('--suite', choices=('all', 'domain', *ADDITIONAL), default='all',
                         help='analyzer family; default: all')
     parser.add_argument('--require-operations', action='store_true', help='fail if no SeedWorks calls were found')
     parser.add_argument('--project', help='logical project, e.g. Journal.Domain; defaults to src/Context.Layer')
