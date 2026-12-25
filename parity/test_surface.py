@@ -34,10 +34,26 @@ class PublicTypes(unittest.TestCase):
 
     def test_nonexistent_target_or_mislabeled_gap_fails(self):
         for src, dst in (('seedworks/model:Model', 'seedworks/model:Missing'),
-                         ('|Пробел|-|', '|Профиль|-|'), ('|Стенд|', '|Пройдено|'),
-                         ('|Пробел|-|', '|Пробел|seedworks/model:Model|')):
+                         ('|Профиль|seedworks/crud:SingleReadMode|', '|Профиль|-|'), ('|Стенд|', '|Пройдено|'),
+                         ('|Профиль|seedworks/crud:SingleReadMode|', '|Пробел|seedworks/crud:SingleReadMode|')):
             with self.subTest(dst=dst), self.assertRaises(ValueError):
                 surface.report(self.sources, self.reviews.replace(src, dst))
+
+    def test_a_real_gap_is_still_counted_and_has_no_target(self):
+        changed = self.reviews.replace('|Профиль|seedworks/crud:SingleReadMode|', '|Пробел|-|')
+        report = surface.report(self.sources, changed)
+        self.assertIn('Пробел — 1.', report)
+        self.assertEqual(report.count('| Пробел | — |'), 1)
+
+    def test_repository_ports_are_not_mapped_to_event_or_projection_stores(self):
+        for name, category, target in [('ICommandRepository`2', 'Профиль', 'CommandRepository'),
+                                       ('IQueryRepository`2', 'Замена', 'QueryRepository'),
+                                       ('IUnitOfWork`2', 'Профиль', 'UnitOfWork'), ('ITransaction', 'Профиль', 'Transaction'),
+                                       ('ISqlProgrammability', 'Замена', 'SqlProgrammability'),
+                                       ('SingleReadMode', 'Профиль', 'SingleReadMode')]:
+            prefix = f'SeedWorks.TacticalPatterns.Repository|{name}|{category}|seedworks/crud:{target}'
+            row, = [line for line in self.reviews.splitlines() if line.startswith(prefix)]
+            self.assertEqual('postgres/crud:Crud' in row.split('|')[3].split(), name != 'SingleReadMode')
 
     def test_metadata_rejects_repeated_missing_and_foreign_declarations(self):
         self.assertEqual(surface.compare(self.sources, '\n'.join(reversed(self.rows))), (3 * len(self.rows), 0))

@@ -110,6 +110,16 @@ class Handlers(unittest.TestCase):
         self.replace('view.get(id, ct)', 'view.get(id, ct).map_err(other)', '204')
         self.replace('view: &mut', 'p: JournalProvider, view: &mut', '211')
 
+    def test_crud_dependencies_in_application_entries(self):
+        self.replace('view: &mut', 'db: &mut dyn dtf_seedworks::Transaction<E>, view: &mut', '204')
+        self.replace('view: &mut', 'db: &mut dyn other::Transaction<E>, view: &mut')
+        self.replace('R: ModelRepository<Field, E>', 'R: dtf_seedworks::QueryRepository<C,V,M,E>', '212')
+        # A no-aggregate exception is only for local actions, not a route to direct persistence.
+        local = b'pub fn refresh<E>(db: &mut dyn dtf_seedworks::UnitOfWork<C,V,M,E>) {}'
+        with patch.object(Path, 'read_bytes', return_value=local):
+            self.assertEqual([d['id'] for d in self.cli(1, ['--no-aggregate', 'refresh=cache_only'])['diagnostics']],
+                             ['QG210'])
+
     def test_no_aggregate_is_explicit_local_only_and_non_fatal(self):
         args = ['--no-aggregate', 'refresh=local_cache']
         local = b'pub fn refresh(cache: &mut bool) { *cache = false; }'

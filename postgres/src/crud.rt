@@ -1,0 +1,269 @@
+//! Dedicated blocking session for plain CRUD. Never point it at event or projection tables.
+use crate::{Client, Error, Rows, aggregate, identifier};
+use dtf_seedworks::{BoundedContext, Cancellation, CommandRepository, Context, ContextValue, Isolation,
+    Model, ModelQuery, QueryRepository, Routine, RowOrder, SqlProgrammability, SqlRow, StoreError,
+    Transaction, UnitOfWork, ValueObject};
+use dtf_serialization::{Codec, Format, Serializer, guid};
+use std::marker::PhantomData;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Phase { Idle, Active, Failed }
+
+enum Change<V> { Add(Model<V>), Update(Model<V>), Delete(Model<V>) }
+
+/// Owns the client. Dropping it closes the session, rolling back any open transaction.
+/// Save consumes a submitted batch even on failure. There is no automatic replay.
+pub struct Crud<C: BoundedContext, D: Codec> {
+    db: Client,
+    schema: String,
+    table: String,
+    context: Context,
+    codec: Serializer<D>,
+    staged: Vec<Change<D::Value>>,
+    phase: Phase,
+    marker: PhantomData<C>,
+}
+
+impl<C: BoundedContext, D: Codec> Crud<C, D> where D::Value: ContextValue<C> {
+    /// Dedicated, trusted schema. The caller owns DDL compatibility and routine permissions.
+    pub fn new(db: Client, schema: &str, table: &str, codec: Serializer<D>) -> Result<Self, Error> {
+        db.ensure_idle()?;
+        let context = C::description();
+        if context != D::Value::context() || context.name.is_empty() { return Err(Error::WrongContext); }
+        if codec.format() != Format::JsonEnvelope { return Err(Error::InvalidData); }
+        let schema = identifier(schema)?;
+        let table = format!("{}.{}", schema, identifier(table)?);
+        Ok(Self { db, schema, table, context, codec, staged: Vec::new(), phase: Phase::Idle, marker: PhantomData::<C> })
+    }
+
+    pub fn migrate(&mut self) -> Result<(), Error> {
+        if self.phase != Phase::Idle || !self.staged.is_empty() { return Err(Error::Transaction); }
+        let create = format!("CREATE SCHEMA IF NOT EXISTS {}", self.schema);
+        let ddl = format!(r#"CREATE TABLE IF NOT EXISTS {} (
+            "Context" text COLLATE "C" NOT NULL, "Revision" integer NOT NULL,
+            "Id" uuid NOT NULL, "Version" bigint NOT NULL, "Data" jsonb NOT NULL,
+            PRIMARY KEY ("Context", "Revision", "Id"))"#, self.table);
+        self.db.transaction(|db| {
+            db.query(&create, &[])?;
+            db.query(&ddl, &[])?;
+            Ok(())
+        })
+    }
+
+    fn ready(&self) -> Result<(), Error> {
+        if !self.db.usable { return Err(Error::Unknown); }
+        if self.phase == Phase::Failed { return Err(Error::Transaction); }
+        Ok(())
+    }
+
+    fn checked<T>(&mut self, result: Result<T, Error>) -> Result<T, Error> {
+        if result.is_err() && self.phase == Phase::Active { self.phase = Phase::Failed; }
+        result
+    }
+
+    fn stage(&mut self, change: Change<D::Value>) -> Result<(), Error> {
+        self.ready()?;
+        if self.staged.len() >= i32::MAX as usize { return Err(Error::Bounds); }
+        self.staged.push(change);
+        Ok(())
+    }
+
+    fn flush(&mut self, changes: Vec<Change<D::Value>>) -> Result<i32, Error> {
+        let count = changes.len() as i32;
+        let revision = self.context.microservice_version.to_string();
+        for change in changes {
+            let (model, insert) = match change {
+                Change::Delete(model) => {
+                    let id = guid::format(model.key().id);
+                    let sql = format!(r#"DELETE FROM {} WHERE "Context"=$1 AND "Revision"=$2 AND "Id"=$3 RETURNING "Id""#, self.table);
+                    let rows = self.db.query(&sql, &[Some(self.context.name), Some(&revision), Some(&id)])?;
+                    if rows.len() != 1 || rows.required(0, 0)? != id { return Err(Error::Conflict); }
+                    continue;
+                }
+                Change::Update(model) => (model, false),
+                Change::Add(model) => (model, true),
+            };
+            let key = model.key();
+            let id = guid::format(key.id);
+            let version = key.version.to_string();
+            let payload = aggregate::encode(&model, &self.codec)?;
+            let sql = if insert {
+                format!(r#"INSERT INTO {} ("Context","Revision","Id","Version","Data") VALUES ($1,$2,$3,$4,$5)
+                    RETURNING "Context","Revision","Id","Version","Data""#, self.table)
+            } else {
+                format!(r#"UPDATE {} SET "Version"=$4, "Data"=$5 WHERE "Context"=$1 AND "Revision"=$2 AND "Id"=$3
+                    RETURNING "Context","Revision","Id","Version","Data""#, self.table)
+            };
+            let rows = self.db.query(&sql, &[Some(self.context.name), Some(&revision), Some(&id), Some(&version), Some(&payload)])?;
+            if rows.len() != 1 { return Err(Error::Conflict); }
+            if rows.required(0, 0)? != self.context.name || rows.required(0, 1)? != revision
+                || rows.required(0, 2)? != id || rows.required(0, 3)? != version
+                || aggregate::decode(key.id, key.version, &rows.required(0, 4)?, &self.codec)? != model {
+                return Err(Error::InvalidData);
+            }
+        }
+        Ok(count)
+    }
+
+    fn read(&mut self, query: &ModelQuery) -> Result<Vec<Model<D::Value>>, Error> {
+        let revision = self.context.microservice_version.to_string();
+        let id = query.id.map(guid::format);
+        let lo = query.min_version.map(|n| n.to_string());
+        let hi = query.max_version.map(|n| n.to_string());
+        let order = match query.order {
+            RowOrder::Id => r#""Id""#,
+            RowOrder::VersionAsc => r#""Version", "Id""#,
+            RowOrder::VersionDesc => r#""Version" DESC, "Id""#,
+        };
+        let (limit, offset) = match query.page {
+            None => (None, None),
+            Some(p) if p.size() > i64::MAX as usize || p.offset() > i64::MAX as usize => return Err(Error::Bounds),
+            Some(p) => (Some(p.size().to_string()), Some(p.offset().to_string())),
+        };
+        let sql = format!(r#"SELECT "Id","Version","Data" FROM {} WHERE "Context"=$1 AND "Revision"=$2
+            AND ($3::uuid IS NULL OR "Id"=$3) AND ($4::bigint IS NULL OR "Version">=$4)
+            AND ($5::bigint IS NULL OR "Version"<=$5) ORDER BY {} LIMIT $6::bigint OFFSET $7::bigint"#, self.table, order);
+        let rows = self.db.query(&sql, &[Some(self.context.name), Some(&revision), id.as_deref(), lo.as_deref(),
+            hi.as_deref(), limit.as_deref(), offset.as_deref()])?;
+        let mut models = Vec::new();
+        for i in 0..rows.len() {
+            let id = guid::parse(&rows.required(i, 0)?).ok_or(Error::InvalidData)?;
+            let version = rows.required(i, 1)?.parse::<i64>().map_err(|_| Error::InvalidData)?;
+            models.push(aggregate::decode(id, version, &rows.required(i, 2)?, &self.codec)?);
+        }
+        Ok(models)
+    }
+}
+
+impl<C: BoundedContext, D: Codec> CommandRepository<C, D::Value, Model<D::Value>, Error> for Crud<C, D>
+where D::Value: ContextValue<C> {
+    fn add(&mut self, model: Model<D::Value>) -> Result<(), Error> { self.stage(Change::Add(model)) }
+    fn update(&mut self, model: Model<D::Value>) -> Result<(), Error> { self.stage(Change::Update(model)) }
+    fn delete(&mut self, model: Model<D::Value>) -> Result<(), Error> { self.stage(Change::Delete(model)) }
+}
+
+impl<C: BoundedContext, D: Codec> QueryRepository<C, D::Value, Model<D::Value>, Error> for Crud<C, D>
+where D::Value: ContextValue<C> {
+    fn query(&mut self, query: &ModelQuery, ct: &Cancellation) -> Result<Vec<Model<D::Value>>, StoreError<Error>> {
+        ct.check()?;
+        self.ready().map_err(StoreError::Backend)?;
+        let result = self.read(query);
+        self.checked(result).map_err(StoreError::Backend)
+    }
+
+    fn count(&mut self, ct: &Cancellation) -> Result<i64, StoreError<Error>> {
+        ct.check()?;
+        self.ready().map_err(StoreError::Backend)?;
+        let revision = self.context.microservice_version.to_string();
+        let sql = format!(r#"SELECT count(*) FROM {} WHERE "Context"=$1 AND "Revision"=$2"#, self.table);
+        let result = self.db.query(&sql, &[Some(self.context.name), Some(&revision)])
+            .and_then(|rows| rows.required(0, 0)?.parse::<i64>().map_err(|_| Error::InvalidData));
+        self.checked(result).map_err(StoreError::Backend)
+    }
+}
+
+impl<C: BoundedContext, D: Codec> UnitOfWork<C, D::Value, Model<D::Value>, Error> for Crud<C, D>
+where D::Value: ContextValue<C> {
+    fn command_repository(&mut self) -> &mut dyn CommandRepository<C, D::Value, Model<D::Value>, Error> { self }
+    fn query_repository(&mut self) -> &mut dyn QueryRepository<C, D::Value, Model<D::Value>, Error> { self }
+    fn transaction_manager(&mut self) -> &mut dyn Transaction<Error> { self }
+    fn programmability(&mut self) -> &mut dyn SqlProgrammability<Error> { self }
+
+    fn save(&mut self, ct: &Cancellation) -> Result<i32, StoreError<Error>> {
+        ct.check()?;
+        self.ready().map_err(StoreError::Backend)?;
+        if self.staged.is_empty() { return Ok(0); }
+        let implicit = self.phase == Phase::Idle;
+        if implicit { self.db.begin().map_err(StoreError::Backend)?; }
+        let changes = std::mem::take(&mut self.staged);
+        let result = self.flush(changes);
+        let outcome = if implicit { self.db.finish(result) } else { self.checked(result) };
+        outcome.map_err(StoreError::Backend)
+    }
+}
+
+impl<C: BoundedContext, D: Codec> Transaction<Error> for Crud<C, D> where D::Value: ContextValue<C> {
+    fn begin(&mut self, isolation: Isolation, ct: &Cancellation) -> Result<(), StoreError<Error>> {
+        ct.check()?;
+        self.ready().map_err(StoreError::Backend)?;
+        if self.phase != Phase::Idle || !self.staged.is_empty() { return Err(StoreError::Backend(Error::Transaction)); }
+        self.db.ensure_idle().map_err(StoreError::Backend)?;
+        let sql = match isolation {
+            Isolation::ReadCommitted => "BEGIN ISOLATION LEVEL READ COMMITTED",
+            Isolation::RepeatableRead => "BEGIN ISOLATION LEVEL REPEATABLE READ",
+            Isolation::Serializable => "BEGIN ISOLATION LEVEL SERIALIZABLE",
+        };
+        self.db.query(sql, &[]).map_err(StoreError::Backend)?;
+        self.phase = Phase::Active;
+        Ok(())
+    }
+
+    fn commit(&mut self) -> Result<(), Error> {
+        self.ready()?;
+        if self.phase != Phase::Active || !self.staged.is_empty() { return Err(Error::Transaction); }
+        self.phase = Phase::Idle;
+        self.db.finish(Ok(()))
+    }
+
+    fn rollback(&mut self) -> Result<(), Error> {
+        if self.phase == Phase::Idle { return Err(Error::Transaction); }
+        self.staged.clear();
+        self.phase = Phase::Idle;
+        self.db.rollback()
+    }
+}
+
+// Functions can also have side effects. Keep every call and its shape checks inside
+// an explicit transaction; a routine error invalidates commit until rollback.
+enum Form { Scalar, Table, Procedure, Output }
+
+fn decode(rows: Rows) -> Result<Vec<SqlRow>, Error> {
+    let mut list = Vec::new();
+    for i in 0..rows.len() {
+        let mut row = Vec::new();
+        for j in 0..rows.columns() { row.push(rows.get(i, j)?); }
+        list.push(row);
+    }
+    Ok(list)
+}
+
+impl<C: BoundedContext, D: Codec> Crud<C, D> where D::Value: ContextValue<C> {
+    fn call(&mut self, form: Form, routine: Routine<'_>) -> Result<Vec<SqlRow>, Error> {
+        self.ready()?;
+        if self.phase != Phase::Active { return Err(Error::Transaction); }
+        let result = self.execute(form, routine);
+        self.checked(result)
+    }
+
+    fn execute(&mut self, form: Form, routine: Routine<'_>) -> Result<Vec<SqlRow>, Error> {
+        let name = identifier(routine.name)?;
+        if routine.params.len() > 128 { return Err(Error::TooManyParameters); }
+        let mut args = Vec::new();
+        for i in 0..routine.params.len() { args.push(format!("${}", i + 1)); }
+        let prefix = match form { Form::Scalar => "SELECT", Form::Table => "SELECT * FROM", _ => "CALL" };
+        let sql = format!("{} {}.{}({})", prefix, self.schema, name, args.join(","));
+        let rows = self.db.query(&sql, routine.params)?;
+        match form {
+            Form::Scalar if rows.len() != 1 || rows.columns() != 1 => Err(Error::InvalidData),
+            Form::Procedure if rows.columns() != 0 => Err(Error::InvalidData),
+            Form::Output if rows.columns() == 0 => Err(Error::InvalidData),
+            _ => decode(rows),
+        }
+    }
+}
+
+impl<C: BoundedContext, D: Codec> SqlProgrammability<Error> for Crud<C, D> where D::Value: ContextValue<C> {
+    fn exec_scalar_func(&mut self, call: Routine<'_>) -> Result<Option<String>, Error> {
+        let mut rows = self.call(Form::Scalar, call)?;
+        Ok(rows[0][0].take())
+    }
+    fn exec_table_func(&mut self, call: Routine<'_>) -> Result<Vec<SqlRow>, Error> { self.call(Form::Table, call) }
+    fn exec_stored_proc(&mut self, call: Routine<'_>) -> Result<(), Error> {
+        self.call(Form::Procedure, call)?;
+        Ok(())
+    }
+    fn exec_stored_proc_list(&mut self, call: Routine<'_>) -> Result<Vec<SqlRow>, Error> { self.call(Form::Output, call) }
+    fn exec_stored_proc_single(&mut self, call: Routine<'_>) -> Result<Option<SqlRow>, Error> {
+        Ok(self.call(Form::Output, call)?.into_iter().next())
+    }
+}

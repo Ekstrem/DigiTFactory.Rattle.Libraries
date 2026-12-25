@@ -125,7 +125,7 @@ pub fn typed_query(key: String) -> Result<bool, ()> {
 use dtf_eventbus::InMemoryBus;
 use dtf_seedworks::{BoundedContext, Context, DomainEventHandler, EventObserver, ReadModel, ValueObject};
 
-struct Counts;
+pub struct Counts;
 impl BoundedContext for Counts {
     fn description() -> Context { Scalar::context() }
 }
@@ -241,4 +241,22 @@ impl OperationValidator<Counts, Total> for StartValidator { fn name(&self) -> &s
 pub fn validate_start(snapshot: &Model<Total>) -> bool {
     let check: &dyn OperationValidator<Counts, Total> = &StartValidator;
     check.name() == "Start" && check.validate_model(snapshot)
+}
+
+use dtf_seedworks::{Cancellation, CommandRepository, ModelQuery, ReadRepository, StoreError, UnitOfWork};
+
+pub fn crud_snapshots(unit: &mut dyn UnitOfWork<Counts, Total, Model<Total>, i32>, ct: &Cancellation)
+    -> Result<Vec<Model<Total>>, StoreError<i32>>
+{
+    unit.query_repository().query(&ModelQuery::all(), ct)
+}
+
+pub fn staged_insert(writer: &mut dyn CommandRepository<Counts, Total, Model<Total>, i32>, model: Model<Total>)
+    -> Result<(), i32>
+{
+    writer.add(model)
+}
+
+pub fn view_count(view: &mut dyn ReadRepository<i32, i32>, ct: &Cancellation) -> Result<u64, StoreError<i32>> {
+    view.count(ct)
 }

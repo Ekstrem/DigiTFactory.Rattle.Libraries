@@ -171,6 +171,8 @@ def _crates(items):
 class _Names:
     """Keep crate-local symbols separate from external SeedWorks names, even under aliases."""
 
+    exports = EXPORTS
+
     def __init__(self, entries):
         self.locals = set()
         self.aliases = {}
@@ -237,7 +239,7 @@ class _Names:
                             full = '::' + full
                         if alias == head:
                             return self.qualify(scope, join(full, tail))
-                        if alias == '*' and head in EXPORTS and self.qualify(scope, full) == 'dtf_seedworks':
+                        if alias == '*' and head in self.exports and self.qualify(scope, full) == 'dtf_seedworks':
                             seed_glob = True
                 elif item.type in (*TYPES, 'type_item', 'const_item', 'static_item', 'function_item', 'mod_item'):
                     if path(field(item, 'name')) == head:
@@ -279,7 +281,7 @@ class _Names:
                     return local
                 relative = True
                 scope, raw = local, tail
-            elif scope in self.stars and head in EXPORTS:
+            elif scope in self.stars and head in self.exports:
                 return join('dtf_seedworks', raw)
             elif scope.rpartition('::')[2].startswith('#'):
                 scope = scope.rpartition('::')[0]  # Enclosing lexical scope of a file-local block.

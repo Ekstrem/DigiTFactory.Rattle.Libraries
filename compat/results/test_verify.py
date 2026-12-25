@@ -4,7 +4,8 @@ from pathlib import Path
 import unittest
 from unittest.mock import call, patch
 
-from verify import KEY_ROWS, VALIDATION_ROWS, main, reference, verify, verify_keys, verify_validation
+from verify import (KEY_ROWS, REPOSITORY_ROWS, VALIDATION_ROWS, main, reference, verify,
+                    verify_keys, verify_repository, verify_validation)
 
 
 class Decisions(unittest.TestCase):
@@ -113,26 +114,71 @@ class Validation(unittest.TestCase):
         decisions = '\n'.join(reference())
         keys = '\n'.join(KEY_ROWS)
         validation = '\n'.join(VALIDATION_ROWS)
-        dll = Path(__file__).parent / 'dotnet/bin/Release/net10.0/Reference.dll'
-        dotnet, rattle = ['dotnet', dll], ['bazel-bin/compat/results/decisions']
         initial = [decisions, decisions, keys, keys]
-        with patch('verify.subprocess.check_output', side_effect=initial + [validation, validation]) as run, \
-                redirect_stdout(StringIO()) as output:
-            main()
-        self.assertEqual(run.call_args_list, [call(command + args, timeout=30, encoding='utf-8')
-                                              for args in ([], ['--keys'], ['--validation'])
-                                              for command in (dotnet, rattle)])
-        self.assertEqual(output.getvalue().splitlines(), [
-            'Decision matrix OK: .NET and Rattle; 81 cases; 1 success, 15 warnings, 65 exceptions; 16 publishable',
-            'SeedWorks keys OK: .NET and Rattle; generic key, typed aggregate, distinct AggregateId, 8 interactions',
-            'SeedWorks validation OK: .NET and Rattle; eager predicates, deferred reasons, duplicate rules and reasons, unary roles',
-        ])
         wrong = validation.replace('a=-7', 'a=7')
         for net, rt in ((wrong, validation), (validation, wrong), (wrong, wrong)):
             with patch('verify.subprocess.check_output', side_effect=initial + [net, rt]), \
                     redirect_stdout(StringIO()) as output, self.assertRaises(ValueError):
                 main()
             self.assertNotIn('SeedWorks validation OK', output.getvalue())
+
+
+class Repository(unittest.TestCase):
+    def test_every_repository_field_and_row_is_required(self):
+        rows = list(REPOSITORY_ROWS)
+        self.assertEqual(len(set(rows)), 6)
+        verify_repository('peer', rows)
+        for i, row in enumerate(rows):
+            fields = row.split('|')
+            for col in range(len(fields)):
+                changed = fields.copy()
+                changed[col] = 'unexpected'
+                with self.subTest(row=i, col=col), self.assertRaises(ValueError):
+                    verify_repository('peer', rows[:i] + ['|'.join(changed)] + rows[i + 1:])
+            for wrong in (rows[:i] + rows[i + 1:], rows + [row], rows[:i] + [rows[i - 1]] + rows[i + 1:]):
+                with self.assertRaises(ValueError):
+                    verify_repository('peer', wrong)
+        for wrong in (rows[::-1], rows + [''], [rows[0] + ' '] + rows[1:]):
+            with self.assertRaises(ValueError):
+                verify_repository('peer', wrong)
+
+    def test_repository_modes_default_order_and_invalid_tags(self):
+        for i, changed in ((0, 'read|0|Single|0|17|multiple'), (0, 'read|0|Single|none|17|23'),
+                           (1, 'read|1|First|none|17|7'), (2, 'read|2|Last|none|17|93'),
+                           (1, 'read|1|First|none|17|42'), (2, 'read|2|Last|none|17|23'),
+                           (3, 'default|1|First|none|17|23'), (3, 'default|0|Single|none|17|none'),
+                           (4, 'invalid|-1|multiple'), (5, 'invalid|3|none')):
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                verify_repository('peer', REPOSITORY_ROWS[:i] + (changed,) + REPOSITORY_ROWS[i + 1:])
+
+    def test_main_requires_both_repository_probes(self):
+        initial = ['\n'.join(rows) for rows in (reference(), KEY_ROWS, VALIDATION_ROWS) for _ in range(2)]
+        repository = '\n'.join(REPOSITORY_ROWS)
+        wrong = repository.replace('17|multiple', '17|23')
+        for net, rt in ((wrong, repository), (repository, wrong), (wrong, wrong)):
+            with patch('verify.subprocess.check_output', side_effect=initial + [net, rt]), \
+                    redirect_stdout(StringIO()) as output, self.assertRaises(ValueError):
+                main()
+            self.assertNotIn('SeedWorks repository OK', output.getvalue())
+
+
+class Probes(unittest.TestCase):
+    def test_main_runs_all_probes_in_order(self):
+        dll = Path(__file__).parent / 'dotnet/bin/Release/net10.0/Reference.dll'
+        dotnet, rattle = ['dotnet', dll], ['bazel-bin/compat/results/decisions']
+        outputs = ['\n'.join(rows) for rows in (reference(), KEY_ROWS, VALIDATION_ROWS, REPOSITORY_ROWS) for _ in range(2)]
+        with patch('verify.subprocess.check_output', side_effect=outputs) as run, \
+                redirect_stdout(StringIO()) as output:
+            main()
+        self.assertEqual(run.call_args_list, [call(command + args, timeout=30, encoding='utf-8')
+                                              for args in ([], ['--keys'], ['--validation'], ['--repository'])
+                                              for command in (dotnet, rattle)])
+        self.assertEqual(output.getvalue().splitlines(), [
+            'Decision matrix OK: .NET and Rattle; 81 cases; 1 success, 15 warnings, 65 exceptions; 16 publishable',
+            'SeedWorks keys OK: .NET and Rattle; generic key, typed aggregate, distinct AggregateId, 8 interactions',
+            'SeedWorks validation OK: .NET and Rattle; eager predicates, deferred reasons, duplicate rules and reasons, unary roles',
+            'SeedWorks repository OK: .NET contract checks for 5 interfaces; .NET and Rattle SingleReadMode, default and invalid tags',
+        ])
 
 
 if __name__ == '__main__':

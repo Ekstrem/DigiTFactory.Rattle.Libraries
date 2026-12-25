@@ -8,5 +8,20 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="$(DtfSource)/Source/DigiTFactory.Libraries.SeedWorks.csproj" />
+    <!-- Compile only the original extension. EF Core is needed for its unused async overload. -->
+    <Compile Include="$(DtfSource)/Dal/RepositoryReadSingleExtention.cs" Link="Original/RepositoryReadSingleExtention.cs" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore" Version="8.0.11" />
   </ItemGroup>
+  <!-- Dal predates nullable annotations. Only its OrDefault return types need these exceptions. -->
+  <Target Name="ConfigureOriginalReadSingle" BeforeTargets="CoreCompile">
+    <PropertyGroup>
+      <_ReadSingle>$([MSBuild]::NormalizePath('$(DtfSource)/Dal/RepositoryReadSingleExtention.cs').Replace('\', '/'))</_ReadSingle>
+    </PropertyGroup>
+    <WriteLinesToFile File="$(IntermediateOutputPath)Dal.globalconfig" Overwrite="true" WriteOnlyWhenDifferent="true"
+        Lines="is_global = true;[$(_ReadSingle)];dotnet_diagnostic.CS8603.severity = none;dotnet_diagnostic.CS8619.severity = none" />
+    <ItemGroup>
+      <EditorConfigFiles Include="$(IntermediateOutputPath)Dal.globalconfig" />
+      <FileWrites Include="$(IntermediateOutputPath)Dal.globalconfig" />
+    </ItemGroup>
+  </Target>
 </Project>

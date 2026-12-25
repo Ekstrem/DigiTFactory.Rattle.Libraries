@@ -6,6 +6,7 @@
 mod aggregate;
 pub mod columns;
 pub mod connect;
+pub mod crud;
 pub mod event;
 pub mod once;
 pub mod read;
@@ -148,6 +149,14 @@ impl Client {
         Ok(())
     }
 
+    fn rollback(&mut self) -> Result<(), Error> {
+        if self.query("ROLLBACK", &[]).is_err() || self.ensure_idle().is_err() {
+            self.usable = false;
+            return Err(Error::Unknown);
+        }
+        Ok(())
+    }
+
     // The full-store command path borrows the entire repository while running the body.
     // Both paths use the same COMMIT tag check and conservative rollback handling.
     fn finish<T, E: From<Error>>(&mut self, result: Result<T, E>) -> Result<T, E> {
@@ -160,10 +169,7 @@ impl Client {
                 Ok(value)
             }
             Err(error) => {
-                if self.query("ROLLBACK", &[]).is_err() || self.ensure_idle().is_err() {
-                    self.usable = false;
-                    return Err(E::from(Error::Unknown));
-                }
+                self.rollback()?;
                 Err(error)
             }
         }

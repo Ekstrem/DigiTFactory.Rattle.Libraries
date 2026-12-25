@@ -1,6 +1,9 @@
 """Domain type contracts and QG-016/017/023/024/025 for flat and staged operations."""
 
+from functools import cache
+
 from . import catalog, construction, domain_types
+from .infrastructure import PORTS, SEED_PORTS
 from .syntax import (Source, bare, binding, children, field, follow, mutable, parents,
                      path, position, qualified, text, walk)
 
@@ -8,14 +11,37 @@ from .syntax import (Source, bare, binding, children, field, follow, mutable, pa
 INFRASTRUCTURE = (
     'std::fs', 'std::io', 'std::net', 'std::process', 'std::env', 'std::thread',
     'std::sync', 'std::cell', 'core::cell', 'core::sync', 'std::time::SystemTime', 'std::time::Instant',
-    'dtf_eventbus', 'dtf_postgres', 'dtf_crosscutting', 'dtf_seedworks::ReadRepository',
-    'dtf_seedworks::QueryableReadRepository', 'dtf_seedworks::ReadModelStore', 'dtf_seedworks::ModelRepository',
-    'dtf_seedworks::EventWriter', 'dtf_seedworks::EventBusProducer',
+    'dtf_eventbus', 'dtf_crosscutting',
 )
 LAYERS = {'application', 'domain_services', 'infrastructure', 'storage', 'api'}
 
 
-def dependencies(source, node):
+class PortNames(domain_types.Traits):
+    exports = domain_types.EXPORTS | PORTS
+
+    @staticmethod
+    def nominal(node):
+        # A type alias for a borrowed trait object still depends on the port.
+        # Do not grant the same equivalence to domain marker implementations.
+        while node and node.type == 'reference_type':
+            node = field(node, 'type')
+        if node and node.type == 'dynamic_type':
+            node = field(node, 'trait')
+        return domain_types.Traits.nominal(node)
+
+    def infrastructure(self, node):
+        # Unlike Source.resolve, keep crate::dtf_* distinct from external crates.
+        name = self.resolve(self._scope(node), node)
+        if name == 'dtf_postgres' or name.startswith('dtf_postgres::'):
+            return 'dtf_postgres'
+        # A type, UFCS owner or explicit import, not a local variable.
+        if node.type != 'identifier' or node.parent.type == 'use_list' or field(node.parent, 'alias') == node:
+            port = '::'.join(name.split('::', 2)[:2])
+            if port in SEED_PORTS:
+                return port
+
+
+def dependencies(source, node, names):
     if node is None:
         return
     for part in walk(node):
@@ -23,6 +49,8 @@ def dependencies(source, node):
             continue
         if part.parent.type in ('scoped_identifier', 'scoped_type_identifier'):
             continue
+        if port := names.infrastructure(part):
+            yield f'infrastructure {port}'
         name = source.resolve(part)
         for prefix in INFRASTRUCTURE:
             if name == prefix or name.startswith(prefix + '::'):
@@ -31,9 +59,9 @@ def dependencies(source, node):
             yield f'infrastructure {name}'
 
 
-def impurities(source, predicate, stage):
+def impurities(source, predicate, stage, names):
     body = field(predicate, 'body')
-    yield from dependencies(source, body)
+    yield from dependencies(source, predicate, names)  # Include parameter, return and generic bounds.
     for node in walk(body):
         if node.type == 'macro_invocation' and path(field(node, 'macro')) in (
                 'print', 'println', 'eprint', 'eprintln', 'dbg', 'env', 'include_str', 'include_bytes'):
@@ -49,7 +77,7 @@ def impurities(source, predicate, stage):
             continue  # predicate parameters and locals are not captured state
         name = path(node)
         ty = field(decl, 'type')
-        yield from dependencies(source, ty)
+        yield from dependencies(source, ty, names)
         if stage == 'state':
             yield f'state captures {name}'
         elif mutable(decl) or mutable(ty):
@@ -110,6 +138,12 @@ def analyze(data):
 
 
 def inspect_source(source, domain_project=False, types=None, notice=None):
+    @cache
+    def names(owner):
+        # A specification's impl may live in a different source. Include local
+        # imports and shadowing in that file, without merging lexical scopes.
+        return PortNames.local(walk(owner.tree.root_node))
+
     operations, gaps, hidden = [], [], set()
     types = types or domain_types.single(source)
     diagnostics = list(construction.diagnostics(source, domain_project, hidden, types, notice))
@@ -117,9 +151,7 @@ def inspect_source(source, domain_project=False, types=None, notice=None):
     for spec in types.declared:
         reasons = set(spec.issues)
         for owner, fn, _ in spec.methods:
-            reasons.update(impurities(owner, fn, 'state'))
-            reasons.update(dependencies(owner, field(fn, 'parameters')))
-            reasons.update(dependencies(owner, field(fn, 'return_type')))
+            reasons.update(impurities(owner, fn, 'state', names(owner)))
         if reasons:
             diagnostics.append(diagnostic('024', spec.at, spec.name, path(spec.at), ','.join(sorted(spec.roles)),
                                           '; '.join(sorted(reasons))))
@@ -184,7 +216,7 @@ def inspect_source(source, domain_project=False, types=None, notice=None):
                 seen.add(key)
                 if arg in typed:
                     continue  # checked once at its type declaration, including unregistered rules
-                reasons = set(impurities(source, definition, stage))
+                reasons = set(impurities(source, definition, stage, names(source)))
                 if reasons:
                     at = field(definition, 'name') or definition
                     record = purity.setdefault(key, (at, operation, name, set(), set()))

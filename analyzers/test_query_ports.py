@@ -7,6 +7,7 @@ import unittest
 from parity import query_ports as clients
 from . import query_ports as ports
 from .syntax import Source, field, path
+from .test_infrastructure import CRUD
 
 
 JOURNAL = Path(__file__).resolve().parents[1] / 'parity/identity/BC-Journal/src/Journal.Application/handlers.rt'
@@ -31,8 +32,8 @@ class Clients(unittest.TestCase):
         source = Source(clients.SRC.read_bytes())
         inventory = clients.inventory()
         self.assertEqual(Counter((gates, kind) for gates, kind, _ in inventory.values()), {
-            (('204',), 'допуск'): 16, (('204',), 'отказ'): 19,
-            (('212',), 'допуск'): 5, (('212',), 'отказ'): 9})
+            (('204',), 'допуск'): 16, (('204',), 'отказ'): 21,
+            (('212',), 'допуск'): 6, (('212',), 'отказ'): 10})
         functions = {name: fn for name, fn in source.functions.items() if fn.parent == source.tree.root_node}
         self.assertEqual({'query_port_' + name for name in functions}, set(inventory))
         for key, ((number,), kind, link) in inventory.items():
@@ -53,6 +54,16 @@ class Clients(unittest.TestCase):
                 self.assertEqual(issue['formatted'], issue['message'] + ' | QG: ' + issue['help_uri'])
                 self.assertTrue(issue['reasons'])
                 self.assertEqual(issue['reasons'], sorted(set(issue['reasons'])))
+
+    def test_crud_clients_reject_the_specific_dependency_not_only_a_model_bound(self):
+        code = clients.SRC.read_text(encoding='utf-8')
+        count, = scan(code, name='crud_count')
+        self.assertIn('dtf_seedworks::QueryRepository', count['reasons'])
+        self.assertIn('read-port', count['reasons'])
+        injected, = scan(code, name='injected_crud')
+        self.assertEqual(injected['reasons'], ['dtf_seedworks::' + name for name in
+                         ('ContextModel', 'SqlProgrammability', 'Transaction', 'UnitOfWork')])
+        self.assertEqual(scan(code, False, 'command_crud_query')[0]['reasons'], ['dtf_seedworks::QueryRepository'])
 
     def test_journal_command_and_projection_acceptance_and_inverted_roles(self):
         source = Source(JOURNAL.read_bytes())
@@ -85,6 +96,62 @@ class Clients(unittest.TestCase):
 
 
 class QueryRead(unittest.TestCase):
+    def test_crud_injection_alongside_a_valid_view_is_not_a_query(self):
+        args = 'v: &mut dyn View<i32,E>, ct: &Token, extra: '
+        for port, params in CRUD.items():
+            real = 'dtf_seedworks::' + port
+            prefix = PREAMBLE + f'use dtf_seedworks as sw; use sw::{port} as Port; type Alias = dyn Port<{params}>;'
+            for ty in (f'&mut dyn {real}<{params}>', f'&impl Port<{params}>', 'Option<Box<Alias>>'):
+                with self.subTest(port=port, ty=ty):
+                    issue, = query(args=args + ty, prefix=prefix)
+                    self.assertEqual((issue['id'], issue['reasons']), ('QG204', [real]))
+                    command_hits = command(ty, prefix)
+                    self.assertEqual([(i['id'], i['reasons']) for i in command_hits],
+                                     [('QG212', [real])] if port == 'QueryRepository' else [])
+            with self.subTest(port=port):
+                hit, = query(args=args + f'&dyn {port}<{params}>', prefix=PREAMBLE + 'use dtf_seedworks::*;')
+                self.assertEqual(hit['reasons'], [real])
+                for owner in ('other', 'dtf_seedworks::crud', 'crate::dtf_seedworks'):
+                    ty = f'&dyn {owner}::{port}<{params}>'
+                    self.assertEqual(command(ty), [])
+                    hits = query(args=args + ty)
+                    # Preserve the old QG204 suffix rule without attributing a foreign trait to SeedWorks.
+                    expected = [[owner + '::' + port]] if port == 'QueryRepository' and owner != 'crate::dtf_seedworks' else []
+                    self.assertEqual([i['reasons'] for i in hits], expected)
+
+    def test_crud_count_and_get_never_witness_a_projection_read(self):
+        prefix = PREAMBLE + 'use dtf_seedworks::QueryRepository as Models;'
+        for body in ('repo.count(ct)', 'repo.get(None,ct)', 'Models::count(repo,ct)', 'View::count(repo,ct)'):
+            with self.subTest(body=body):
+                args = 'repo: &mut dyn Models<C,V,M,E>, ct: &Token'
+                hit, = query(body, args, prefix)
+                self.assertIn('read-port', hit['reasons'])
+                hit, = query(body, args + ', v: &mut dyn View<i32,E>', prefix)
+                self.assertIn('dtf_seedworks::QueryRepository', hit['reasons'])
+                self.assertTrue({'receiver', 'read-result'}.intersection(hit['reasons']))
+        # Renaming the model port does not grant projection capabilities.
+        for owner in ('other', 'dtf_seedworks'):
+            imports = f'use {owner}::QueryRepository as ReadRepository; use dtf_seedworks::Cancellation;'
+            hit, = query(args='v: &mut dyn ReadRepository<C,V,M,E>, ct: &Cancellation', prefix=imports)
+            self.assertIn('read-port', hit['reasons'])
+
+    def test_concrete_crud_is_not_a_postgres_projection(self):
+        args = 'v: &mut dyn View<i32,E>, ct: &Token, extra: &mut Session<C,D>'
+        for owner in ('dtf_postgres::crud', 'other::crud', 'dtf_postgres::read', 'crate::dtf_postgres::crud'):
+            with self.subTest(owner=owner):
+                prefix = PREAMBLE + f'use {owner}::Crud as Session;'
+                expected = [['dtf_postgres::crud::Crud']] if owner == 'dtf_postgres::crud' else []
+                self.assertEqual([i['reasons'] for i in query(args=args, prefix=prefix)], expected)
+                self.assertEqual(command('&mut Session<C,D>', prefix), [])
+
+    def test_crud_data_and_unrelated_local_names_are_not_store_capabilities(self):
+        prefix = PREAMBLE + 'use dtf_seedworks::*; struct Transaction; struct UnitOfWork; struct Crud;'
+        for ty in ('Transaction', 'UnitOfWork', 'Crud', 'dtf_seedworks::ModelQuery', 'dtf_seedworks::Isolation',
+                   'dtf_seedworks::Routine<\'static>', 'dtf_seedworks::SqlRow'):
+            with self.subTest(ty=ty):
+                self.assertEqual(query(args='v: &mut dyn View<i32,E>, ct: &Token, extra: &' + ty, prefix=prefix), [])
+                self.assertEqual(command('&' + ty, prefix), [])
+
     def test_queryable_capabilities_belong_to_the_actual_receiver(self):
         prefix = PREAMBLE + 'use dtf_seedworks::QueryableReadRepository as Search;'
         args = 'v: &mut dyn View<i32,E>, s: &mut dyn Search<i32,E>, ct: &Token'
@@ -210,6 +277,31 @@ class QueryRead(unittest.TestCase):
 
 
 class Scope(unittest.TestCase):
+    def test_crud_query_scoping_requires_the_seedworks_port(self):
+        real = 'dtf_seedworks::QueryRepository'
+        for code in ('use dtf_seedworks::*; fn entry(_: &dyn QueryRepository<C,V,M,E>) {}',
+                     'use dtf_seedworks as sw; use sw as lib; use lib::*; fn entry(_: &dyn QueryRepository<C,V,M,E>) {}',
+                     'extern crate dtf_seedworks as sw; fn entry(_: &dyn sw::QueryRepository<C,V,M,E>) {}',
+                     f'fn entry<R>(_: &Mutex<R>) where R: {real}<C,V,M,E> {{}}',
+                     f'trait Port: {real}<C,V,M,E> {{}} fn entry(_: &dyn Port) {{}}'):
+            with self.subTest(code=code):
+                issue, = scan(code, False)
+                self.assertEqual((issue['id'], issue['reasons']), ('QG212', [real]))
+        for prefix in ('trait QueryRepository {}', 'use dtf_seedworks::*; trait QueryRepository {}',
+                       'use dtf_seedworks::*; use other::QueryRepository;',
+                       'mod dtf_seedworks {} use dtf_seedworks::QueryRepository;',
+                       'use other as dtf_seedworks; use dtf_seedworks::QueryRepository;'):
+            with self.subTest(prefix=prefix):
+                self.assertEqual(command('&dyn QueryRepository<C,V,M,E>', prefix), [])
+
+    def test_foreign_glob_alias_cannot_grant_a_view_or_identify_a_crud_port(self):
+        for prefix in ('use other as dtf_seedworks; use dtf_seedworks as sw; use sw::*;',
+                       'extern crate fake as dtf_seedworks; use dtf_seedworks::*;'):
+            with self.subTest(prefix=prefix):
+                self.assertEqual(command('&dyn QueryRepository<C,V,M,E>', prefix), [])
+                issue, = query(args='v: &mut dyn ReadRepository<R,E>, ct: &Cancellation', prefix=prefix)
+                self.assertIn('read-port', issue['reasons'])
+
     def test_nested_alias_bounds_and_supertrait_count_as_injection(self):
         for code in ('type A = dyn View<i32, ()>; type B = A; fn entry(_: &B) {}',
                      'fn entry<R>(_: &Mutex<R>) where R: ModelRepository<i32,E> + View<i32,E> {}',

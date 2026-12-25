@@ -1,0 +1,204 @@
+//! Whole-model CRUD in dedicated test tables; not a write path for event-sourced aggregates.
+use dtf_postgres::{Client, Error, crud::Crud};
+use dtf_seedworks::{BoundedContext, Cancellation, Command, Context, ContextValue, Isolation, Model, ModelQuery,
+    MultipleRows, Page, Routine, RowOrder, SingleReadMode, StoreError, UnitOfWork, ValueObject, Values};
+use dtf_serialization::{Format, Scalar, ScalarCodec, Serializer};
+
+struct Records;
+impl BoundedContext for Records { fn description() -> Context { Scalar::context() } }
+impl ContextValue<Records> for Scalar {}
+
+fn open(dsn: &str, schema: &str) -> Crud<Records, ScalarCodec> {
+    let codec = Serializer::create_default(ScalarCodec, ScalarCodec::registry().unwrap());
+    let mut unit = Crud::<Records, ScalarCodec>::new(Client::connect(dsn).unwrap(), schema, "Models", codec).unwrap();
+    unit.migrate().unwrap();
+    unit
+}
+
+fn record(n: u8, version: i64) -> Model<Scalar> {
+    let command = Command { name: "Replace".to_string(), correlation_token: [n; 16], version,
+        subject: "участник ' ; $2".to_string() };
+    Model::new([n; 16], command, Values::new()).with("label", Some(Scalar::Text("Тест 🦀".to_string())))
+        .with("n", Some(Scalar::Int(n as i32))).with("missing", None)
+}
+
+pub fn crud_flushes_complete_models_and_orders_before_paging(dsn: &str) {
+    let ct = Cancellation::new();
+    let mut unit = open(dsn, "CrudPage");
+    for (n, v) in [(3, 42), (1, 23), (2, 42)] { unit.command_repository().add(record(n, v)).unwrap(); }
+    assert_eq!(unit.query_repository().count(&ct), Ok(0));
+    assert_eq!(unit.save(&ct), Ok(3));
+    assert_eq!(unit.save(&ct), Ok(0));
+    let reader = unit.query_repository();
+    assert_eq!(reader.get(Some(Page::new(2, 1).unwrap()), &ct), Ok(vec![record(2, 42)]));
+    let filtered = ModelQuery { min_version: Some(23), max_version: Some(42), order: RowOrder::VersionDesc,
+        ..ModelQuery::from_index(1, 1).unwrap() };
+    assert_eq!(reader.query(&filtered, &ct), Ok(vec![record(3, 42)]));
+    let same = ModelQuery { min_version: Some(42), max_version: Some(42), ..ModelQuery::all() };
+    assert_eq!(SingleReadMode::Single.select(reader.query(&same, &ct).unwrap()), Err(MultipleRows));
+    let one = ModelQuery { id: Some([1; 16]), ..ModelQuery::all() };
+    assert_eq!(SingleReadMode::Single.select(reader.query(&one, &ct).unwrap()), Ok(Some(record(1, 23))));
+    unit.command_repository().update(record(1, 93)).unwrap();
+    unit.command_repository().delete(record(3, 42)).unwrap();
+    assert_eq!(unit.save(&ct), Ok(2));
+    let mut fresh = open(dsn, "CrudPage");
+    assert_eq!(fresh.query_repository().get(None, &ct), Ok(vec![record(1, 93), record(2, 42)]));
+    assert_eq!(fresh.query_repository().count(&ct), Ok(2));
+}
+
+pub fn crud_failed_batches_roll_back_the_prefix_without_retry(dsn: &str) {
+    let ct = Cancellation::new();
+    let mut unit = open(dsn, "CrudBatch");
+    for key in [1, 2, 1] { unit.command_repository().add(record(key, 1)).unwrap(); }
+    assert_eq!(unit.save(&ct), Err(StoreError::Backend(Error::Server(*b"23505"))));
+    assert_eq!(unit.query_repository().count(&ct), Ok(0));
+    assert_eq!(unit.save(&ct), Ok(0));
+    unit.command_repository().add(record(1, 1)).unwrap();
+    unit.command_repository().update(record(2, 2)).unwrap();
+    assert_eq!(unit.save(&ct), Err(StoreError::Backend(Error::Conflict)));
+    assert_eq!(unit.query_repository().count(&ct), Ok(0));
+    unit.transaction_manager().begin(Isolation::ReadCommitted, &ct).unwrap();
+    unit.command_repository().add(record(1, 1)).unwrap();
+    assert_eq!(unit.save(&ct), Ok(1));
+    unit.command_repository().delete(record(2, 1)).unwrap();
+    assert_eq!(unit.save(&ct), Err(StoreError::Backend(Error::Conflict)));
+    assert_eq!(unit.transaction_manager().commit(), Err(Error::Transaction));
+    assert_eq!(unit.query_repository().count(&ct), Err(StoreError::Backend(Error::Transaction)));
+    unit.transaction_manager().rollback().unwrap();
+    assert_eq!(unit.query_repository().count(&ct), Ok(0));
+}
+
+pub fn crud_cancellation_preserves_unsubmitted_changes(dsn: &str) {
+    let ct = Cancellation::new();
+    let stopped = Cancellation::new();
+    stopped.cancel();
+    let mut unit = open(dsn, "CrudCancel");
+    assert_eq!(unit.transaction_manager().begin(Isolation::Serializable, &stopped), Err(StoreError::Cancelled));
+    assert_eq!(unit.transaction_manager().commit(), Err(Error::Transaction));
+    unit.command_repository().add(record(1, 42)).unwrap();
+    assert_eq!(unit.save(&stopped), Err(StoreError::Cancelled));
+    assert_eq!(unit.query_repository().count(&stopped), Err(StoreError::Cancelled));
+    assert_eq!(unit.query_repository().get(None, &stopped), Err(StoreError::Cancelled));
+    assert_eq!(unit.query_repository().count(&ct), Ok(0));
+    assert_eq!(unit.transaction_manager().begin(Isolation::ReadCommitted, &ct), Err(StoreError::Backend(Error::Transaction)));
+    assert_eq!(unit.save(&ct), Ok(1));
+    assert_eq!(unit.query_repository().count(&ct), Ok(1));
+}
+
+pub fn crud_commit_rollback_and_drop_use_the_same_session(dsn: &str) {
+    let ct = Cancellation::new();
+    let mut unit = open(dsn, "CrudTx");
+    let mut other = open(dsn, "CrudTx");
+    assert_eq!(unit.transaction_manager().rollback(), Err(Error::Transaction));
+    unit.transaction_manager().begin(Isolation::RepeatableRead, &ct).unwrap();
+    assert_eq!(unit.transaction_manager().begin(Isolation::ReadCommitted, &ct), Err(StoreError::Backend(Error::Transaction)));
+    unit.command_repository().add(record(1, 42)).unwrap();
+    assert_eq!(unit.transaction_manager().commit(), Err(Error::Transaction));
+    assert_eq!(unit.save(&ct), Ok(1));
+    assert_eq!(unit.query_repository().count(&ct), Ok(1));
+    assert_eq!(other.query_repository().count(&ct), Ok(0));
+    unit.transaction_manager().commit().unwrap();
+    assert_eq!(other.query_repository().count(&ct), Ok(1));
+    unit.transaction_manager().begin(Isolation::Serializable, &ct).unwrap();
+    unit.command_repository().delete(record(1, 42)).unwrap();
+    assert_eq!(unit.save(&ct), Ok(1));
+    unit.command_repository().add(record(2, 42)).unwrap();
+    unit.transaction_manager().rollback().unwrap();
+    assert_eq!(unit.save(&ct), Ok(0));
+    assert_eq!(unit.query_repository().get(None, &ct), Ok(vec![record(1, 42)]));
+    unit.transaction_manager().begin(Isolation::ReadCommitted, &ct).unwrap();
+    unit.command_repository().update(record(1, 93)).unwrap();
+    assert_eq!(unit.save(&ct), Ok(1));
+    drop(unit);
+    assert_eq!(other.query_repository().get(None, &ct), Ok(vec![record(1, 42)]));
+}
+
+pub fn crud_sql_binds_parameters_and_checks_transaction_isolation(dsn: &str) {
+    let ct = Cancellation::new();
+    let mut unit = open(dsn, "CrudSql");
+    let mut admin = Client::connect(dsn).unwrap();
+    admin.query(r#"CREATE FUNCTION "CrudSql".level_name() RETURNS text LANGUAGE sql AS $$
+        SELECT current_setting('transaction_isolation') $$"#, &[]).unwrap();
+    admin.query(r#"CREATE FUNCTION "CrudSql".echo(v text) RETURNS text LANGUAGE sql AS $$ SELECT v $$"#, &[]).unwrap();
+    admin.query(r#"CREATE FUNCTION "CrudSql".pair(v text) RETURNS TABLE(n int, label text) LANGUAGE sql AS $$
+        SELECT * FROM (VALUES (1, v), (2, NULL::text)) t ORDER BY 1 $$"#, &[]).unwrap();
+    admin.query(r#"CREATE PROCEDURE "CrudSql".bump(INOUT n int) LANGUAGE plpgsql AS $$ BEGIN n := n + 1; END $$"#, &[]).unwrap();
+    admin.query(r#"CREATE TABLE "CrudSql".log (entry text)"#, &[]).unwrap();
+    admin.query(r#"CREATE PROCEDURE "CrudSql".note(v text) LANGUAGE sql AS $$ INSERT INTO "CrudSql".log VALUES (v) $$"#, &[]).unwrap();
+    let level = Routine { name: "level_name", params: &[] };
+    assert_eq!(unit.programmability().exec_scalar_func(level), Err(Error::Transaction));
+    for (isolation, expected) in [(Isolation::Serializable, "serializable"), (Isolation::RepeatableRead, "repeatable read"),
+        (Isolation::default(), "read committed")] {
+        unit.transaction_manager().begin(isolation, &ct).unwrap();
+        assert_eq!(unit.programmability().exec_scalar_func(level), Ok(Some(expected.to_string())));
+        unit.transaction_manager().rollback().unwrap();
+    }
+    let text = "Текст ' ; $1 \\ 🚀";
+    let params = [Some(text)];
+    unit.transaction_manager().begin(Isolation::ReadCommitted, &ct).unwrap();
+    let sql = unit.programmability();
+    assert_eq!(sql.exec_scalar_func(Routine { name: "echo", params: &[None] }), Ok(None));
+    assert_eq!(sql.exec_scalar_func(Routine { name: "echo", params: &params }), Ok(Some(text.to_string())));
+    assert_eq!(sql.exec_table_func(Routine { name: "pair", params: &params }),
+        Ok(vec![vec![Some("1".to_string()), Some(text.to_string())], vec![Some("2".to_string()), None]]));
+    let bump = Routine { name: "bump", params: &[Some("41")] };
+    assert_eq!(sql.exec_stored_proc_list(bump), Ok(vec![vec![Some("42".to_string())]]));
+    assert_eq!(sql.exec_stored_proc_single(bump), Ok(Some(vec![Some("42".to_string())])));
+    sql.exec_stored_proc(Routine { name: "note", params: &params }).unwrap();
+    assert_eq!(admin.query(r#"SELECT * FROM "CrudSql".log"#, &[]).unwrap().len(), 0);
+    unit.transaction_manager().commit().unwrap();
+    assert_eq!(admin.query(r#"SELECT entry FROM "CrudSql".log"#, &[]).unwrap().required(0, 0).unwrap(), text);
+}
+
+pub fn crud_sql_faults_require_rollback_even_after_a_flush(dsn: &str) {
+    let ct = Cancellation::new();
+    let mut unit = open(dsn, "CrudFault");
+    let mut admin = Client::connect(dsn).unwrap();
+    admin.query(r#"CREATE FUNCTION "CrudFault".many() RETURNS SETOF int LANGUAGE sql AS $$ SELECT generate_series(1,2) $$"#, &[]).unwrap();
+    for (name, error) in [("many", Error::InvalidData), ("other.func", Error::InvalidIdentifier),
+        ("bad;name", Error::InvalidIdentifier), ("missing", Error::Server(*b"42883"))] {
+        unit.transaction_manager().begin(Isolation::ReadCommitted, &ct).unwrap();
+        unit.command_repository().add(record(1, 42)).unwrap();
+        assert_eq!(unit.save(&ct), Ok(1));
+        assert_eq!(unit.programmability().exec_scalar_func(Routine { name, params: &[] }), Err(error));
+        assert_eq!(unit.transaction_manager().commit(), Err(Error::Transaction));
+        unit.transaction_manager().rollback().unwrap();
+        assert_eq!(unit.query_repository().count(&ct), Ok(0));
+    }
+}
+
+pub fn crud_validates_the_context_and_returned_data(dsn: &str) {
+    struct Other;
+    impl BoundedContext for Other { fn description() -> Context { Context { name: "Scalar", microservice_version: 2 } } }
+    impl ContextValue<Other> for Scalar {}
+    let ct = Cancellation::new();
+    let codec = Serializer::create_default(ScalarCodec, ScalarCodec::registry().unwrap());
+    assert!(matches!(Crud::<Other, ScalarCodec>::new(Client::connect(dsn).unwrap(), "CrudGuard", "Models", codec), Err(Error::WrongContext)));
+    let binary = Serializer::new(ScalarCodec, ScalarCodec::registry().unwrap(), Format::MessagePack);
+    assert!(matches!(Crud::<Records, ScalarCodec>::new(Client::connect(dsn).unwrap(), "CrudGuard", "Models", binary), Err(Error::InvalidData)));
+    let mut unit = open(dsn, "CrudGuard");
+    let mut admin = Client::connect(dsn).unwrap();
+    admin.query(r#"CREATE FUNCTION "CrudGuard".rewrite() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+        NEW."Data" := jsonb_set(NEW."Data", '{subject}', '"other"'::jsonb); RETURN NEW; END $$"#, &[]).unwrap();
+    admin.query(r#"CREATE TRIGGER rewrite BEFORE INSERT ON "CrudGuard"."Models" FOR EACH ROW EXECUTE FUNCTION "CrudGuard".rewrite()"#, &[]).unwrap();
+    unit.command_repository().add(record(1, 42)).unwrap();
+    assert_eq!(unit.save(&ct), Err(StoreError::Backend(Error::InvalidData)));
+    assert_eq!(unit.query_repository().count(&ct), Ok(0));
+}
+
+pub fn crud_uncertain_commit_is_not_replayed(dsn: &str) {
+    let ct = Cancellation::new();
+    let mut unit = open(dsn, "CrudUnknown");
+    let mut admin = Client::connect(dsn).unwrap();
+    admin.query(r#"CREATE FUNCTION "CrudUnknown".uncertain() RETURNS trigger LANGUAGE plpgsql
+        AS $$ BEGIN RAISE SQLSTATE '40003'; END $$"#, &[]).unwrap();
+    admin.query(r#"CREATE CONSTRAINT TRIGGER fail_commit AFTER INSERT ON "CrudUnknown"."Models"
+        DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION "CrudUnknown".uncertain()"#, &[]).unwrap();
+    unit.transaction_manager().begin(Isolation::ReadCommitted, &ct).unwrap();
+    unit.command_repository().add(record(1, 42)).unwrap();
+    assert_eq!(unit.save(&ct), Ok(1));
+    assert_eq!(unit.transaction_manager().commit(), Err(Error::Unknown));
+    assert_eq!(unit.save(&ct), Err(StoreError::Backend(Error::Unknown)));
+    assert_eq!(unit.command_repository().add(record(1, 42)), Err(Error::Unknown));
+    assert_eq!(admin.query(r#"SELECT * FROM "CrudUnknown"."Models""#, &[]).unwrap().len(), 0);
+}

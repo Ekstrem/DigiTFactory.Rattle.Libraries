@@ -131,6 +131,22 @@ class Stores(unittest.TestCase):
                 with self.subTest(expr=expr, scope=scope):
                     self.assertEqual(issues(module(read=opening + expr, imports=scope)), [('QG302', 'query')])
 
+    def test_crud_is_neither_a_view_nor_an_event_store(self):
+        imports = IMPORTS + 'use dtf_postgres::crud::Crud as SessionDb;\n'
+        factory = 'SessionDb::new(client, "App", "Models", codec)'
+        self.assertEqual(issues(module(event=factory, read=factory, imports=imports)),
+                         [('QG301', 'write'), ('QG302', 'query')])
+        # A matching method name/arity on a different port is not a storage binding.
+        aliases = IMPORTS.replace('ReadRepository, EventWriter',
+                                 'QueryRepository as ReadRepository, UnitOfWork as EventWriter')
+        for read in ('mv.count(token)', 'mv.get(None, token)', 'ReadRepository::count(&mut mv, token)'):
+            with self.subTest(read=read):
+                self.assertEqual(issues(module(f'let mut db = {EVENT}?; db.save(token)',
+                                               f'let mut mv = {READ}?; {read}', aliases)),
+                                 [('QG301', 'write'), ('QG302', 'query')])
+        # Existing names are reserved separately by QG106, not the *ReadRepository rule.
+        self.assertEqual(issues(module() + b'struct QueryRepository; struct CommandRepository; struct Crud;'), [])
+
     def test_column_operations_use_one_library_store(self):
         imports = (IMPORTS + 'use dtf_postgres::columns::ColumnStore as Table;\n'
                    'use dtf_seedworks::{ReadModelStore, QueryableReadRepository};\n')

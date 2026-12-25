@@ -1,7 +1,8 @@
 #![dialect(Rust)]
 
 //! Compile-only clients. The independent catalogue assigns the role of each function.
-use dtf_seedworks::{Cancellation, EventWriter, Guid, Model, ModelRepository, Page, ReadModelStore,
+use dtf_seedworks::{BoundedContext, Cancellation, ContextModel, ContextValue, EventWriter, Guid,
+    Model, ModelRepository, Page, QueryRepository as Models, ReadModelStore,
     ReadRepository as Reader, QueryableReadRepository as Search, Row, RowFilter, RowQuery, StoreError};
 use dtf_seedworks as platform;
 use std::sync::Mutex;
@@ -192,6 +193,20 @@ pub fn wrong_filtered(_: &mut dyn Search<i32, ()>, other: &mut impl CustomFilter
     other.count_matching(filter, ct)
 }
 
+// CRUD reads whole models, not the projection, even for an identically named method.
+pub fn crud_count<C, V, M>(models: &mut dyn Models<C, V, M, ()>, ct: &Token) -> Result<i64, StoreError<()>>
+where C: BoundedContext, V: ContextValue<C>, M: ContextModel<C, Guid, V>
+{
+    models.count(ct)
+}
+
+pub fn injected_crud<C, V, M>(view: &mut View<'_>, ct: &Token, _: &mut dyn platform::UnitOfWork<C, V, M, ()>,
+    _: &mut dyn platform::Transaction<()>, _: &mut dyn platform::SqlProgrammability<()>) -> Count
+where C: BoundedContext, V: ContextValue<C>, M: ContextModel<C, Guid, V>
+{
+    view.count(ct)
+}
+
 pub fn command_history<V>(model: &mut dyn ModelRepository<V, ()>, id: Guid, ct: &Cancellation)
     -> Result<Vec<Model<V>>, StoreError<()>>
 {
@@ -205,6 +220,12 @@ pub fn command_unrelated(_: &mut Replica) {}
 pub fn command_named_only(_: &legacy::IReadRepository) {}
 
 pub fn command_filter(_: &RowQuery) {}
+
+pub fn command_crud_write<C, V, M>(repo: &mut dyn platform::CommandRepository<C, V, M, ()>, model: M) -> Result<(), ()>
+where C: BoundedContext, V: ContextValue<C>, M: ContextModel<C, Guid, V>
+{
+    repo.add(model)
+}
 
 pub fn command_read(_: &mut dyn Reader<i32, ()>) {}
 
@@ -223,3 +244,6 @@ pub fn command_search(_: &mut dyn Search<i32, ()>) {}
 pub fn command_boxed(_: Option<Box<dyn Search<i32, ()>>>) {}
 
 pub fn command_indirect(_: &dyn Indirect) {}
+
+pub fn command_crud_query<C, V, M>(_: Option<&mut dyn Models<C, V, M, ()>>)
+where C: BoundedContext, V: ContextValue<C>, M: ContextModel<C, Guid, V> {}

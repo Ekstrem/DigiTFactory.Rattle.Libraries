@@ -6,6 +6,7 @@ from pathlib import Path
 
 from parity.specifications import CASES, CLIENT, REJECT, inventory, location
 from .domain import analyze
+from .test_infrastructure import CRUD
 
 
 PREFIX = '''use dtf_seedworks::{Rules as R, commit as save, ValueObject};
@@ -81,6 +82,65 @@ class Analysis(unittest.TestCase):
         issue, = result['diagnostics']
         self.assertEqual((issue['id'], issue['message']), ('QG024',
             'infrastructure dtf_seedworks::QueryableReadRepository; state captures reader'))
+
+    def test_crud_dependencies_in_typed_signatures_and_closures(self):
+        for port, params in CRUD.items():
+            with self.subTest(port=port):
+                result = scan(f'''use dtf_seedworks as sw; use sw::{port} as Port;
+                    struct Check; impl sw::BusinessOperationSpecification<V> for Check {{}}
+                    impl Check {{ fn helper(&self, _: &mut dyn Port<{params}>) {{}} }}
+                    fn run(db: &mut dyn Port<{params}>) {{
+                        let rule = |a,b| db.inspect(a, b);
+                        save(a,b,R::skip(),R::one(&rule));
+                    }}''')
+                self.assertFalse(result['gaps'])
+                reason = 'infrastructure dtf_seedworks::' + port
+                self.assertEqual([(i['id'], i['message']) for i in result['diagnostics']],
+                                 [('QG024', reason), ('QG024', reason + '; state captures db')])
+
+    def test_purity_resolves_trait_object_aliases_bounds_and_crud_adapter_owner(self):
+        code = '''use dtf_seedworks as sw; use sw::*; use dtf_postgres as pg; use pg::crud::Crud as Session;
+            type Tx<'a> = &'a mut dyn Transaction<E>;
+            struct Check; impl BusinessOperationSpecification<V> for Check {}
+            impl Check {
+                fn rule<T: SqlProgrammability<E>, U>(&self, _: Tx<'_>, _: &mut T, _: U, _: &Session<C,D>)
+                    where U: UnitOfWork<C,V,M,E> {}
+            }'''
+        issue, = scan(code)['diagnostics']
+        self.assertEqual((issue['id'], issue['message']), ('QG024', 'infrastructure dtf_postgres; '
+            'infrastructure dtf_seedworks::SqlProgrammability; infrastructure dtf_seedworks::Transaction; '
+            'infrastructure dtf_seedworks::UnitOfWork'))
+        local = code.replace('dtf_postgres as pg', 'crate::dtf_postgres as pg').replace(
+            'use sw::*;', 'use sw::BusinessOperationSpecification; use other::{Transaction, SqlProgrammability, UnitOfWork};')
+        self.assertEqual(scan(local)['diagnostics'], [])
+
+    def test_transaction_ufcs_requires_a_real_port_not_a_method_name(self):
+        for imports, spelling, real in (
+                ('use dtf_seedworks as sw; use sw::*;', 'Transaction', True),
+                ('', 'dtf_seedworks::Transaction', True),
+                ('use dtf_seedworks::Transaction as Tx;', 'Tx', True),
+                ('use dtf_seedworks::*; trait Transaction {}', 'Transaction', False),
+                ('use dtf_seedworks::*; use other::Transaction;', 'Transaction', False),
+                ('mod dtf_seedworks {}', 'dtf_seedworks::Transaction', False),
+                ('use other as dtf_seedworks;', 'dtf_seedworks::Transaction', False),
+                ('', 'crate::dtf_seedworks::Transaction', False),
+                ('', 'dtf_seedworks::crud::Transaction', False)):
+            with self.subTest(imports=imports, spelling=spelling):
+                result = scan(imports + f'''fn rule() {{ {spelling}::commit(tx); other.rollback(); }}
+                    fn run() {{ save(a, b, R::one(&rule), R::skip()); }}''')
+                self.assertFalse(result['gaps'])
+                self.assertEqual([(i['id'], i['message']) for i in result['diagnostics']],
+                                 [('QG024', 'infrastructure dtf_seedworks::Transaction')] if real else [])
+
+    def test_explicit_port_imports_in_predicates_are_not_local_bindings(self):
+        for body, expected in (('use dtf_seedworks::{ReadRepository};', 'ReadRepository'),
+                               ('use dtf_seedworks::{Transaction as Tx};', 'Transaction'),
+                               ('use dtf_seedworks::*; use other::{Transaction as Tx};', ''),
+                               ('use dtf_seedworks::*; let Transaction = 7; let _ = Transaction;', '')):
+            with self.subTest(body=body):
+                result = scan(f'fn rule() {{ {body} }} fn run() {{ save(a,b,R::one(&rule),R::skip()); }}')
+                self.assertEqual([i['message'] for i in result['diagnostics']],
+                                 ['infrastructure dtf_seedworks::' + expected] if expected else [])
 
     def test_report_second_occurrence_per_declaration_and_stage(self):
         report = scan('''impl Aggregate {

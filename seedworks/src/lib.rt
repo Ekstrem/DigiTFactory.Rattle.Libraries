@@ -2,6 +2,7 @@
 
 mod characteristics;
 mod context;
+mod crud;
 mod model;
 pub mod monads;
 mod notifier;
@@ -16,6 +17,8 @@ pub use characteristics::{Aggregate, AggregateRoot, AnemicModel, CommandSubject,
     HasCorrelationToken, HasKey, HasNext, HasParent, HasPrevious, HasVersion, ReadModel, VersionedReadModel};
 pub use context::{ContextAggregate, ContextModel, ContextRoot, ContextValue, HasComplexKey,
     Interaction, KeyedEvent, VersionedKey};
+pub use crud::{CommandRepository, Isolation, ModelQuery, MultipleRows, QueryRepository, Routine,
+    SingleReadMode, SqlProgrammability, SqlRow, Transaction, UnitOfWork};
 pub use model::{BoundedContext, Command, ComplexKey, Context, Guid, Model, ValueObject, Values};
 pub use notifier::{ResultNotifier, ResultObservers};
 pub use operation::{AggregateResult, BusinessOperationAssertion, BusinessOperationSpecification,

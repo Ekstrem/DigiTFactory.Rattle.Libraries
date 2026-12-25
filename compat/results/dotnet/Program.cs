@@ -159,6 +159,11 @@ static class Program
             Validation.Print(Old, Next);
             return;
         }
+        if (args is ["--repository"])
+        {
+            Repository.Print();
+            return;
+        }
         if (args.Length != 0)
         {
             if (args[0] != "--surface" || args.Length != 7) throw new ArgumentException("Expected six source assemblies");

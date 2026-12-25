@@ -31,7 +31,7 @@ class CompilerControls(unittest.TestCase):
 
     def test_each_gate_has_both_controls(self):
         controls = inventory()
-        for gate in ('010', '011', '013', '016', '017', '018', '023', '105', '112', '201', '303', '304', '311', '705'):
+        for gate in ('010', '011', '013', '016', '017', '018', '023', '105', '112', '201', '204', '212', '303', '304', '311', '705'):
             self.assertEqual({kind for gates, kind, _ in controls.values() if gate in gates},
                              {'допуск', 'отказ'})
 
@@ -53,6 +53,19 @@ class CompilerControls(unittest.TestCase):
                 for bad in (log.replace(marker, 'Other'), log.replace(name, 'other'), log.replace(f':{line}:', ':2:'),
                             log + 'error: syntax\n'):
                     self.assertFalse(correct_failure(name, 1, bad))
+
+    def test_crud_rejections_require_exact_model_context_and_port(self):
+        writer = 'CommandRepository<Counts, Total, Model<Total>, i32>'
+        for name, client, port in [('foreign_crud_write', 'Writer', writer), ('crud_query_as_writer', 'Lookup', writer),
+                                   ('crud_as_view', 'Lookup', 'ReadRepository<i32, i32>')]:
+            at = f'\n --> parity/compile/src/{name}.rt:{location(name)}:12\n'
+            log = f"error: `{client}` doesn't implement `{port}`" + at
+            with self.subTest(name=name):
+                self.assertTrue(correct_failure(name, 1, log))
+                for token in (client, port.split('<')[0], 'i32', 'Model<Total>', 'Counts', at):
+                    if token in log:
+                        self.assertFalse(correct_failure(name, 1, log.replace(token, 'other')))
+                self.assertFalse(correct_failure(name, 1, log + 'error: another error\n'))
 
     def test_validation_controls_bind_roles_context_output_and_decision_boundary(self):
         failures = {

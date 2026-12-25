@@ -11,7 +11,13 @@ from .syntax import SCOPES, children, field, join, parents, path, position, text
 
 ORIGINAL = {'IRepository', 'IReadRepository', 'IQueryRepository', 'ICommandRepository', 'IEventBus',
             'IAnemicModelRepository', 'ICommandDbContext', 'IBusAdapter', 'INotifier', 'IReadModelStore'}
-PORTS = {'ModelRepository', 'ReadRepository', 'QueryableReadRepository', 'ReadModelStore', 'EventWriter', 'EventBusProducer'}
+# Whole-model CRUD is neither command history nor a materialized view. Keep the
+# exact platform names distinct from the legacy naming heuristics in QG-608.
+CRUD_ROLES = {'CommandRepository': 'crud-command', 'QueryRepository': 'crud-query',
+              'UnitOfWork': 'unit-of-work', 'SqlProgrammability': 'sql-programmability', 'Transaction': 'transaction'}
+PORTS = {'ModelRepository', 'ReadRepository', 'QueryableReadRepository', 'ReadModelStore',
+         'EventWriter', 'EventBusProducer', *CRUD_ROLES}
+SEED_PORTS = {'dtf_seedworks::' + name for name in PORTS}
 RESERVED = ORIGINAL | PORTS
 
 

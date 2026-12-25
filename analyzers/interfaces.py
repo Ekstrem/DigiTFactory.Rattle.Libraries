@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 
 from .catalog import diagnostic
-from .infrastructure import PORTS
+from .infrastructure import CRUD_ROLES, PORTS
 from .service_tree import identifier, sources
 from .syntax import field, parents, path, position
 
@@ -34,6 +34,9 @@ def _names(context):
     # Exact spellings only. E.g. CountsProvider is in scope, ClockProvider and
     # CountsProviderOptions are not. Preserve an initial I of the context itself.
     names = {prefix + name: role for role, forms in ROLES.items() for name in forms for prefix in ('', 'I')}
+    # Exact SeedWorks names are platform copies, never the first site of a
+    # historical repository role. Keep IQueryRepository etc. as legacy controls.
+    names.update(CRUD_ROLES)
     for role, forms in ROLES.items():
         if role == 'provider':
             forms = (*forms, 'Provider', 'ProviderWithCompletion')

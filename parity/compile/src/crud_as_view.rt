@@ -1,0 +1,17 @@
+#![dialect(Rust)]
+use dtf_seedworks::*;
+struct Counts;
+impl BoundedContext for Counts { fn description() -> Context { Context { name: "Counts", microservice_version: 1 } } }
+#[derive(Clone, PartialEq)]
+struct Total(i32);
+impl ValueObject for Total { fn context() -> Context { Counts::description() } }
+impl ContextValue<Counts> for Total {}
+struct Lookup;
+impl QueryRepository<Counts, Total, Model<Total>, i32> for Lookup {
+    fn query(&mut self, _: &ModelQuery, _: &Cancellation) -> Result<Vec<Model<Total>>, StoreError<i32>> { Ok(vec![]) }
+    fn count(&mut self, _: &Cancellation) -> Result<i64, StoreError<i32>> { Ok(0) }
+}
+fn accept(_: impl ReadRepository<i32, i32>) {}
+fn probe() {
+    accept(Lookup); // reject
+}

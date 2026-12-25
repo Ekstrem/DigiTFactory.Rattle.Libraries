@@ -14,6 +14,7 @@ from unittest.mock import patch
 from parity import interfaces as clients
 from . import interfaces
 from .syntax import Source, children, field, path, text
+from .test_infrastructure import CRUD
 
 
 def scan(files, context='Counts'):
@@ -83,10 +84,16 @@ class Clients(unittest.TestCase):
     fn select(&mut self, query: &RowQuery, ct: &Cancellation) -> Result<Vec<Row<R>>, StoreError<E>>;
     fn count_matching(&mut self, filter: &RowFilter, ct: &Cancellation) -> Result<u64, StoreError<E>>;
 }'''
-        self.assertEqual(interfaces.PORTS, {'ModelRepository', 'EventWriter', 'ReadRepository', 'QueryableReadRepository',
-                                           'ReadModelStore', 'EventBusProducer'})
-        for name in sorted(interfaces.PORTS):
+        legacy = {'ModelRepository', 'EventWriter', 'ReadRepository', 'QueryableReadRepository',
+                  'ReadModelStore', 'EventBusProducer'}
+        for name in legacy:
             self.assertEqual(copies[name], original[name])
+        # Use the actual five declarations as parser-only clones, not new compiled clients.
+        crud = declarations(root / 'crud.rt')
+        self.assertEqual(set(crud), set(CRUD))
+        self.assertEqual(interfaces.PORTS, legacy | set(crud))
+        copies.update(crud)
+        for name in sorted(interfaces.PORTS):
             issue, = scan({'clone.rt': copies[name]})['diagnostics']
             self.assertEqual((issue['rule'], issue['platform']), ('platform-port', 'dtf_seedworks::' + name))
 
@@ -100,6 +107,18 @@ class Clients(unittest.TestCase):
 
 
 class Interfaces(unittest.TestCase):
+    def test_crud_platform_copies_do_not_establish_a_history_or_view_baseline(self):
+        code = '''trait CommandRepository {} trait r#QueryRepository {}
+            trait UnitOfWork {} trait SqlProgrammability {} trait Transaction {}
+            trait CountsRepository {} trait CountsReadRepository {}
+            use dtf_seedworks::QueryRepository as Models; type TransactionId = u64;
+            trait CommandRepositoryExt {} trait MyUnitOfWork {} struct Crud;
+            impl dtf_seedworks::Transaction<E> for Crud {}'''
+        issues = scan({'ports.rt': code})['diagnostics']
+        self.assertEqual([(i['id'], i['rule'], i['role']) for i in issues],
+                         [('QG608', 'platform-port', role) for role in
+                          ('crud-command', 'crud-query', 'unit-of-work', 'sql-programmability', 'transaction')])
+
     def test_tree_order_nested_modules_and_raw_identifiers(self):
         files = {'z/src/lib.rt': 'mod storage { pub(crate) trait CountsRepository<V> {} }',
                  'a/first.rt': '/* ё */ trait r#IRepository {}',

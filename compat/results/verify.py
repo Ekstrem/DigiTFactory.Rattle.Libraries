@@ -1,4 +1,4 @@
-"""Compare SeedWorks decisions, typed keys and validation with independent, finite tables."""
+"""Compare SeedWorks decisions, typed keys, validation and single reads with independent tables."""
 
 from collections import Counter
 from itertools import product, zip_longest
@@ -68,6 +68,24 @@ def verify_validation(label, rows):
             raise ValueError(f'{label} validation row {i}: expected {wanted!r}, got {actual!r}')
 
 
+# Compare only observable reads: [], [17], [23, 7, 93, 42]. The five interfaces
+# are checked against .NET metadata, not exercised through a database adapter.
+REPOSITORY_ROWS = (
+    'read|0|Single|none|17|multiple',
+    'read|1|First|none|17|23',
+    'read|2|Last|none|17|42',
+    'default|0|Single|none|17|multiple',
+    'invalid|-1|out-of-range',
+    'invalid|3|out-of-range',
+)
+
+
+def verify_repository(label, rows):
+    for i, (actual, wanted) in enumerate(zip_longest(rows, REPOSITORY_ROWS), 1):
+        if actual != wanted:
+            raise ValueError(f'{label} repository row {i}: expected {wanted!r}, got {actual!r}')
+
+
 def main():
     dll = Path(__file__).parent / 'dotnet/bin/Release/net10.0/Reference.dll'
     commands = (('SeedWorks', ['dotnet', dll]), ('Rattle', ['bazel-bin/compat/results/decisions']))
@@ -82,6 +100,9 @@ def main():
     for label, command in commands:
         verify_validation(label, subprocess.check_output([*command, '--validation'], timeout=30, encoding='utf-8').splitlines())
     print('SeedWorks validation OK: .NET and Rattle; eager predicates, deferred reasons, duplicate rules and reasons, unary roles')
+    for label, command in commands:
+        verify_repository(label, subprocess.check_output([*command, '--repository'], timeout=30, encoding='utf-8').splitlines())
+    print('SeedWorks repository OK: .NET contract checks for 5 interfaces; .NET and Rattle SingleReadMode, default and invalid tags')
 
 
 if __name__ == '__main__':

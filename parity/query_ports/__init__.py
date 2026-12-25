@@ -12,10 +12,11 @@ CASES = {
     ('204', 'отказ'): ('only_history', 'injected_history', 'injected_writer', 'injected_projection',
                        'injected_model', 'combined', 'wrong_receiver', 'fresh_token', 'shadow_token',
                        'nested', 'deferred', 'discarded', 'bypass', 'legacy_model', 'select_token', 'count_discarded',
-                       'queryable_writer', 'basic_extension', 'wrong_filtered'),
-    ('212', 'допуск'): ('command_history', 'command_with_writer', 'command_unrelated', 'command_named_only', 'command_filter'),
+                       'queryable_writer', 'basic_extension', 'wrong_filtered', 'crud_count', 'injected_crud'),
+    ('212', 'допуск'): ('command_history', 'command_with_writer', 'command_unrelated', 'command_named_only',
+                        'command_filter', 'command_crud_write'),
     ('212', 'отказ'): ('command_read', 'command_opaque', 'command_generic', 'command_wrapped', 'command_alias',
-                       'command_old', 'command_search', 'command_boxed', 'command_indirect'),
+                       'command_old', 'command_search', 'command_boxed', 'command_indirect', 'command_crud_query'),
 }
 
 

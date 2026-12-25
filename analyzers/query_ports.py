@@ -9,6 +9,7 @@ product module and assigned roles. No cross-file inference or macro expansion.
 from tree_sitter import Node
 
 from .catalog import diagnostic
+from .infrastructure import SEED_PORTS
 from .syntax import (SCOPES, Source, bare, children, constraints, field, join, local,
                      mutable, parents, path, position, qualified, supertraits, text, walk)
 
@@ -21,12 +22,11 @@ READ_PORTS = {READ, QUERYABLE}
 POSTGRES_VIEWS = {'dtf_postgres::read::ReadStore', 'dtf_postgres::read::RetainedStore',
                   'dtf_postgres::columns::ColumnStore'}
 TOKEN = 'dtf_seedworks::Cancellation'
-FORBIDDEN = {
-    'dtf_seedworks::' + name for name in ('ModelRepository', 'EventWriter', 'ReadModelStore', 'EventBusProducer',
-                                         'Aggregate', 'AggregateOperation', 'AggregateResult', 'AnemicModel',
+FORBIDDEN = (SEED_PORTS - READ_PORTS) | {
+    'dtf_seedworks::' + name for name in ('Aggregate', 'AggregateOperation', 'AggregateResult', 'AnemicModel',
                                          'ContextAggregate', 'ContextModel', 'Model', 'DomainEvent', 'KeyedEvent')
 } | POSTGRES_VIEWS | {'dtf_eventbus::AggregateProvider', 'dtf_eventbus::CommandQueue', 'dtf_eventbus::InMemoryBus',
-     'dtf_eventbus::registry::Registry'}
+     'dtf_eventbus::registry::Registry', 'dtf_postgres::crud::Crud'}
 SEED_NAMES = {s.split('::')[-1] for s in FORBIDDEN | READ_PORTS | {TOKEN} if s.startswith('dtf_seedworks::')}
 EXTENDED = {'select', 'count_matching'}
 ARITY = {'get': 2, 'page': 2, 'count': 1, 'select': 2, 'count_matching': 2}
@@ -39,7 +39,22 @@ class PortTypes:
     def __init__(self, source, external=()):
         self.source = source
         self.external = {'dtf_seedworks', 'dtf_eventbus', 'dtf_postgres', 'std', 'core', *external}
-        self.items = {qualified(n): n for n in children(source.tree.root_node) if n.type in ('type_item', 'trait_item')}
+        root = children(source.tree.root_node)
+        self.items = {qualified(n): n for n in root if n.type in ('type_item', 'trait_item')}
+        self.crates = {path(field(n, 'alias')): path(field(n, 'name')) for n in root
+                       if n.type == 'extern_crate_declaration' and field(n, 'alias')}
+
+    def _imported(self, name, imports):
+        # A renamed glob must follow the same chain as an explicit import.
+        seen = set()
+        head, _, rest = name.partition('::')
+        while head in imports and imports[head] != head:
+            if head in seen:
+                return ''
+            seen.add(head)
+            name = join(imports[head], rest)
+            head, _, rest = name.partition('::')
+        return join(self.crates.get(head, head), rest)
 
     def resolve(self, node):
         name = path(node)
@@ -47,20 +62,14 @@ class PortTypes:
             if scope.type not in SCOPES:
                 continue
             imports = self.source.imports.get(scope, {})
-            seen = set()
+            name = self._imported(name, imports)
             head, _, rest = name.partition('::')
-            while head in imports and imports[head] != head:
-                if head in seen:
-                    return ''
-                seen.add(head)
-                name = join(imports[head], rest)
-                head, _, rest = name.partition('::')
             if head in ('self', 'super', 'crate'):
                 # Local lookalikes must never witness an external port.
                 return '' if rest.partition('::')[0] in self.external else rest
             if head in self.source.types:
                 break
-            if (name == head and head in SEED_NAMES and any(imports.get(m, m) == 'dtf_seedworks'
+            if (name == head and head in SEED_NAMES and any(self._imported(m, imports) == 'dtf_seedworks'
                                                            for m in self.source.globs.get(scope, ()))):
                 name = join('dtf_seedworks', head)
                 break
@@ -190,10 +199,12 @@ def diagnostics(source: Source, fn: Node, is_query: bool):
     nested = set().union(*(types.names(t, nested=True) for t in params.values()))
     site = dict(operation=qualified(fn), **position(field(fn, 'name')))
     if not is_query:
+        # Like IQueryRepository, the CRUD query port is also out of scope here.
+        # This is an injection restriction, not a grant to read it in a query.
         forbidden = sorted(n for n in nested if n in READ_PORTS or n in POSTGRES_VIEWS
-                           or n.rpartition('::')[2] == 'IQueryRepository')
+                           or n == 'dtf_seedworks::QueryRepository' or n.rpartition('::')[2] == 'IQueryRepository')
         if forbidden:
-            yield diagnostic('QG212', 'Inject the projection read port only into a declared query handler: '
+            yield diagnostic('QG212', 'Do not inject query repositories or projections outside query handlers: '
                              + ', '.join(forbidden), rule='query-scope', reasons=forbidden, **site)
         return
 

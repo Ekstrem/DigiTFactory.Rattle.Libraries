@@ -1,0 +1,116 @@
+//! Blocking CRUD ports for whole models. Neither an event writer nor a CQRS read model.
+use crate::{BoundedContext, Cancellation, ContextModel, ContextValue, Guid, Page, RowOrder, StoreError};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SingleReadMode { Single, First, Last }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MultipleRows;
+
+impl Default for SingleReadMode {
+    fn default() -> Self { Self::Single }
+}
+
+impl SingleReadMode {
+    pub fn from_code(code: i32) -> Option<Self> {
+        match code { 0 => Some(Self::Single), 1 => Some(Self::First), 2 => Some(Self::Last), _ => None }
+    }
+
+    pub fn code(self) -> i32 {
+        match self { Self::Single => 0, Self::First => 1, Self::Last => 2 }
+    }
+
+    /// OrDefault for models means None. Use the complete ordered result, not a truncated page.
+    pub fn select<T>(self, mut rows: Vec<T>) -> Result<Option<T>, MultipleRows> {
+        match self {
+            Self::Single if rows.len() > 1 => Err(MultipleRows),
+            Self::First => Ok(rows.into_iter().next()),
+            _ => Ok(rows.pop()),
+        }
+    }
+}
+
+/// No page means the entire result. Reject invalid page input before constructing this query.
+#[derive(Clone, Copy)]
+pub struct ModelQuery {
+    pub id: Option<Guid>,
+    pub min_version: Option<i64>,
+    pub max_version: Option<i64>,
+    pub order: RowOrder,
+    pub page: Option<Page>,
+}
+
+impl ModelQuery {
+    pub fn all() -> Self {
+        Self { id: None, min_version: None, max_version: None, order: RowOrder::Id, page: None }
+    }
+
+    /// A checked bridge for the zero-based Dal.Paging index. Page itself stays one-based.
+    pub fn from_index(index: usize, size: usize) -> Option<Self> {
+        let page = Page::new(index.checked_add(1)?, size)?;
+        Some(Self { page: Some(page), ..Self::all() })
+    }
+}
+
+/// Stage changes, do not acknowledge persistence. Use the same unit's save before commit.
+pub trait CommandRepository<C: BoundedContext, V: ContextValue<C>, M: ContextModel<C, Guid, V>, E> {
+    fn add(&mut self, model: M) -> Result<(), E>;
+    fn update(&mut self, model: M) -> Result<(), E>;
+    fn delete(&mut self, model: M) -> Result<(), E>;
+}
+
+/// Bounded, ordered query vocabulary instead of an IQueryable expression tree.
+pub trait QueryRepository<C: BoundedContext, V: ContextValue<C>, M: ContextModel<C, Guid, V>, E> {
+    fn query(&mut self, query: &ModelQuery, ct: &Cancellation) -> Result<Vec<M>, StoreError<E>>;
+    fn get(&mut self, page: Option<Page>, ct: &Cancellation) -> Result<Vec<M>, StoreError<E>> {
+        self.query(&ModelQuery { page, ..ModelQuery::all() }, ct)
+    }
+    fn count(&mut self, ct: &Cancellation) -> Result<i64, StoreError<E>>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Isolation { ReadCommitted, RepeatableRead, Serializable }
+
+impl Default for Isolation {
+    fn default() -> Self { Self::ReadCommitted }
+}
+
+impl Isolation {
+    /// System.Transactions.IsolationLevel, NOT System.Data.IsolationLevel.
+    /// Reject unsupported levels rather than silently weakening them.
+    pub fn from_code(code: i32) -> Option<Self> {
+        match code { 0 => Some(Self::Serializable), 1 => Some(Self::RepeatableRead), 2 => Some(Self::ReadCommitted), _ => None }
+    }
+}
+
+/// Isolation is selected atomically with begin. No nested or ambient transactions.
+pub trait Transaction<E> {
+    fn begin(&mut self, isolation: Isolation, ct: &Cancellation) -> Result<(), StoreError<E>>;
+    fn commit(&mut self) -> Result<(), E>;
+    fn rollback(&mut self) -> Result<(), E>;
+}
+
+/// Trusted, unqualified routine name in the adapter's schema. Values are positional, never SQL.
+#[derive(Clone, Copy)]
+pub struct Routine<'a> { pub name: &'a str, pub params: &'a [Option<&'a str>] }
+
+/// Columns in declaration order. The caller supplies its own typed decoder, not reflection.
+pub type SqlRow = Vec<Option<String>>;
+
+pub trait SqlProgrammability<E> {
+    fn exec_scalar_func(&mut self, call: Routine<'_>) -> Result<Option<String>, E>;
+    fn exec_table_func(&mut self, call: Routine<'_>) -> Result<Vec<SqlRow>, E>;
+    fn exec_stored_proc(&mut self, call: Routine<'_>) -> Result<(), E>;
+    fn exec_stored_proc_list(&mut self, call: Routine<'_>) -> Result<Vec<SqlRow>, E>;
+    fn exec_stored_proc_single(&mut self, call: Routine<'_>) -> Result<Option<SqlRow>, E>;
+}
+
+/// Borrow one port at a time, all on the same session. During an explicit transaction,
+/// save only flushes changes; only commit can acknowledge the transaction.
+pub trait UnitOfWork<C: BoundedContext, V: ContextValue<C>, M: ContextModel<C, Guid, V>, E> {
+    fn command_repository(&mut self) -> &mut dyn CommandRepository<C, V, M, E>;
+    fn query_repository(&mut self) -> &mut dyn QueryRepository<C, V, M, E>;
+    fn transaction_manager(&mut self) -> &mut dyn Transaction<E>;
+    fn programmability(&mut self) -> &mut dyn SqlProgrammability<E>;
+    fn save(&mut self, ct: &Cancellation) -> Result<i32, StoreError<E>>;
+}

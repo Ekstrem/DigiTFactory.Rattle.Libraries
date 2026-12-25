@@ -252,6 +252,58 @@ def validation_controls(partial, probes, rules):
         require(all(fragment in text for fragment in required), f'Missing SeedWorks validation witness: {path}')
 
 
+def repository_controls(partial, probes, postgres, readers):
+    for gate, positive, negative in [('010', 'crud_snapshots', 'foreign_crud_write'),
+                                     ('204', 'view_count', 'crud_as_view'),
+                                     ('212', 'staged_insert', 'crud_query_as_writer')]:
+        for kind, key in [('допуск', positive), ('отказ', negative)]:
+            require(key in probes and probes[key][:2] == ((gate,), kind)
+                    and partial.get(gate, [])[1:].count('compile::' + key) == 1, 'Missing repository control: ' + key)
+    for gate, kind, key in [('204', 'отказ', 'crud_count'), ('204', 'отказ', 'injected_crud'),
+                            ('212', 'допуск', 'command_crud_write'), ('212', 'отказ', 'command_crud_query')]:
+        probe = 'query_port_' + key
+        require(probe in readers and readers[probe][:2] == ((gate,), kind)
+                and partial.get(gate, [])[1:].count('analyze::' + probe) == 1, 'Missing CRUD handler: ' + key)
+    scenarios = ['postgres::crud_' + key for key in (
+        'flushes_complete_models_and_orders_before_paging', 'failed_batches_roll_back_the_prefix_without_retry',
+        'cancellation_preserves_unsubmitted_changes', 'commit_rollback_and_drop_use_the_same_session',
+        'sql_binds_parameters_and_checks_transaction_isolation', 'sql_faults_require_rollback_even_after_a_flush',
+        'validates_the_context_and_returned_data', 'uncertain_commit_is_not_replayed')]
+    require({k for k, path in postgres.items() if '/live_crud.rt#' in path} == set(scenarios), 'Missing live CRUD clients')
+    for path, required in {
+        'compat/results/dotnet/Reference.csproj': ['Compile Include="$(DtfSource)/Dal/RepositoryReadSingleExtention.cs"'],
+        'compat/results/dotnet/Program.cs': ['if (args is ["--repository"])', 'Repository.Print();'],
+        'compat/results/dotnet/Repository.cs': ['Contracts();', 'typeof(ICommandRepository<,>)', 'typeof(IQueryRepository<,>)',
+            'typeof(IUnitOfWork<,>)', 'typeof(ISqlProgrammability)', 'typeof(ITransaction)',
+            'GenericParameterAttributes.Contravariant', 'using IsolationLevel = System.Transactions.IsolationLevel;',
+            'Default: IsolationLevel.ReadCommitted', 'CheckEnum<SingleReadMode>("Single", "First", "Last");',
+            'query.ToSingle(mode.Value) : query.ToSingle()', 'Read(mode, 23, 7, 93, 42)', 'Invalid(-1);', 'Invalid(3);',
+            'error.ParamName == "mode" && Equals(error.ActualValue, mode)'],
+        'compat/results/src/main.rt': ['if mode == "--repository"', 'repository::print_repository();'],
+        'compat/results/src/repository.rt': ['match mode.select(input)', 'outcome(mode, vec![23, 7, 93, 42])',
+            'emit("default", SingleReadMode::default())', 'SingleReadMode::from_code(code).is_none()'],
+        'compat/results/verify.py': ["verify_repository(label, subprocess.check_output([*command, '--repository']",
+            'zip_longest(rows, REPOSITORY_ROWS)', 'SeedWorks repository OK: .NET contract checks for 5 interfaces; '
+            '.NET and Rattle SingleReadMode, default and invalid tags'],
+        'compat/results/test_verify.py': ['def test_' + name + '(self):' for name in (
+            'every_repository_field_and_row_is_required', 'repository_modes_default_order_and_invalid_tags',
+            'main_requires_both_repository_probes')],
+        'analyzers/test_domain.py': ['def test_crud_dependencies_in_typed_signatures_and_closures('],
+        'analyzers/test_infrastructure.py': ['def test_copying_the_concrete_crud_adapter_into_a_service_replaces_all_five_ports('],
+        'analyzers/test_interfaces.py': ['def test_crud_platform_copies_do_not_establish_a_history_or_view_baseline('],
+        'analyzers/test_application.py': ['def test_crud_dependencies_in_application_entries('],
+        'analyzers/test_query_ports.py': ['def test_crud_count_and_get_never_witness_a_projection_read('],
+        'analyzers/test_stores.py': ['def test_crud_is_neither_a_view_nor_an_event_store('],
+        'postgres/src/live_crud.rt': ['unit.command_repository().update(', 'unit.query_repository().count(',
+            'unit.transaction_manager().commit(), Err(Error::Unknown)', 'unit.transaction_manager().rollback().unwrap()',
+            'unit.save(&stopped), Err(StoreError::Cancelled)', 'sql.exec_stored_proc_list(', 'sql.exec_stored_proc_single(',
+            'sql.exec_scalar_func(', 'sql.exec_table_func(', 'sql.exec_stored_proc(', 'Error::Server(*b"23505")'],
+    }.items():
+        text = (ROOT / path).read_text(encoding='utf-8')
+        require(all(fragment in text for fragment in required), f'Missing repository witness: {path}')
+    return scenarios
+
+
 def report(cases, gates, diagnostics):
     evidence = json.loads((HERE / 'evidence.json').read_text(encoding='utf-8'))
     mapped, partial = evidence['tests'], evidence['partial_gates']
@@ -706,7 +758,7 @@ def report(cases, gates, diagnostics):
             ('read_models', views, {'допуск': 5, 'отказ': 9}), ('projections', observers, {'допуск': 3, 'отказ': 9}),
             ('stores', bindings, {'допуск': 14, 'отказ': 18}), ('writeback', writes, {'допуск': 5, 'отказ': 15}),
             ('vo_serialization', vo_json, {'допуск': 9, 'отказ': 11}),
-            ('handler_logic', logic, {'допуск': 10, 'отказ': 25}), ('query_ports', readers, {'допуск': 21, 'отказ': 28}),
+            ('handler_logic', logic, {'допуск': 10, 'отказ': 25}), ('query_ports', readers, {'допуск': 22, 'отказ': 31}),
             ('reachability', paths, {'допуск': 5, 'предупреждение': 7, 'не определено': 2})):
         suite = 'actor' if package == 'actors' else package
         require(Counter(kind for _, kind, _ in cases_for_gate.values()) == expected
@@ -772,6 +824,7 @@ def report(cases, gates, diagnostics):
         require((ROOT / 'compat/results' / source).is_file(), f'Missing decision control: {source}')
     context_controls(workflow, partial, probes, types)
     validation_controls(partial, probes, rules)
+    crud = repository_controls(partial, probes, postgres, readers)
     require({k: kind for k, (numbers, kind, _) in probes.items() if '018' in numbers} == {
         'typed_rules': 'допуск', 'warning_validator': 'допуск', 'success_for_rejection': 'отказ',
         'success_for_typed_failure': 'отказ', 'pass_for_assertion_failure': 'отказ'}, 'Wrong QG-018 controls')
@@ -829,6 +882,17 @@ def report(cases, gates, diagnostics):
             'validation_rejects_repeated_handle_after_its_predicate_even_on_pass',
             'validation_stops_materialization_at_null_or_repeated_reason', 'validation_distinguishes_handles_for_zero_sized_rules',
             'validation_treats_the_result_as_payload_not_a_decision', 'unary_roles_validate_only_the_supplied_snapshot')), '',
+        '[Контракты Repository](../seedworks/src/crud.rt): `--repository`: 6 строк на реализацию. '
+        '[.NET](../compat/results/dotnet/Repository.cs) проверяет метаданные пяти интерфейсов, затем исходный '
+        '`ToSingle` из Dal над LINQ to Objects. [Rattle](../compat/results/src/repository.rt) сверяет порядок, '
+        'отсутствие модели, кратность, default и два неизвестных кода. Это не сравнение ORM или провайдеров SQL. ' +
+        ', '.join(link('seedworks::' + key) for key in ('single_read_mode_preserves_wire_codes_and_rejects_unknown_values',
+            'single_read_uses_order_not_extrema_and_rejects_even_identical_duplicates',
+            'crud_page_index_never_wraps_or_changes_the_read_model_page_origin',
+            'crud_isolation_rejects_unsupported_transaction_levels')), '',
+        f'Отдельно [PostgreSQL CRUD](../postgres/src/crud.rt) — {len(crud)} сценариев. Это целые модели, не журнал событий '
+        'или команды проекций. Реальные транзакции, три уровня изоляции и пять форм вызова функций и процедур. ' +
+        ', '.join(map(link, crud)), '',
         'CI требует **146 исходных случаев через VSTest**: [105 Roslyn](../compat/analyzers/verify.py), '
         '[5 PostgreSQL и 3 InMemory](../compat/postgres/verify.py), [15 Employee, 4 Testing, 8 VO и 6 EventBus.Serialization]'
         '(../compat/original/verify.py). Сверяются полные имена с аргументами в представлении xUnit, уникальные исполнения '

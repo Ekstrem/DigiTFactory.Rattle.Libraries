@@ -1,0 +1,21 @@
+#![dialect(Rust)]
+use dtf_seedworks::*;
+struct Counts;
+struct Other;
+impl BoundedContext for Counts { fn description() -> Context { Context { name: "Counts", microservice_version: 1 } } }
+impl BoundedContext for Other { fn description() -> Context { Counts::description() } }
+#[derive(Clone, PartialEq)]
+struct Total(i32);
+impl ValueObject for Total { fn context() -> Context { Counts::description() } }
+impl ContextValue<Counts> for Total {}
+impl ContextValue<Other> for Total {}
+struct Writer;
+impl CommandRepository<Other, Total, Model<Total>, i32> for Writer {
+    fn add(&mut self, _: Model<Total>) -> Result<(), i32> { Ok(()) }
+    fn update(&mut self, _: Model<Total>) -> Result<(), i32> { Ok(()) }
+    fn delete(&mut self, _: Model<Total>) -> Result<(), i32> { Ok(()) }
+}
+fn accept(_: impl CommandRepository<Counts, Total, Model<Total>, i32>) {}
+fn probe() {
+    accept(Writer); // reject
+}

@@ -15,7 +15,9 @@ from .test_domain_types import cli
 ORIGINAL = ('IRepository', 'IReadRepository', 'IQueryRepository', 'ICommandRepository', 'IEventBus',
             'IAnemicModelRepository', 'ICommandDbContext', 'IBusAdapter', 'INotifier', 'IReadModelStore')
 COMPILED_PORTS = ('ModelRepository', 'ReadRepository', 'ReadModelStore', 'EventWriter', 'EventBusProducer')
-PORTS = COMPILED_PORTS + ('QueryableReadRepository',)
+CRUD = {'CommandRepository': 'C,V,M,E', 'QueryRepository': 'C,V,M,E', 'UnitOfWork': 'C,V,M,E',
+        'Transaction': 'E', 'SqlProgrammability': 'E'}
+PORTS = (*COMPILED_PORTS, 'QueryableReadRepository', *CRUD)
 
 
 def inspect(code, filename='src/Example.Storage/lib.rt'):
@@ -87,6 +89,7 @@ class Infrastructure(unittest.TestCase):
 
     def test_direct_and_aliased_impl_resolve_the_port_not_its_user_or_generic(self):
         for port in PORTS:
+            args = CRUD.get(port, 'T,E')
             for preamble, spelling in [('', 'dtf_seedworks::' + port), ('use dtf_seedworks::*;', port),
                                        (f'use dtf_seedworks::{{{port} as Interface}};', 'Interface'),
                                        ('use dtf_seedworks as sw;', 'sw::' + port),
@@ -94,10 +97,32 @@ class Infrastructure(unittest.TestCase):
                                        (f'extern crate dtf_seedworks as sw; use sw::{port} as P;', 'P'),
                                        (f'use dtf_seedworks::{{self as p}}; use p::{port} as A; use A as B;', 'B')]:
                 with self.subTest(port=port, preamble=preamble):
-                    self.assertEqual(hits(f'impl<T> {spelling}<T,E> for &Local<T> {{}} ' + preamble),
+                    self.assertEqual(hits(f'impl<T> {spelling}<{args}> for &Local<T> {{}} ' + preamble),
                                      [('implementation', port)])
-                    self.assertEqual(hits(preamble + f'impl<T: {spelling}<V,E>> Local<T> {{}}'), [])
-                    self.assertEqual(hits(preamble + f'impl Trait<dyn {spelling}<V,E>> for Local {{}}'), [])
+                    self.assertEqual(hits(preamble + f'impl<T: {spelling}<{args}>> Local<T> {{}}'), [])
+                    self.assertEqual(hits(preamble + f'impl Trait<dyn {spelling}<{args}>> for Local {{}}'), [])
+
+    def test_crud_implementation_not_a_consumer_or_a_foreign_trait(self):
+        for port, args in CRUD.items():
+            with self.subTest(port=port):
+                self.assertEqual(hits(f'''use dtf_seedworks::*;
+                    use other::{port}; impl {port}<{args}> for Local {{}}
+                    impl crate::dtf_seedworks::{port}<{args}> for Local {{}}
+                    impl dtf_seedworks::crud::{port}<{args}> for Local {{}}
+                    mod local {{ use fake as dtf_seedworks; impl dtf_seedworks::{port}<{args}> for Local {{}} }}
+                    #[cfg(test)] impl dtf_seedworks::{port}<{args}> for Fake {{}}'''), [])
+                self.assertEqual(hits(f'''use dtf_seedworks::*; trait {port} {{}}
+                    impl {port} for Local {{}} impl dtf_seedworks::{port}<{args}> for Other {{}}'''),
+                    [('declaration', port), ('implementation', port)])
+        # Concrete adapters are consumers' dependencies, not SeedWorks trait names.
+        self.assertEqual(hits('''use dtf_postgres::crud::Crud as Session;
+            fn open(_: &mut Session<C,D>) {} struct Crud; impl other::Transaction<E> for Crud {}
+            impl dtf_seedworks::Transaction<E> for Crud {}'''), [('implementation', 'Transaction')])
+
+    def test_copying_the_concrete_crud_adapter_into_a_service_replaces_all_five_ports(self):
+        adapter = (clients.SRC.parents[1] / 'postgres/src/crud.rt').read_text(encoding='utf-8')
+        self.assertCountEqual(hits(adapter), [('implementation', port) for port in CRUD])
+        self.assertEqual(hits(adapter.replace('dtf_seedworks', 'other')), [])
 
     def test_shadowing_and_foreign_paths_do_not_turn_into_external_traits(self):
         self.assertEqual(hits('''use dtf_seedworks::*;
