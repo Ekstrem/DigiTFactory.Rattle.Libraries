@@ -807,3 +807,39 @@ fn typed_rejected_validator_input_stays_out_of_changes_and_event() {
     assert_eq!(accepted.outcome(), Outcome::Success);
     assert_eq!(accepted.event().unwrap().changes(), next.values());
 }
+
+#[test]
+fn empty_delta_does_not_determine_event_cardinality() {
+    let (old, _) = pair();
+    let next = old.candidate(command(50));
+    for outcome in [Outcome::Success, Outcome::WithWarnings, Outcome::Exception] {
+        // Empty warning text is still a warning. A repeated reason is not a
+        // second event, and an empty delta must not suppress a valid event.
+        let rule = |_: &Model<Field>, _: &Model<Field>| match outcome {
+            Outcome::Success => Check::Pass,
+            Outcome::WithWarnings => Check::Warn(String::new()),
+            Outcome::Exception => Check::Block(String::new()),
+        };
+        let result = crate::AggregateOperation::commit(&old, &next)
+            .validate_command(&rule).validate_command(&rule).without_state_assertions();
+        assert_eq!(result.outcome(), outcome);
+        assert!(result.changes().is_empty());
+        assert_eq!(result.reasons().len(), if outcome == Outcome::Success { 0 } else { 2 });
+        let event = match (outcome, result.decision()) {
+            (Outcome::Success, crate::DecisionRef::Success(e)) => e,
+            (Outcome::WithWarnings, crate::DecisionRef::WithWarnings(e)) => e,
+            (Outcome::Exception, crate::DecisionRef::Exception(errors)) => {
+                assert_eq!(errors, result.reasons());
+                assert!(result.event().is_none());
+                continue;
+            }
+            _ => panic!("the decision arm disagrees with the rule outcome"),
+        };
+        assert!(std::ptr::eq(event, result.event().unwrap()));
+        assert_eq!(event.outcome(), outcome);
+        assert_eq!(event.reason(), "");
+        assert_eq!(event.version(), 42);
+        assert_eq!(event.command(), next.command());
+        assert!(event.changes().is_empty());
+    }
+}

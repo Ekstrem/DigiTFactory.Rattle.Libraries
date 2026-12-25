@@ -38,6 +38,7 @@ REJECT = {
     'missing_state': ('017', ARITY),
     'success_for_rejection': ('018', r'expected `Check`, found `Outcome`'),
     'success_for_typed_failure': ('018', r'^expected `SpecificationFailure`, found `Outcome`$'),
+    'pass_for_assertion_failure': ('018', r'^expected `SpecificationFailure`, found `Check`$'),
     'no_command_before_skip': ('017', unavailable('AggregateOperation', 'without_state_assertions')),
     'state_before_command': ('017', unavailable('AggregateOperation', 'validate_state')),
     'finish_before_state': ('017', unavailable('StateStart', 'finish')),

@@ -1,0 +1,155 @@
+#![dialect(Rust)]
+
+//! Differential SeedWorks probe. The counters belong only to this test client.
+use std::cell::Cell;
+use dtf_seedworks::{AggregateOperation, AggregateResult, BusinessOperationAssertion,
+    BusinessOperationSpecification, BusinessOperationValidator, Check, Command, Context,
+    DecisionRef, Model, Outcome, Rules, SpecificationFailure, ValueObject, Values, commit};
+
+#[derive(Clone, Debug, PartialEq)]
+struct Number(i32);
+
+impl ValueObject for Number {
+    fn context() -> Context { Context { name: "ResultContext", microservice_version: 1 } }
+}
+
+fn models() -> (Model<Number>, Model<Number>) {
+    let before = Model::new([1; 16], Command { version: 42, correlation_token: [3; 16],
+        name: "Previous".to_string(), subject: "prior".to_string() }, Values::new())
+        .with("n", Some(Number(17))).with("keep", Some(Number(7)));
+    let candidate = before.candidate(Command { version: 93, correlation_token: [2; 16],
+        name: "Set".to_string(), subject: "actor".to_string() }).with("n", Some(Number(23)));
+    (before, candidate)
+}
+
+struct Probe<'a> {
+    index: i32,
+    reason: &'static str,
+    result: char,
+    calls: &'a Cell<i32>,
+    failures: &'a Cell<i32>,
+}
+
+impl<'a> BusinessOperationSpecification<Number> for Probe<'a> {
+    fn is_satisfied_by(&self, before: &Model<Number>, candidate: &Model<Number>) -> bool {
+        let (old, next) = models();
+        assert_eq!(before, &old);
+        assert_eq!(candidate, &next);
+        self.calls.set(10 * self.calls.get() + self.index);
+        self.result == 'P'
+    }
+
+    fn failure(&self) -> SpecificationFailure {
+        self.failures.set(10 * self.failures.get() + self.index);
+        match self.result {
+            'W' => SpecificationFailure::WithWarnings(self.reason.to_string()),
+            'E' => SpecificationFailure::Exception(self.reason.to_string()),
+            _ => panic!("a satisfied rule was asked for a failure"),
+        }
+    }
+}
+
+impl<'a> BusinessOperationValidator<Number> for Probe<'a> {}
+impl<'a> BusinessOperationAssertion<Number> for Probe<'a> {}
+
+fn predicate<'a>(probe: &'a Probe<'a>) -> impl Fn(&Model<Number>, &Model<Number>) -> Check + 'a {
+    move |before, candidate| {
+        if probe.is_satisfied_by(before, candidate) { return Check::Pass; }
+        match probe.failure() {
+            SpecificationFailure::WithWarnings(reason) => Check::Warn(reason),
+            SpecificationFailure::Exception(reason) => Check::Block(reason),
+        }
+    }
+}
+
+fn code(outcome: Outcome) -> char {
+    match outcome { Outcome::Success => 'S', Outcome::WithWarnings => 'W', Outcome::Exception => 'E' }
+}
+
+fn inspect(result: &AggregateResult<Number>) -> String {
+    let (old, next) = models();
+    assert_eq!(result.before(), &old);
+    assert_eq!(result.candidate(), &next);
+    let mut delta = Values::new();
+    delta.insert("n".to_string(), Some(Number(23)));
+    assert_eq!(result.changes(), &delta);
+    let mut reasons = String::new();
+    for reason in result.reasons() { reasons.push_str(reason); }
+    let payload = match result.decision() {
+        DecisionRef::Exception(errors) => {
+            assert_eq!(result.outcome(), Outcome::Exception);
+            assert_eq!(errors, result.reasons());
+            assert!(!errors.is_empty());
+            assert!(result.event().is_none());
+            "-".to_string()
+        }
+        DecisionRef::Success(event) | DecisionRef::WithWarnings(event) => {
+            // Both accessors must borrow the same, single stored event. This is
+            // stronger than the CLR getter, which constructs it on each access.
+            let first = result.event().unwrap();
+            assert!(std::ptr::eq(first, event));
+            assert!(std::ptr::eq(first, result.event().unwrap()));
+            assert_eq!(matches!(result.decision(), DecisionRef::Success(_)), reasons.is_empty());
+            assert_eq!(event.id(), [1; 16]);
+            assert_eq!(event.context(), Number::context());
+            assert_eq!(event.command(), next.command());
+            assert_eq!(event.changes(), &delta);
+            assert_eq!(event.outcome(), result.outcome());
+            format!("{}:{}:{}:{}", event.version(), event.command().version, code(event.outcome()), event.reason())
+        }
+    };
+    format!("{}|{}|{}", code(result.outcome()), reasons, payload)
+}
+
+fn exercise(a: char, b: char, c: char, d: char) {
+    let (old, next) = models();
+    let calls = Cell::new(0);
+    let failures = Cell::new(0);
+    let first = Probe { index: 1, reason: "a", result: a, calls: &calls, failures: &failures };
+    let second = Probe { index: 2, reason: "b", result: b, calls: &calls, failures: &failures };
+    let third = Probe { index: 3, reason: "c", result: c, calls: &calls, failures: &failures };
+    let last = Probe { index: 4, reason: "d", result: d, calls: &calls, failures: &failures };
+    let validation = AggregateOperation::commit(&old, &next)
+        .validator(&first).validator(&second).assertion(&third).assertion(&last);
+    assert_eq!(calls.get(), 0);
+    assert_eq!(failures.get(), 0);
+    let result = validation.finish();
+    let observed = inspect(&result);
+    let order = match calls.get() { 12 => "ab", 1234 => "abcd", _ => panic!("wrong evaluation trace") };
+    let mut expected = 0;
+    for probe in [&first, &second, &third, &last] {
+        if probe.index > 2 && (a == 'E' || b == 'E') { break; }
+        if probe.result != 'P' { expected = 10 * expected + probe.index; }
+    }
+    assert_eq!(failures.get(), expected);
+
+    let f = predicate(&first);
+    let g = predicate(&second);
+    let h = predicate(&third);
+    let i = predicate(&last);
+    for flat in [false, true] {
+        let trace = calls.replace(0);
+        failures.set(0);
+        let other = if flat {
+            commit(&old, &next, Rules::one(&f).and(&g), Rules::one(&h).and(&i))
+        } else {
+            AggregateOperation::commit(&old, &next)
+                .validate_command(&f).validate_command(&g).validate_state(&h).validate_state(&i).finish()
+        };
+        assert_eq!(calls.get(), trace);
+        assert_eq!(failures.get(), expected);
+        assert_eq!(inspect(&other), observed);
+    }
+    println!("{}{}{}{}|{}|{}", a, b, c, d, order, observed);
+}
+
+fn main() {
+    let cases = ['P', 'W', 'E'];
+    for a in cases {
+        for b in cases {
+            for c in cases {
+                for d in cases { exercise(a, b, c, d); }
+            }
+        }
+    }
+}

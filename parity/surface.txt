@@ -1,0 +1,65 @@
+# Namespace without DigiTFactory.Libraries. | CLR names | status | local declarations | limits
+SeedWorks.Characteristics|ComplexKey IComplexKey|Профиль|seedworks/model:ComplexKey|Guid, версия потока и токен. Различать ключи до и после записи.
+SeedWorks.Characteristics|IComplexKey`2|Пробел|-|Нет обобщённого комплексного ключа для произвольных типов.
+SeedWorks.Characteristics|ICommandSubject|Профиль|seedworks/characteristics:CommandSubject|Метаданные команды; без автоматической проверки доверенности субъекта.
+SeedWorks.Characteristics|ICommandToAggregate Versioning|Профиль|seedworks/model:Command|Метка Unix ms и токен передаются явно; не генерирует часы.
+SeedWorks.Characteristics|IHasCorrelationToken IHasCorrelationToken`1|Профиль|seedworks/characteristics:HasCorrelationToken|Guid в модели, обобщённый trait для других типов.
+SeedWorks.Characteristics|IHasKey IHasKey`1|Профиль|seedworks/characteristics:HasKey|Тип ключа задаётся явно.
+SeedWorks.Characteristics|IHasVersion IHasVersion`1|Профиль|seedworks/characteristics:HasVersion|Тип версии задаётся явно.
+SeedWorks.Characteristics|IHasNext`1 IHasParent`1 IHasPrevious`1|Профиль|seedworks/characteristics:HasNext seedworks/characteristics:HasParent seedworks/characteristics:HasPrevious|Связи по ключам, не обход графа.
+SeedWorks.Characteristics|IHasValueObjects|Профиль|seedworks/model:Model seedworks/model:Values|Явная карта значений, не произвольное извлечение из объекта.
+SeedWorks.Definition|BoundedContext`1 BoundedContextDescription`1 IBoundedContext IBoundedContextDescription|Замена|seedworks/model:BoundedContext seedworks/model:Context|Явные имя и версия вместо reflection имени типа и Assembly.Major.
+SeedWorks.Definition|InteractionOfBoundedContextsEnum|Пробел|-|Нет перечисления взаимодействий ограниченных контекстов.
+SeedWorks.Events|CommandToAggregate|Профиль|seedworks/model:Command|Имя, субъект, версия и токен обязательны как поля; генерация вне домена.
+SeedWorks.Events|DomainEvent`1 IDomainEvent`1|Профиль|seedworks/operation:DomainEvent|Событие принятого решения. Конструктор скрыт, BC задаёт тип VO.
+SeedWorks.Events|IDomainEvent`2|Пробел|-|Нет отдельного AggregateId произвольного типа наряду с Guid Id.
+SeedWorks.Events|DomainEventNotifier`2|Замена|seedworks/notifier:ResultNotifier seedworks/notifier:ResultObservers|Декоратор через композицию, не базовый класс.
+SeedWorks.Events|IDomainEventHandler`1|Профиль|seedworks/lib:DomainEventHandler seedworks/lib:EventObserver|Маркер контекста и отдельный синхронный обработчик.
+SeedWorks.Events|IAsyncDomainEventHandler`1|Пробел|-|Нет контракта асинхронного обработчика с ожиданием каждого подписчика.
+SeedWorks.Events|IEventBus IEventBusConsumer IEventBusProducer|Профиль|seedworks/lib:EventBusProducer eventbus/lib:InMemoryBus|Синхронный publish и durable-first; нет общего асинхронного реестра по BC.
+SeedWorks.Invariants|BusinessOperationData`2|Профиль|seedworks/operation:AggregateResult|before, candidate и дельта только для Model с Guid.
+SeedWorks.Invariants|IBusinessOperationAssertion`2 IBusinessOperationSpecification`2 IBusinessOperationValidator`2|Профиль|seedworks/operation:BusinessOperationSpecification seedworks/operation:SpecificationFailure|Отдельные роли валидатора и проверки состояния; два возможных исхода отказа.
+SeedWorks.Invariants|IBusinessOperationAssertion`3 IBusinessOperationSpecification`3 IBusinessOperationValidator`3|Пробел|-|Произвольный TResults не представлен парой допустимых исходов.
+SeedWorks.LifeCircle|ValueObjectHelper|Замена|seedworks/model:Values|Явное представление VO вместо рефлексии.
+SeedWorks.Monads|MonadExtentions Result`2|Замена|seedworks/monads:either seedworks/monads:pipe_to seedworks/monads:tap_some|Стандартные Result и Option; без implicit conversion и Task.
+SeedWorks.Operations|BusinessOperationValidator`3 BusinessOperationValidator`2|Пробел|-|Нет базовых классов со словарём причин и отдельным контрактом результата.
+SeedWorks.Reactive|Unsubscriber`1|Замена|eventbus/lib:InMemoryBus|Явная отписка по идентификатору, не IDisposable.
+SeedWorks.Result|AggregateResult`2 AggregateResultSuccess`2 AggregateResultException`2 AggregateResultWithWarnings`2 IPublishableAggregateResult`2|Профиль|seedworks/operation:AggregateResult seedworks/operation:DecisionRef|Закрытое решение, одна ссылка на событие либо причины отказа. Нет открытых конструкторов.
+SeedWorks.Result|DomainOperationResultEnum IDomainOperationResult|Профиль|seedworks/operation:Outcome seedworks/operation:AggregateResult|Коды 0/1/2, упорядоченные причины. В событии только первая.
+SeedWorks.Result|Extension|Стенд|testing/migration:validate|Смешанный список ValidateCommand только для миграционных проверок.
+SeedWorks.Result|TaskResult|Замена|seedworks/monads:match_task|Разбор завершённого вычисления, не планировщик CLR.
+SeedWorks.Serialization|IValueObjectSerializer JsonEnvelopeValueObjectSerializer LegacyValueObjectJsonConverter MessagePackValueObjectSerializer MessagePackVoEnvelope ProtobufValueObjectSerializer ValueObjectSerializationFormat ValueObjectSerializerExtensions ValueObjectSerializerFactory|Профиль|serialization/lib:Serializer serialization/lib:Format|Три формата конверта и чтение старого словаря, собственный Codec для типов приложения.
+SeedWorks.Serialization|IValueObjectTypeRegistry ValueObjectTypeRegistry|Замена|serialization/lib:Registry|Явные ключи типов; нет неограниченного поиска по CLR-именам.
+SeedWorks.TacticalPatterns|Aggregate`1 AggregateBusinessOperation`2 IAggregateBusinessOperation`1 IBoundedContextScope`1 IBusinessOperationValidator`1|Стенд|testing/migration:Scope testing/migration:ModelValidator|Операции по имени и проверка прежней модели; не production API AggregateOperation.
+SeedWorks.TacticalPatterns|IValidator`1 IBusinessEntityValidator`1|Пробел|-|Отдельный интерфейс ValidateModel для сущностей не заменён двухмодельными спецификациями.
+SeedWorks.TacticalPatterns|AggregateOperation`1 CommandValidationBuilder`2 StateValidationBuilder`2|Профиль|seedworks/stages:AggregateOperation seedworks/stages:CommandChecks seedworks/stages:StateChecks|Поэтапная регистрация и явные пропуски; только Model, не произвольная реализация IAnemicModel.
+SeedWorks.TacticalPatterns|AnemicModel`1 IAnemicModel`1 IAnemicModel`2|Профиль|seedworks/model:Model seedworks/characteristics:AnemicModel|Обобщённый trait и снимок с ключом Guid; версии i64.
+SeedWorks.TacticalPatterns|CommandHandlerNoAggregateAttribute ICommandHandler IQueryHandler|Замена|seedworks/request:CommandRequest seedworks/request:QueryRequest|Роли запросов и правила анализатора application; исключение задаётся через --no-aggregate.
+SeedWorks.TacticalPatterns|IAggregate`1 IAggregate`2 IAggregateRoot`1|Профиль|seedworks/characteristics:Aggregate seedworks/characteristics:AggregateRoot|Маркеры; у корня нет параметра BC, нет разрешения по имени.
+SeedWorks.TacticalPatterns|IAggregateProvider`1 IAggregateProvider`2 IAggregateProviderWithCompletion`1 IAggregateProviderWithCompletion`2|Профиль|eventbus/provider:AggregateProvider eventbus/delivery:Completion|Загрузка, решение, наблюдение, одноразовое завершение; не контейнер произвольных агрегатов.
+SeedWorks.TacticalPatterns|IAnemicModelRepository`2|Профиль|seedworks/repository:ModelRepository seedworks/repository:load|История, префикс и токен для Guid. Version::Expected отдельно проверяет текущую голову.
+SeedWorks.TacticalPatterns|IEntity IEntity`1|Профиль|seedworks/characteristics:Entity|Явный тип ключа и роль VO.
+SeedWorks.TacticalPatterns|IReadModel`1 IVersionedReadModel`1|Профиль|seedworks/characteristics:ReadModel seedworks/characteristics:VersionedReadModel|Маркер BC и версия i64 у версионного варианта.
+SeedWorks.TacticalPatterns|IValueObject ValueObjectWrapper`1 ValueObjectWrapperExtention|Замена|seedworks/model:ValueObject|Явный тип или enum со сравнением; нет упаковки произвольного CLR-объекта.
+SeedWorks.TacticalPatterns.Repository|ICommandRepository`2 IQueryRepository`2 IUnitOfWork`2 ITransaction ISqlProgrammability SingleReadMode|Пробел|-|Общий CRUD, режимы одиночного чтения, SQL и Unit of Work не равны портам ES и MV.
+SeedWorks.TacticalPatterns.Repository|IPaging|Профиль|seedworks/repository:Page|Номер и размер страницы; в окне запросов есть отдельный курсор.
+SeedWorks.TacticalPatterns.Repository|IQueryableReadRepository`2|Профиль|seedworks/query:QueryableReadRepository seedworks/query:RowQuery|Ограниченный набор фильтров, сортировок и пагинации, не произвольный LINQ.
+SeedWorks.TacticalPatterns.Repository|IReadRepository`2 IReadModelStore`2|Профиль|seedworks/repository:ReadRepository seedworks/repository:ReadModelStore|Чтение и запись строк по Guid с обязательной версией.
+SeedWorks.TacticalPatterns.Repository|IRebuildService`1|Профиль|postgres/rebuild:rebuild_full|Полная история, новый проектор на запись, без автоматической очистки MV.
+EventBus.InMemory|InMemoryEventBus|Профиль|eventbus/lib:InMemoryBus|Нет конкурентного снимка подписок по типу BC и последовательного await durable. Очередь — отдельный протокол.
+EventBus.InMemory.Extensions|ServiceCollectionExtensions|Замена|eventbus/lib:InMemoryBus|Явное создание и регистрация, lifetime задаёт владелец, не IServiceCollection.
+CommandRepository.Postgres.Configuration|EventStoreOptions EventStoreStrategy|Профиль|postgres/event:FullEventStore postgres/strategy:SnapshotStore postgres/strategy:StateStore|Выбор типом. Снимки пересчитываются, StateOnly хранит состояние, не последнюю дельту.
+CommandRepository.Postgres.Entities|AggregateStateEntry SnapshotEntry|Профиль|postgres/strategy:StateStore postgres/strategy:SnapshotStore|Хранимые представления вместо открытых EF-сущностей; ручной импорт снимков не заявлен.
+CommandRepository.Postgres.Entities|DomainEventEntry|Профиль|postgres/event:Entry|Строка совместимого журнала, версия записи отличается от версии до команды.
+CommandRepository.Postgres|EventStoreDbContext|Замена|postgres/lib:Client postgres/event:EventLog|libpq и явная транзакция, без EF tracking.
+CommandRepository.Postgres.Extensions|ServiceCollectionExtensions|Замена|postgres/connect:ConnectPolicy|Явная фабрика, не контейнер DI. Retry только для узкого случая Unix socket.
+CommandRepository.Postgres.Repositories|EventStoreRebuildService`1 IEventProjector|Профиль|postgres/rebuild:EventProjector postgres/rebuild:rebuild_full|Проектор получает запись, обе модели и отмену, новая область на запись.
+CommandRepository.Postgres.Repositories|FullEventSourcingRepository`2 IEventStoreRepository`2 IEventStreamRehydrator`2|Профиль|postgres/event:FullEventStore postgres/event:Rehydrator|Чтение с произвольным Rehydrator. Онлайн-запись пока только с Serializer, проверка версии и отказ при неоднозначном токене.
+ReadRepository.Postgres.Configuration|PostgresReadStoreOptions|Профиль|postgres/read:ReadStore|Схема, таблица и одна колонка данных указываются явно.
+ReadRepository.Postgres.Extensions|ServiceCollectionExtensions|Замена|postgres/connect:ConnectPolicy|Явная фабрика без DbContext и пула DI.
+ReadRepository.Postgres|PostgresReadModelStore`2 PostgresReadRepository`2|Профиль|postgres/read:ReadStore seedworks/query:RowQuery|Guid, версия и одно текстовое поле; нет общего маппинга нескольких колонок, неверсионных EF-моделей и произвольного IQueryable.
+CrossCutting.Health|HealthCheckExtensions|Профиль|crosscutting/health:HealthChecks|Синхронные пробы, теги и причина; не ASP.NET middleware.
+CrossCutting.Resilience|ResiliencePolicies|Профиль|crosscutting/resilience:Pipeline|Кооперативная отмена и повторы только для воспроизводимых операций.
+CrossCutting.Resilience|ResilientHttpClientExtensions|Профиль|crosscutting/http:Transport crosscutting/http:Client|Порт и политики, нет штатного HTTP/TLS-адаптера и произвольных заголовков.
+Testing|AggregateCoverage|Замена|testing/coverage:AggregateCoverage|Явные проверки и AST с журналом тестов, не CLR reflection по Assembly.
+Testing|ProjectionCoverage|Профиль|testing/lib:ProjectionCheck|Сравнение версий и восстановленной проекции, синхронный вызов.

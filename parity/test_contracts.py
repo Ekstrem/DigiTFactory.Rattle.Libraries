@@ -137,6 +137,16 @@ class CompilerControls(unittest.TestCase):
         self.assertFalse(correct_failure(name, 1, log.replace('Outcome', 'bool')))
         self.assertTrue(help_link('018').endswith('/01-domain.md#qg-018'))
 
+    def test_check_alias_in_an_assertion_is_not_a_failure(self):
+        name = 'pass_for_assertion_failure'
+        line = location(name)
+        log = (f'error: expected `SpecificationFailure`, found `Check`\n'
+               f' --> parity/compile/src/{name}.rt:{line}:9\n')
+        self.assertTrue(correct_failure(name, 1, log))
+        for bad in (log.replace('Check', 'Outcome'), log.replace('SpecificationFailure', 'Outcome'),
+                    log.replace(name, 'success_for_typed_failure'), log.replace(f':{line}:', ':9:')):
+            self.assertFalse(correct_failure(name, 1, bad))
+
     def test_only_the_other_stage_or_failure_contract_can_explain_the_rejection(self):
         for name, message, wanted in [
                 ('validator_as_assertion', "`CommandOnly` doesn't implement `BusinessOperationAssertion<Scalar>`", 'CommandOnly'),

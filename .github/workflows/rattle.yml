@@ -65,6 +65,8 @@ jobs:
           python3 compat/crosscutting/test_verify.py -v
           python3 compat/analyzers/test_verify.py -v
           python3 compat/original/test_verify.py ../source-dotnet -v
+          python3 compat/results/test_verify.py -v
+          python3 parity/test_surface.py ../source-dotnet -v
       - name: Check the runtime source package separately from analyzer tooling (QG-617)
         working-directory: dtf
         run: |
@@ -190,6 +192,12 @@ jobs:
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: 10.0.x
+      - name: Compare both specification stages and the publishable decision with source SeedWorks
+        working-directory: dtf
+        run: |
+          ../bazel build //compat/results:decisions
+          dotnet build -c Release compat/results/dotnet/Reference.csproj -p:DtfSource="$GITHUB_WORKSPACE/source-dotnet" -p:WarningsAsErrors=NU1603
+          python3 compat/results/verify.py
       - name: Run 33 original Employee, Testing, VO and transport xUnit cases with full TRX verification
         working-directory: dtf
         run: python3 compat/original/verify.py ../source-dotnet
@@ -219,6 +227,9 @@ jobs:
         run: |
           echo '::warning::CrossCutting uses direct Fact invocation. Standard VSTest timeout callback failed at line 53 (runs 51669493082 and 51670114739).'
           python3 compat/crosscutting/verify.py ../source-dotnet
+      - name: Check reviewed public types against all six compiled source assemblies
+        working-directory: dtf
+        run: python3 parity/surface.py ../source-dotnet --assemblies
       - name: Verify 105 original Roslyn cases and read all 59 descriptors from their assemblies
         working-directory: dtf
         run: python3 compat/analyzers/verify.py ../source-dotnet

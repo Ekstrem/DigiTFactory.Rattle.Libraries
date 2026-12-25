@@ -252,7 +252,7 @@ def report(cases, gates, diagnostics):
     require(len(expected_shape) == len(ORIGINS) == 20 and all(mapped.get(k) == v for k, v in expected_shape.items()),
             'Missing or substituted CodeShape analyzer case')
     require(set(partial) <= set(gates), 'Unknown QG')
-    require(not set(partial) & {'001', '107', '307', '308', '502', '604', '617', '618', '701'}, 'Cannot replace CI gates with case links')
+    require(not set(partial) & {'001', '018', '021', '107', '307', '308', '502', '604', '617', '618', '701'}, 'Cannot replace CI gates with case links')
     workflow = (ROOT / '.github/workflows/rattle.yml').read_text(encoding='utf-8')
     import bearer
     jwt = (ROOT / 'bearer/src/live.rt').read_text(encoding='utf-8')
@@ -538,9 +538,6 @@ def report(cases, gates, diagnostics):
         '201': ['seedworks::command_request_consumes_input_once_and_preserves_a_failed_write',
                 'seedworks::query_request_distinguishes_no_row_from_read_failure'],
         '016': ['compile::typed_rules', 'joint::assertion_as_validator', 'joint::validator_as_assertion'],
-        '018': ['compile::typed_rules', 'joint::success_for_typed_failure',
-                'seedworks::typed_command_block_collects_other_command_errors_and_skips_assertions',
-                'seedworks::typed_state_failure_runs_all_assertions_and_suppresses_warnings'],
         '017': ['seedworks::typed_only_and_explicit_skips_agree_with_function_predicates',
                 'joint::state_before_command', 'joint::finish_before_state',
                 'seedworks::mixed_typed_and_function_rules_preserve_registration_order'],
@@ -552,6 +549,17 @@ def report(cases, gates, diagnostics):
     require('parity/test_descriptors.py ../source-dotnet' in workflow and 'compat/analyzers/verify.py ../source-dotnet' in workflow
             and 'def test_every_analyzer_diagnostic_contains_canonical_qg_help_link(' in
             (HERE / 'test_descriptors.py').read_text(encoding='utf-8'), 'Missing diagnostic help checks')
+    for command in ('../bazel build //compat/results:decisions',
+                    'dotnet build -c Release compat/results/dotnet/Reference.csproj -p:DtfSource="$GITHUB_WORKSPACE/source-dotnet" -p:WarningsAsErrors=NU1603',
+                    'python3 compat/results/verify.py', 'python3 compat/results/test_verify.py -v',
+                    'python3 parity/test_surface.py ../source-dotnet -v',
+                    'run: python3 parity/surface.py ../source-dotnet --assemblies'):
+        require([line.strip() for line in workflow.splitlines()].count(command) == 1, f'Missing CI command: {command}')
+    for source in ('src/main.rt', 'dotnet/Program.cs', 'dotnet/Reference.csproj', 'verify.py', 'test_verify.py'):
+        require((ROOT / 'compat/results' / source).is_file(), f'Missing decision control: {source}')
+    require({k: kind for k, (numbers, kind, _) in probes.items() if '018' in numbers} == {
+        'typed_rules': 'допуск', 'warning_validator': 'допуск', 'success_for_rejection': 'отказ',
+        'success_for_typed_failure': 'отказ', 'pass_for_assertion_failure': 'отказ'}, 'Wrong QG-018 controls')
 
     def link(name, gate=None):
         if name.startswith(('compile::', 'analyze::', 'joint::')):
@@ -583,6 +591,8 @@ def report(cases, gates, diagnostics):
         'а не тождество API. Несколько проверок могут находиться в одном тесте. '
         'У InMemory есть синхронный API и отдельный путь с фоновыми записью и проекцией; Completion::wait блокирует поток, receive().await — нет. '
         'Ошибки выражены через Result/Option вместо исключений. Проверки .NET-эталонов не засчитаны.', '',
+        '[Реестр публичных типов](surface.md) ведётся отдельно: запись о типе не означает перенос всех его методов. '
+        'Проверка по метаданным шести собранных библиотек не зависит от того, вызывают ли их тесты.', '',
         'CI требует **146 исходных случаев через VSTest**: [105 Roslyn](../compat/analyzers/verify.py), '
         '[5 PostgreSQL и 3 InMemory](../compat/postgres/verify.py), [15 Employee, 4 Testing, 8 VO и 6 EventBus.Serialization]'
         '(../compat/original/verify.py). Сверяются полные имена с аргументами в представлении xUnit, уникальные исполнения '
@@ -783,6 +793,36 @@ def report(cases, gates, diagnostics):
                     expected.add('вне области')
                 require(kinds == expected, f'Need analyzer controls {expected}: QG-{number}')
             status = 'Частично: ' + note + '. ' + ', '.join(link(name, number) for name in names)
+        elif number in ('018', '021'):
+            if number == '018':
+                note = ('у типизированного отказа только Exception или WithWarnings в обеих ролях. '
+                        'Pass функционального правила означает выполнение условия. Проверяются порядок, пропуск state, '
+                        'приоритет блокировок и все причины. Не доказывается истинность предиката')
+                controls = [link('compile::typed_rules', number), link('joint::success_for_typed_failure', number),
+                            link('compile::warning_validator', number), link('compile::success_for_rejection', number),
+                            link('compile::pass_for_assertion_failure', number)]
+                tests = ['seedworks::typed_command_block_collects_other_command_errors_and_skips_assertions',
+                         'seedworks::typed_state_failure_runs_all_assertions_and_suppresses_warnings',
+                         'seedworks::command_warning_when_state_valid_should_be_publishable',
+                         'seedworks::state_errors_dominate_warnings_without_short_circuit',
+                         'seedworks::typed_only_and_explicit_skips_agree_with_function_predicates',
+                         'seedworks::mixed_typed_and_function_rules_preserve_registration_order']
+            else:
+                note = ('одно логическое событие у Success и WithWarnings, ноль у Exception. В Rattle оба доступа '
+                        'заимствуют одно сохранённое событие, в .NET getter создаёт объект заново. '
+                        'Не гарантия однократной внешней доставки или запрет повторного вызова')
+                controls = [link('compile::' + key, '112') for key in ('checked_publish', 'rejected_publish', 'manual_event')]
+                tests = ['seedworks::empty_delta_does_not_determine_event_cardinality',
+                         'seedworks::warnings_preserve_order_and_publish_first_reason',
+                         'seedworks::all_validators_run_once_and_block_state',
+                         'dispatch_clients::dispatch_saves_success_and_warning_once_and_skips_refusal',
+                         'eventbus::provider_observes_new_stream_in_order_before_one_write',
+                         'eventbus::provider_preserves_loaded_snapshot_and_warning_event',
+                         'eventbus::provider_observes_rejection_without_writing_or_projecting']
+            status = ('Проверяется в Rattle: ' + note + '. [Решение](../seedworks/src/operation.rt), '
+                      '81 комбинация двух валидаторов и двух проверок состояния: [.NET](../compat/results/dotnet/Program.cs), '
+                      '[три пути Rattle](../compat/results/src/main.rt), [таблица](../compat/results/verify.py), '
+                      '[подмены](../compat/results/test_verify.py). ' + ', '.join(controls + [link(k) for k in tests]))
         elif number in ('307', '308'):
             if number == '307':
                 note = 'Full ES → одна версия MV на ID, подключение проектора, пошаговое применение = чистый Rebuild, повтор и отказ'
@@ -890,6 +930,8 @@ if __name__ == '__main__':
     args = parser.parse_args()
     output = HERE / 'README.md'
     content = report(*inventory(args.source))
+    import surface
+    surface.check(args.source, write=args.write)
     if args.write:
         output.write_bytes(content.encode('utf-8'))
     require(output.read_text(encoding='utf-8') == content, 'Stale parity matrix; review and run --write')

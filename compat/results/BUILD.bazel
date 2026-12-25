@@ -1,0 +1,7 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "decisions",
+    deps = ["@rattle//library/std", "//seedworks:dtf_seedworks"],
+    proved = False,
+)
