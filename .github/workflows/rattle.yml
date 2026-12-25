@@ -64,6 +64,7 @@ jobs:
           python3 parity/test_package.py -v
           python3 compat/crosscutting/test_verify.py -v
           python3 compat/analyzers/test_verify.py -v
+          python3 compat/original/test_verify.py ../source-dotnet -v
       - name: Check the runtime source package separately from analyzer tooling (QG-617)
         working-directory: dtf
         run: |
@@ -188,6 +189,9 @@ jobs:
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: 10.0.x
+      - name: Run 33 original Employee, Testing, VO and transport xUnit cases with full TRX verification
+        working-directory: dtf
+        run: python3 compat/original/verify.py ../source-dotnet
       - name: Build original PostgreSQL test suites and EF peer against the pinned source
         working-directory: dtf
         run: |

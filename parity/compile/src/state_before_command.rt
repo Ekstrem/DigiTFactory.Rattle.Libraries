@@ -1,0 +1,9 @@
+#![dialect(Rust)]
+use dtf_seedworks::{AggregateOperation, AggregateResult, Check, Model};
+use dtf_serialization::Scalar;
+
+fn valid(_: &Model<Scalar>, _: &Model<Scalar>) -> Check { Check::Pass }
+
+pub fn state_before_command(old: &Model<Scalar>, next: &Model<Scalar>) -> AggregateResult<Scalar> {
+    AggregateOperation::commit(old, next).validate_state(&valid).finish() // reject
+}

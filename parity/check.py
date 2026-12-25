@@ -130,6 +130,40 @@ def archived_inventory(archive):
     return cases, gates, diagnostics
 
 
+def distinct_cases(cases, mapped):
+    require(set(mapped) == set(cases), f'Missing or unknown scenarios: {set(mapped) ^ set(cases)}')
+    require(all(isinstance(name, str) and name for name in mapped.values()), 'Invalid scenario evidence')
+    # A joint and a compile label for one function still point at the same client.
+    counts = Counter(name.replace('joint::', 'compile::') for name in mapped.values())
+    repeated = [name for name, count in counts.items() if count > 1]
+    require(not repeated, f'Shared scenario evidence: {repeated}')
+    # A transposition preserves every count. Pin the choices where the distinction is
+    # a single stage, a theory argument, or dispatch through the legacy scope.
+    for key, (project, origin) in cases.items():
+        if project == 'Hive.Employee.Tests' and 'AggregateOperationTests.cs#' in origin:
+            expected = {
+                '19': 'typed_command_warning_with_valid_state_is_publishable',
+                '33': 'typed_command_block_collects_other_command_errors_and_skips_assertions',
+                '50': 'typed_state_failure_runs_all_assertions_and_suppresses_warnings',
+                '63': 'typed_without_command_validation_runs_state_assertion_once',
+                '75': 'typed_without_state_assertions_runs_command_validator_once',
+                '86': 'typed_without_validation_returns_publishable_success',
+                '108': 'typed_success_evaluates_validator_then_assertion_once',
+                '148': 'typed_rejected_validator_input_stays_out_of_changes_and_event',
+            }.get(origin.split('#L')[1])
+            if expected:
+                require(mapped[key] == 'seedworks::' + expected, f'Wrong aggregate check: {key}')
+        if key == 'Test1':
+            require(mapped[key] == 'testing::employee_scope_resolves_create_and_change_second_name', 'Wrong legacy scope')
+        if 'EventStoreRegistrationTests.cs#' in origin:
+            provider = {'15': 'default', '16': 'consumer'}[origin.split('#L')[1]]
+            require(mapped[key] == f'postgres::{provider}_migration_provider', f'Wrong provider: {key}')
+        if project == 'ValueObjectSerialization.Tests' and '[' in key:
+            fmt = {'JsonEnvelope': 'json', 'Protobuf': 'protobuf', 'MessagePack': 'messagepack'}[key.split('[')[1][:-1]]
+            case = 'multiple_vos_should_preserve_types' if 'MultipleVos' in key else 'empty_should_preserve_empty'
+            require(mapped[key] == f'serialization::{fmt}_when_{case}', f'Wrong format or payload: {key}')
+
+
 def report(cases, gates, diagnostics):
     evidence = json.loads((HERE / 'evidence.json').read_text(encoding='utf-8'))
     mapped, partial = evidence['tests'], evidence['partial_gates']
@@ -137,6 +171,7 @@ def report(cases, gates, diagnostics):
     require(cases.get(descriptors.CASE) == descriptors.ORIGIN and
             mapped.get(descriptors.CASE) == descriptors.PROBE and list(mapped.values()).count(descriptors.PROBE) == 1,
             'Missing or substituted diagnostic help case')
+    distinct_cases(cases, mapped)
     native = native_tests()
     postgres = live_tests()
     probes = compiler_probes()
@@ -172,6 +207,10 @@ def report(cases, gates, diagnostics):
         require(probe in probes and probes[probe][1] == 'отказ' and probes[probe][0][0] in gates_for_client,
                 f'Missing independent compiler refusal: {probe}')
         joint[probe] = (gates_for_client, *probes[probe][1:])
+    for probe in decisions.TERMINALS:
+        require(probe in probes and probes[probe][1] == 'допуск' and '023' in probes[probe][0],
+                f'Missing accepted result client: {probe}')
+        joint[probe] = (('023',), *probes[probe][1:])
     mechanisms = {'compile': probes, 'analyze': clients, 'joint': joint}
     for key, (_, origin) in cases.items():
         source, line = origin.rsplit('#L', 1)
@@ -205,13 +244,13 @@ def report(cases, gates, diagnostics):
             testing_gates[key] = expected[0]
     require(len(identity_gates) == len(identity.ORIGINS) == 12, 'Identity probe count')
     require(len(testing_gates) == len(suites.ORIGINS) == 12, 'Testing probe count')
-    require(len(decision_gates) == sum(map(len, decisions.ORIGINS.values())) == 26, 'Decision probe count')
+    require(len(decision_gates) == sum(map(len, decisions.ORIGINS.values())) == 36, 'Decision probe count')
+    require({'joint::' + key for key in decisions.TERMINALS} <= set(mapped.values()), 'Missing result controls')
     require(len(typed_origins) == sum(map(len, validators.ORIGINS.values())) == 7, 'Typed specification probe count')
     expected_shape = {key: 'analyze::' + ORIGINS[int(origin.split('#L')[1])] for key, (_, origin) in cases.items()
                       if '/CodeShapeAnalyzerTests.cs#L' in origin}
     require(len(expected_shape) == len(ORIGINS) == 20 and all(mapped.get(k) == v for k, v in expected_shape.items()),
             'Missing or substituted CodeShape analyzer case')
-    require(set(mapped) == set(cases), f'Missing or unknown scenarios: {set(mapped) ^ set(cases)}')
     require(set(partial) <= set(gates), 'Unknown QG')
     require(not set(partial) & {'001', '107', '502', '604', '617', '618', '701'}, 'Cannot replace CI gates with case links')
     workflow = (ROOT / '.github/workflows/rattle.yml').read_text(encoding='utf-8')
@@ -279,11 +318,21 @@ def report(cases, gates, diagnostics):
         require((ROOT / f'analyzers/{analyzer}.py').is_file() and all(f'def test_{case}(' in tests for case in controls),
                 f'Missing {analyzer} analyzer controls')
     verify_pg = (ROOT / 'compat/postgres/verify.py').read_text(encoding='utf-8')
-    originals = [k for k in mapped if k.startswith('PublishAsync_')]
+    originals = [k for k, (p, _) in cases.items() if p == 'EventBus.InMemory.Tests']
     require((ROOT / 'postgres/src/liveprogram.rt').is_file() and (ROOT / 'compat/postgres/Composition.cs').is_file()
-            and len(originals) == 3 and all(name in verify_pg for name in ['EF composition OK', 'EventBus.InMemory.Tests', *originals])
+            and len(originals) == 3 and all(mapped[k].startswith('eventbus::') for k in originals)
+            and all(name in verify_pg for name in ['EF composition OK', 'EventBus.InMemory.Tests',
+                                                   "check_trx(work / 'bus.trx', suites[suite])", 'database_groups(suites)'])
             and 'await Composition.Check(' in (ROOT / 'compat/postgres/Program.cs').read_text(encoding='utf-8'),
             'Missing source DI or InMemory check')
+    commands = {line.strip().removeprefix('run: ') for line in workflow.splitlines()}
+    require({'python3 compat/original/test_verify.py ../source-dotnet -v',
+             'python3 compat/original/verify.py ../source-dotnet',
+             'python3 compat/crosscutting/verify.py ../source-dotnet',
+             'python3 compat/analyzers/verify.py ../source-dotnet',
+             'timeout 360s bash postgres/live.sh bazel-bin/postgres/live ../source-dotnet'} <= commands
+            and 'compat/postgres/verify.py' in (ROOT / 'postgres/live.sh').read_text(encoding='utf-8'),
+            'Missing original xUnit execution or TRX controls')
     once = {key for key, path in postgres.items() if '/live_once.rt#' in path}
     retained = {k for k in native if k.startswith('testing::soft_delete_')}
     retention_pg = {k for k, path in postgres.items() if '/live_soft_delete.rt#' in path}
@@ -449,7 +498,9 @@ def report(cases, gates, diagnostics):
                 'seedworks::typed_command_block_collects_other_command_errors_and_skips_assertions',
                 'seedworks::typed_state_failure_runs_all_assertions_and_suppresses_warnings'],
         '017': ['seedworks::typed_only_and_explicit_skips_agree_with_function_predicates',
+                'joint::state_before_command', 'joint::finish_before_state',
                 'seedworks::mixed_typed_and_function_rules_preserve_registration_order'],
+        '023': ['joint::' + name for name in decisions.TERMINALS],
         '024': ['seedworks::typed_command_input_does_not_enter_the_candidate_or_event'],
         '702': ['journal_domain_tests::record_rejects_advance_validator_when_version_does_not_increase'],
     }.items():
@@ -483,11 +534,16 @@ def report(cases, gates, diagnostics):
         f'Срез [DigiTFactory.Libraries]({UPSTREAM}/Docs/qg/README.md) `{REV[:7]}`. '
         'Счёт по исходникам, не отчёт о запуске .NET. 103 Fact и 14 Theory '
         '(43 InlineData и 2 × 3 Formats). Для InlineData указан номер исходной строки.', '',
-        f'**{len(mapped)} из {len(cases)} сценариев имеют связь с Rattle.** '
+        f'**{len(mapped)} из {len(cases)} сценариев имеют отдельные связи с Rattle.** '
         f'Нативных тестов с клиентами: {len(native)}. Связь фиксирует проверяемое поведение, '
         'а не тождество API. Несколько проверок могут находиться в одном тесте. '
         'У InMemory есть синхронный API и отдельный путь с фоновыми записью и проекцией; Completion::wait блокирует поток, receive().await — нет. '
         'Ошибки выражены через Result/Option вместо исключений. Проверки .NET-эталонов не засчитаны.', '',
+        'CI требует **146 исходных случаев через VSTest**: [105 Roslyn](../compat/analyzers/verify.py), '
+        '[5 PostgreSQL и 3 InMemory](../compat/postgres/verify.py), [15 Employee, 4 Testing, 8 VO и 6 EventBus.Serialization]'
+        '(../compat/original/verify.py). Сверяются полные имена с аргументами в представлении xUnit, уникальные исполнения '
+        'и счётчики TRX. Ещё шесть CrossCutting вызываются напрямую дважды; это не 152 успешных результата VSTest. '
+        '[Проверки подмен](../compat/original/test_verify.py) не заменяют запуск этих проектов.', '',
         'Устаревшие сценарии Hive.Employee сопоставлены с [миграционным стендом](../testing/src/migration.rt), '
         'не с публичными конструкторами результатов. Стенд запрещает подмену исхода и воспроизводит проверку '
         'неизменённой модели. Test1 проверяет выбор операции по имени, а не сохранение сотрудника.', '',
@@ -605,8 +661,10 @@ def report(cases, gates, diagnostics):
         'У плоского commit проверяется число аргументов, у типизированной цепочки — доступность метода на конкретной стадии.', '',
         f'[Статический анализ](../analyzers/README.md): число примеров — {len(clients)}. Все обязаны компилироваться Rattle. '
         'Допуск, отказ или предупреждение здесь проверяет анализатор по точным диагностикам и матрицам стадий. Отдельно у '
-        f'{len(joint)} отрицательных клиентов компилятора требуются [диагностики до сборки](../analyzers/test_construction.py), '
-        'в том числе повтор правила перед WithoutValidation и различие между агрегатом и декоратором.', '',
+        f'{len(decisions.JOINT)} отрицательных клиентов компилятора требуются [диагностики до сборки](../analyzers/test_construction.py), '
+        'в том числе точная причина отсутствующей стадии. Для QG-017 четыре цепочки с функциями проверяют порядок стадий; '
+        'для QG-023 ещё четыре компилируемых цепочки с явными ролями или пропуском проверяют создание результата. '
+        'Подмена каждого терминала возвратом готового результата в помощнике должна вызвать только QG-023.', '',
         '[Каталог диагностик](../analyzers/catalog.py): проверяются каноническая ссылка и её наличие в тексте '
         'для 57 исходных диагностик семи сборок, дополнительно для Api и Master. CI [читает дескрипторы из DLL]'
         '(../compat/analyzers/Program.cs) и [сравнивает](descriptors.py) также класс, ID, сборку и уровень. '

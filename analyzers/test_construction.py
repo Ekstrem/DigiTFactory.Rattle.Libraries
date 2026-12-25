@@ -5,7 +5,7 @@ import json
 import unittest
 from contextlib import redirect_stdout, redirect_stderr
 
-from parity.decisions import CLIENT, JOINT, NEGATIVE, inventory
+from parity.decisions import CLIENT, JOINT, NEGATIVE, TERMINALS, inventory
 from .__main__ import main
 from .domain import analyze
 
@@ -53,6 +53,26 @@ class Clients(unittest.TestCase):
             ('chained_duplicate', ['command', 'command'], [], ['WithoutStateAssertions'])])
         self.assertNotIn('Notifier::handle', [r['operation'] for r in report['operations']])
 
+    def test_typed_result_creation_accepts_only_genuine_terminals(self):
+        text = (NEGATIVE / 'accepted.rt').read_text(encoding='utf-8')
+        report = analyze(text.encode())
+        self.assertEqual((report['gaps'], report['diagnostics']), ([], []))
+        validator, assertion = ['crate::NewerValidator'], ['crate::NamedAssertion']
+        self.assertEqual([(r['operation'], r['command'], r['state'], r['skipped'])
+                          for r in report['operations'] if r['operation'] in TERMINALS], [
+            ('typed_rules', validator, assertion, []),
+            ('result_state', [], assertion, ['WithoutCommandValidation']),
+            ('result_command', validator, [], ['WithoutStateAssertions']),
+            ('result_skip', [], [], ['WithoutCommandValidation', 'WithoutStateAssertions', 'WithoutValidation'])])
+        # A helper forwarding a ready result must trigger QG023 even outside aggregate scope.
+        for name in TERMINALS:
+            start = text.index('pub fn ' + name + '(')
+            end = text.index('\n}', start) + 2
+            other = f'pub fn {name}(ready: AggregateResult<Scalar>) -> AggregateResult<Scalar> {{ ready }}'
+            bad = analyze((text[:start] + other + text[end:]).encode())
+            self.assertFalse(bad['gaps'])
+            self.assertEqual([(d['id'], d['operation']) for d in bad['diagnostics']], [('QG023', name)])
+
     def test_services_clients_exact_locations_and_durable_bypass(self):
         report = cli(CLIENT, 'services')
         self.assertEqual(hits(report), [
@@ -71,6 +91,12 @@ class Clients(unittest.TestCase):
                 report = cli(path, 'domain')
                 self.assertEqual([(d['id'], d['line']) for d in report['diagnostics']],
                                  [('QG' + gate, marked) for gate in gates])
+                reasons = {'state_before_command': 'missing command stage before validate_state',
+                           'no_command_before_skip': 'missing command stage before without_state_assertions',
+                           'finish_before_state': 'missing state stage before finish',
+                           'discard_command': 'WithoutValidation cannot discard registered stages'}
+                if name in reasons:
+                    self.assertEqual(report['diagnostics'][0]['message'], reasons[name])
                 if name == 'duplicate_and_discard':
                     self.assertIn('CommandSpecs = [deny, deny]', report['diagnostics'][1]['message'])
                     self.assertIn('Skipped = [WithoutValidation]', report['diagnostics'][1]['message'])

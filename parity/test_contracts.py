@@ -119,6 +119,16 @@ class CompilerControls(unittest.TestCase):
         for bad in (log.replace('without_validation', 'finish'), log.replace('CommandChecks', 'StateChecks')):
             self.assertFalse(correct_failure('discard_command', 1, bad))
 
+    def test_missing_stage_is_not_an_arity_error_or_a_different_terminal(self):
+        for name, owner, method in [('state_before_command', 'AggregateOperation', 'validate_state'),
+                                    ('finish_before_state', 'StateStart', 'finish')]:
+            at = f' --> parity/compile/src/{name}.rt:{location(name)}:12\n'
+            log = f'error: no method `{method}` for `{owner}<Scalar>`\n' + at
+            self.assertTrue(correct_failure(name, 1, log))
+            for bad in (log.replace(method + '`', 'other`'), log.replace(owner, 'StateChecks'),
+                        'error: expected 4 arguments, found 3\n' + at, log.replace(at, at.replace('.rt:', '2.rt:'))):
+                self.assertFalse(correct_failure(name, 1, bad))
+
     def test_qg018_requires_specific_type_mismatch_and_help_section(self):
         name = 'success_for_rejection'
         log = (f'error: expected `Check`, found `Outcome`\n'

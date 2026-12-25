@@ -45,17 +45,23 @@ JOINT = {
     'validator_as_assertion': ('016',), 'assertion_as_validator': ('016',),
     'success_for_typed_failure': ('018',),
     'no_command_before_skip': ('017',), 'discard_command': ('017',),
+    'state_before_command': ('017',), 'finish_before_state': ('017',),
     'discard_state': ('017',), 'duplicate_and_discard': ('017', '025'),
     'legacy_success': ('017', '023'), 'legacy_exception': ('017', '023'),
     'legacy_warning': ('017', '023'), 'custom_result': ('023',),
     'notifier_constructor': ('023',), 'aggregate_constructor': ('017', '023'),
 }
 
+TERMINALS = ('typed_rules', 'result_state', 'result_command', 'result_skip')
+
 # Original class -> source line -> exact client. No aggregate mapping by count.
 ORIGINS = {
     AGGREGATE: {
+        48: 'analyze::staged_both', 49: 'analyze::staged_state', 50: 'analyze::staged_command', 51: 'analyze::staged_skip',
+        62: 'joint::state_before_command', 64: 'joint::finish_before_state',
         63: 'joint::no_command_before_skip', 65: 'joint::discard_command',
         100: 'analyze::hidden_terminal', 126: 'analyze::missing_commit', 147: 'analyze::same_named_builder',
+        179: 'joint::typed_rules', 180: 'joint::result_state', 181: 'joint::result_command', 182: 'joint::result_skip',
         193: 'joint::legacy_success', 194: 'joint::legacy_exception', 195: 'joint::legacy_warning',
         214: 'joint::custom_result', 230: 'analyze::from_existing', 300: 'joint::duplicate_and_discard',
     },

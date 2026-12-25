@@ -39,6 +39,8 @@ REJECT = {
     'success_for_rejection': ('018', r'expected `Check`, found `Outcome`'),
     'success_for_typed_failure': ('018', r'^expected `SpecificationFailure`, found `Outcome`$'),
     'no_command_before_skip': ('017', unavailable('AggregateOperation', 'without_state_assertions')),
+    'state_before_command': ('017', unavailable('AggregateOperation', 'validate_state')),
+    'finish_before_state': ('017', unavailable('StateStart', 'finish')),
     'discard_command': ('017', unavailable('CommandChecks', 'without_validation')),
     'duplicate_and_discard': ('017', unavailable('CommandChecks', 'without_validation')),
     'discard_state': ('017', unavailable('StateChecks', 'without_state_assertions')),
@@ -69,7 +71,8 @@ REJECT = {
 }
 ACCEPT = {
     'replace_amount': ('011',),
-    'typed_rules': ('016', '018'),
+    'typed_rules': ('016', '018', '023'),
+    'result_state': ('023',), 'result_command': ('023',), 'result_skip': ('023',),
     'both_stages': ('017', '023'), 'state_only': ('017', '023'),
     'command_only': ('017', '023'), 'explicit_skip': ('017', '023'),
     'captured_input': ('017',), 'other_constructor': ('023',),

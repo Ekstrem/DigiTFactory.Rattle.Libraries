@@ -684,3 +684,126 @@ fn typed_command_input_does_not_enter_the_candidate_or_event() {
         }
     }
 }
+
+#[test]
+fn typed_without_command_validation_runs_state_assertion_once() {
+    let (old, next) = pair();
+    let log = Cell::new(0);
+    let state = Probe { log: &log, index: 1, expected: Outcome::Success };
+    let pending = crate::AggregateOperation::commit(&old, &next)
+        .without_command_validation().assertion(&state);
+    assert_eq!(log.get(), 0);
+    let result = pending.finish();
+    assert_eq!(result.outcome(), Outcome::Success);
+    assert!(result.reasons().is_empty());
+    assert_eq!(result.event().unwrap().changes(), next.values());
+    assert_eq!(log.get(), 1);
+}
+
+#[test]
+fn typed_without_state_assertions_runs_command_validator_once() {
+    let (old, next) = pair();
+    let log = Cell::new(0);
+    let validator = Probe { log: &log, index: 1, expected: Outcome::Success };
+    let pending = crate::AggregateOperation::commit(&old, &next).validator(&validator);
+    assert_eq!(log.get(), 0);
+    let result = pending.without_state_assertions();
+    assert_eq!(result.outcome(), Outcome::Success);
+    assert!(result.reasons().is_empty());
+    assert_eq!(result.event().unwrap().changes(), next.values());
+    assert_eq!(log.get(), 1);
+}
+
+#[test]
+fn typed_without_validation_returns_publishable_success() {
+    let old = three_fields();
+    let next = three_fields().candidate(command(50));
+    let result = crate::AggregateOperation::commit(&old, &next).without_validation();
+    assert_eq!(result.outcome(), Outcome::Success);
+    assert!(result.reasons().is_empty());
+    match result.decision() {
+        crate::DecisionRef::Success(event) => {
+            assert_eq!(result.event(), Some(event));
+            assert!(event.changes().is_empty());
+            assert_eq!(event.recorded_key(), next.key());
+        }
+        _ => panic!("explicit skip must publish even an empty delta"),
+    }
+}
+
+#[test]
+fn typed_success_evaluates_validator_then_assertion_once() {
+    let (old, next) = pair();
+    let log = Cell::new(0);
+    let validator = Probe { log: &log, index: 1, expected: Outcome::Success };
+    let state = Probe { log: &log, index: 2, expected: Outcome::Success };
+    let pending = crate::AggregateOperation::commit(&old, &next).validator(&validator).assertion(&state);
+    assert_eq!(log.get(), 0);
+    let result = pending.finish();
+    assert_eq!(result.outcome(), Outcome::Success);
+    assert_eq!(result.event().unwrap().changes(), next.values());
+    assert_eq!(log.get(), 12);
+}
+
+struct CurrentValueValidator {
+    expected: Field,
+    mismatch: crate::SpecificationFailure,
+}
+
+impl crate::BusinessOperationSpecification<Field> for CurrentValueValidator {
+    fn is_satisfied_by(&self, before: &Model<Field>, _: &Model<Field>) -> bool {
+        match before.values().get(&"n".to_string()) {
+            Some(Some(value)) => value == &self.expected,
+            _ => false,
+        }
+    }
+
+    fn failure(&self) -> crate::SpecificationFailure { self.mismatch.clone() }
+}
+impl crate::BusinessOperationValidator<Field> for CurrentValueValidator {}
+
+#[test]
+fn typed_command_warning_with_valid_state_is_publishable() {
+    let (old, next) = pair();
+    let old = old.with("n", Some(Field::Number(7)));
+    let validator = CurrentValueValidator {
+        expected: Field::Number(99),
+        mismatch: crate::SpecificationFailure::WithWarnings("command warning".to_string()),
+    };
+    let log = Cell::new(0);
+    let state = Probe { log: &log, index: 1, expected: Outcome::Success };
+    let result = crate::AggregateOperation::commit(&old, &next)
+        .validator(&validator).assertion(&state).finish();
+    assert_eq!(log.get(), 1);
+    assert_eq!(result.outcome(), Outcome::WithWarnings);
+    assert_eq!(result.reasons(), &["command warning".to_string()]);
+    match result.decision() {
+        crate::DecisionRef::WithWarnings(event) => {
+            assert_eq!(result.event(), Some(event));
+            assert_eq!(event.reason(), "command warning");
+            assert_eq!(event.changes(), next.values());
+        }
+        _ => panic!("a valid state must preserve the publishable command warning"),
+    }
+}
+
+#[test]
+fn typed_rejected_validator_input_stays_out_of_changes_and_event() {
+    let (old, next) = pair();
+    let old = old.with("n", Some(Field::Number(7)));
+    let validator = CurrentValueValidator {
+        expected: Field::Number(99),
+        mismatch: crate::SpecificationFailure::Exception("current value mismatch".to_string()),
+    };
+    let result = crate::AggregateOperation::commit(&old, &next).validator(&validator).without_state_assertions();
+    assert_eq!(result.outcome(), Outcome::Exception);
+    assert_eq!(result.reasons(), &["current value mismatch".to_string()]);
+    assert_eq!(result.candidate(), &next);
+    assert_eq!(result.changes(), next.values());
+    assert!(result.event().is_none());
+
+    let matching = CurrentValueValidator { expected: Field::Number(7), ..validator };
+    let accepted = crate::AggregateOperation::commit(&old, &next).validator(&matching).without_state_assertions();
+    assert_eq!(accepted.outcome(), Outcome::Success);
+    assert_eq!(accepted.event().unwrap().changes(), next.values());
+}

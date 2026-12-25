@@ -62,12 +62,15 @@ def arguments(text, line, method):
     raw = re.fullmatch(r'\s*\[InlineData\((.*)\)\]', text.splitlines()[line - 1])
     signature = re.findall(r'public (?:async )?(?:void|Task) ' + re.escape(method) + r'\(([^)]*)\)', text)
     if not raw or len(signature) != 1:
-        raise ValueError(f'Unknown analyzer theory: {method}:{line}')
+        raise ValueError(f'Unknown theory: {method}:{line}')
     values = json.loads('[' + raw[1] + ']')
     names = [p.strip().split() for p in signature[0].split(',')]
     result = []
     for (kind, name), value in zip(names, values, strict=True):
-        if type(value) is not {'bool': bool, 'string': str}.get(kind):
+        if kind == 'string?' and value is None:
+            result.append(f'{name}: null')
+            continue
+        if type(value) is not {'bool': bool, 'string': str, 'string?': str}.get(kind):
             raise ValueError(f'Unexpected argument type for {method}.{name}')
         result.append(f'{name}: {display(value)}')
     return '(' + ', '.join(result) + ')'

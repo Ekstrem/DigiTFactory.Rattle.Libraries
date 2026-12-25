@@ -148,3 +148,16 @@ pub fn typed_projection(wrong_context: fn() -> Error) {
     let id = bus.subscribe_projection(&Counts, &mut handler, wrong_context);
     assert!(bus.unsubscribe(id));
 }
+
+// QG-023: the three legitimate alternatives to typed_rules above.
+pub fn result_state(old: &Model<Scalar>, next: &Model<Scalar>) -> AggregateResult<Scalar> {
+    AggregateOperation::commit(old, next).without_command_validation().assertion(&NamedAssertion).finish()
+}
+
+pub fn result_command(old: &Model<Scalar>, next: &Model<Scalar>) -> AggregateResult<Scalar> {
+    AggregateOperation::commit(old, next).validator(&NewerValidator).without_state_assertions()
+}
+
+pub fn result_skip(old: &Model<Scalar>, next: &Model<Scalar>) -> AggregateResult<Scalar> {
+    AggregateOperation::commit(old, next).without_validation()
+}

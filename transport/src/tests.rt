@@ -16,6 +16,20 @@ fn change(key: &str, value: Json) -> Result<Envelope, Error> {
     Envelope::deserialize(&json::stringify(&Json::Object(fields)).unwrap())
 }
 
+// Check the actual JSON values before typed decoding can normalize the GUID or
+// hide a matching mistake in the fixture encoder and decoder. Object order is immaterial.
+fn assert_full_payload(wire: &str) {
+    let expected = r#"{
+        "StringVo":{"simple":"hello","cyrillic":"Привет, мир!","emoji":"😀🚀🔥"},
+        "Int64Vo":{"small":42,"large":9223372036854775807,"nullable":null},
+        "BoolVo":{"flagTrue":true,"flagFalse":false},
+        "GuidVo":{"id":"a1a1a1a1-b2b2-c3c3-d4d4-e5e5e5e5e5e5","optionalId":null},
+        "CollectionVo":{"items":["one","two","three"],"child":{"name":"inner","depth":7}},
+        "DictionaryVo":{"map":{"key1":"value1","ключ2":"значение2"}}
+    }"#;
+    assert_eq!(json::parse(wire).unwrap(), json::parse(expected).unwrap());
+}
+
 #[test]
 fn kafka_serialization_preserves_all_vo_fields_as_a_json_string() {
     let mut fields = outer(true);
@@ -33,6 +47,7 @@ fn kafka_serialization_preserves_all_vo_fields_as_a_json_string() {
         Some(Json::String(s)) => s, _ => panic!("payload must be a string"),
     };
     assert!(fields.is_empty());
+    assert_full_payload(&wire);
     let mut payload = crate::payload(&wire).unwrap();
     assert_eq!(payload.len(), 6);
     for (name, expected) in values(true) {
@@ -44,6 +59,7 @@ fn kafka_serialization_preserves_all_vo_fields_as_a_json_string() {
 #[test]
 fn postgres_to_envelope_preserves_metadata_and_full_payload() {
     let event = make(true);
+    assert_full_payload(event.changed_value_objects_json());
     assert!(matches_expected(&event, true));
     assert_eq!(event.result(), Outcome::WithWarnings);
     assert_eq!(event.decode_values(decode).unwrap(), values(true));
@@ -56,6 +72,7 @@ fn kafka_round_trip_preserves_envelope_and_typed_values() {
     let wire = generated.serialize().unwrap();
     let decoded = Envelope::deserialize(&wire).unwrap();
     assert!(decoded == generated);
+    assert_full_payload(decoded.changed_value_objects_json());
     assert!(matches_expected(&decoded, true));
 }
 
