@@ -4,7 +4,10 @@ rattle_library(
     name = "field_clients",
     root = "lib.rt",
     srcs = ["lib.rt"],
-    deps = ["@rattle//library/std", "//seedworks:dtf_seedworks", "//serialization:dtf_serialization"],
+    deps = [
+        "@rattle//library/std", "//seedworks:dtf_seedworks", "//serialization:dtf_serialization",
+        "//eventbus:dtf_eventbus",
+    ],
     testonly = True,
     tags = ["manual"],
 )

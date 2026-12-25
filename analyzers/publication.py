@@ -1,6 +1,6 @@
 """QG-112: trace a forced AggregateResult::event() to a known producer in one file."""
 
-from .adapters import BUSES, MEMORY, PRODUCER, PUBLISH, publication_methods
+from .adapters import ASYNC_PUBLISH, BUSES, MEMORY, PRODUCER, PUBLISH, publication_methods
 from .catalog import diagnostic
 from .construction import STAGED, TERMINALS, direct_root, root_kind
 from .syntax import constraints, local
@@ -135,15 +135,17 @@ def _origin(source, node, depth=0):
 
 
 def producer_method(source, call):
-    fun = bare(field(call, 'function'))
+    fun, _ = follow(field(call, 'function'))
     method = text(field(fun, 'field') or field(fun, 'name')).removeprefix('r#')
-    if method not in PUBLISH:
+    if method not in PUBLISH and method not in ASYNC_PUBLISH:
         return None
     args = children(field(call, 'arguments'))
-    if fun.type == 'field_expression' and len(args) == 1 and _origin(source, field(fun, 'value')) in BUSES:
-        return method
-    if fun.type == 'scoped_identifier' and len(args) == 2 and _nominal(source, field(fun, 'path')) in BUSES:
-        return method  # UFCS passes the receiver first.
+    if method in PUBLISH:
+        if fun.type == 'field_expression' and len(args) == 1 and _origin(source, field(fun, 'value')) in BUSES:
+            return method
+        if fun.type == 'scoped_identifier' and len(args) == 2 and _nominal(source, field(fun, 'path')) in BUSES:
+            return method  # UFCS passes the receiver first.
+    # The async methods belong only to the registry, not to EventBusProducer.
     if not hasattr(source, 'field_publications'):
         source.field_publications = publication_methods(source)
     return source.field_publications.get(call)

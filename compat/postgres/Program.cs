@@ -11,6 +11,13 @@ using DigiTFactory.Libraries.SeedWorks.TacticalPatterns;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 
+// Match the in-process bus separately, without creating any database objects.
+if (args is ["bus"])
+{
+    await BusControls.Run();
+    return;
+}
+
 // Test-only reader/writer. No application configuration, credentials or migrations.
 var socket = Environment.GetEnvironmentVariable("DTF_TEST_PG_SOCKET") ?? "";
 if (!Regex.IsMatch(socket, @"\A/tmp/dtf-pg\.[A-Za-z0-9]{8}\z") || args is not ["seed" or "verify" or "composition" or "fold-seed" or "fold-verify"])

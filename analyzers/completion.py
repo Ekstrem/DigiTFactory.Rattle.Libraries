@@ -86,8 +86,8 @@ def _discard(file, node, stage):
             if stage not in ('admission', 'joined'):
                 return None  # Propagating the final error is not losing it.
             stage = 'completion' if stage == 'admission' else 'durable'
-        elif kind == 'await_expression' and stage == 'future':
-            stage = 'reply'
+        elif kind == 'await_expression' and stage in ('future', 'durable_future'):
+            stage = 'reply' if stage == 'future' else 'durable'
         elif kind == 'field_expression' and field(parent, 'value') == node:
             call = parent.parent
             if call.type != 'call_expression' or field(call, 'function') != parent:
@@ -101,6 +101,8 @@ def _discard(file, node, stage):
                 stage = 'joined'
             elif stage in ('admission', 'joined') and method in ('unwrap', 'expect'):
                 stage = 'completion' if stage == 'admission' else 'durable'
+            elif stage == 'durable' and method in ('map', 'inspect'):
+                pass  # Transforming only the success value still leaves the failure unchecked.
             elif stage not in ('admission', 'durable', 'reply') or method not in (
                     'map_err', 'inspect_err', 'ok', 'err', 'is_ok', 'is_err'):
                 return None  # wait and receive are new origins, never report twice.
@@ -141,6 +143,8 @@ def _origin(file, call):
     at = (field(fun, 'field') or field(fun, 'name')) if fun == target else fun
     if method == 'publish_durable' and producer_method(file.source, call):
         return at, 'publish_durable', 'durable'
+    if method in adapters.ASYNC_PUBLISH and producer_method(file.source, call):
+        return at, method, 'durable_future'
     if (method, count) not in {('submit', 2), ('execute', 5), ('execute', 4), ('wait', 0), ('receive', 0), ('save', 1)}:
         return None
     owner = file.receiver_type(receiver) if receiver else file.nominal(field(target, 'path'))
@@ -182,13 +186,15 @@ def diagnostics(source, filename, file=None):
             continue
         at, rule, stage = origin
         # A filename merely containing "Tests" must not switch off the check.
-        if stage != 'durable' and (test_package or any(p in tests for p in parents(call))):
+        if stage not in ('durable', 'durable_future') and (test_package or any(p in tests for p in parents(call))):
             continue
         lost = _discard(file, call, stage)
         if not lost:
             continue
         if lost in ('worker', 'joined'):
             code, advice = 'QG111', 'lost background write result; join the worker and check the returned Result.'
+        elif lost == 'durable_future':
+            code, advice = 'QG111', 'discarded publication future; await it and handle the durable Result.'
         elif lost == 'durable':
             code, advice = 'QG111', 'discarded durable Result; propagate or handle the failure before acknowledging.'
         else:

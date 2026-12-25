@@ -678,3 +678,260 @@ fn projection_scopes_release_before_success_or_failure_and_skip_failed_open() {
         assert_eq!(closed.try_recv(), Err(TryRecvError::Empty));
     }
 }
+
+use crate::registry::{PublishError, Registration, Registry};
+use dtf_seedworks::{AsyncDomainEventHandler, PendingWrite, SharedObserver};
+use std::sync::Mutex;
+
+struct Twin;
+impl BoundedContext for Twin {
+    fn description() -> Context { Field::context() }
+}
+
+type Calls = Arc<Mutex<Vec<i32>>>;
+type Publication = Result<Vec<i32>, PublishError<i32>>;
+
+// Test-only driver for paths whose handlers must finish on the first poll.
+fn immediate(future: impl Future<Output = Publication> + Send) -> Publication {
+    let (wake, _rx) = wake_channel();
+    let waker = Waker::from(wake);
+    match Box::pin(future).as_mut().poll(&mut TaskContext::from_waker(&waker)) {
+        Poll::Ready(value) => value,
+        Poll::Pending => panic!("unexpected suspension"),
+    }
+}
+
+struct Probe(Calls, i32, Result<(), i32>);
+impl DomainEventHandler<Local> for Probe {}
+impl DomainEventHandler<Twin> for Probe {}
+
+impl AsyncDomainEventHandler<Local, Field, i32> for Probe {
+    fn handle_async<'a>(&'a self, event: &'a DomainEvent<Field>) -> PendingWrite<'a, i32> {
+        Box::pin(async move {
+            assert_eq!(event.command().version, 50);
+            self.0.lock().unwrap().push(self.1);
+            self.2
+        })
+    }
+}
+
+impl SharedObserver<Local, Field, i32> for Probe {
+    fn on_next(&self, event: &DomainEvent<Field>) -> Result<(), i32> {
+        assert_eq!(event.command().version, 50);
+        self.0.lock().unwrap().push(-self.1);
+        self.2
+    }
+}
+
+impl SharedObserver<Twin, Field, i32> for Probe {
+    fn on_next(&self, _: &DomainEvent<Field>) -> Result<(), i32> {
+        self.0.lock().unwrap().push(100 + self.1);
+        self.2
+    }
+}
+
+#[test]
+fn registry_isolates_types_even_with_identical_descriptions() {
+    let bus = Registry::new();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let value = event();
+    let a = Registration::observer::<Local>(Probe(calls.clone(), 1, Ok(())));
+    let b = Registration::observer::<Twin>(Probe(calls.clone(), 2, Ok(())));
+    assert!(!bus.unsubscribe(&a));
+    assert_eq!(immediate(bus.publish_async::<Local>(&value)), Ok(vec![]));
+    bus.subscribe(&a);
+    assert_eq!(immediate(bus.publish_async::<Twin>(&value)), Ok(vec![]));
+    bus.subscribe(&b);
+    assert_eq!(bus.publish::<NextVersion>(&value), Err(PublishError::WrongContext));
+    assert_eq!(immediate(bus.publish_async::<Foreign>(&value)), Err(PublishError::WrongContext));
+    assert_eq!(immediate(bus.publish_async::<Local>(&value)), Ok(vec![]));
+    assert!(bus.unsubscribe(&a));
+    assert_eq!(bus.publish::<Local>(&value), Ok(vec![]));
+    assert_eq!(bus.publish::<Twin>(&value), Ok(vec![]));
+    assert_eq!(*calls.lock().unwrap(), vec![-1, 102]);
+}
+
+#[test]
+fn registry_orders_writes_then_observers_and_dual_once() {
+    let bus = Registry::new();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let value = event();
+    bus.subscribe(&Registration::observer::<Local>(Probe(calls.clone(), 1, Err(41))));
+    bus.subscribe(&Registration::durable::<Local>(Probe(calls.clone(), 2, Ok(()))));
+    bus.subscribe(&Registration::both::<Local>(Probe(calls.clone(), 3, Ok(()))));
+    bus.subscribe(&Registration::observer::<Local>(Probe(calls.clone(), 4, Err(44))));
+    assert_eq!(immediate(bus.publish_async::<Local>(&value)), Ok(vec![41, 44]));
+    assert_eq!(*calls.lock().unwrap(), vec![2, 3, -1, -4]);
+    calls.lock().unwrap().clear();
+    assert_eq!(bus.publish::<Local>(&value), Ok(vec![41, 44]));
+    assert_eq!(*calls.lock().unwrap(), vec![-1, -3, -4]);
+}
+
+#[test]
+fn registry_propagates_durable_error_without_later_delivery() {
+    let bus = Registry::new();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    bus.subscribe(&Registration::observer::<Local>(Probe(calls.clone(), 1, Ok(()))));
+    bus.subscribe(&Registration::durable::<Local>(Probe(calls.clone(), 2, Ok(()))));
+    bus.subscribe(&Registration::durable::<Local>(Probe(calls.clone(), 3, Err(42))));
+    bus.subscribe(&Registration::both::<Local>(Probe(calls.clone(), 4, Ok(()))));
+    assert_eq!(immediate(bus.publish_async::<Local>(&event())), Err(PublishError::Durable(42)));
+    assert_eq!(*calls.lock().unwrap(), vec![2, 3]);
+}
+
+#[test]
+fn registry_unsubscribes_only_the_first_matching_registration() {
+    let bus = Registry::new();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let value = event();
+    let repeated = Registration::both::<Local>(Probe(calls.clone(), 1, Ok(())));
+    bus.subscribe(&repeated);
+    bus.subscribe(&Registration::durable::<Local>(Probe(calls.clone(), 2, Ok(()))));
+    bus.subscribe(&repeated);
+    assert_eq!(immediate(bus.publish_async::<Local>(&value)), Ok(vec![]));
+    assert_eq!(*calls.lock().unwrap(), vec![1, 2, 1]);
+    calls.lock().unwrap().clear();
+    assert!(bus.unsubscribe(&repeated));
+    assert_eq!(immediate(bus.publish_async::<Local>(&value)), Ok(vec![]));
+    assert_eq!(*calls.lock().unwrap(), vec![2, 1]);
+    calls.lock().unwrap().clear();
+    assert!(bus.unsubscribe(&repeated));
+    assert!(!bus.unsubscribe(&repeated));
+    assert_eq!(immediate(bus.publish_async::<Local>(&value)), Ok(vec![]));
+    assert_eq!(*calls.lock().unwrap(), vec![2]);
+}
+
+#[test]
+fn registry_required_checks_the_call_snapshot_before_notifying() {
+    let bus = Registry::new();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let value = event();
+    let writer = Registration::durable::<Local>(Probe(calls.clone(), 1, Ok(())));
+    bus.subscribe(&Registration::observer::<Local>(Probe(calls.clone(), 2, Ok(()))));
+    let empty = bus.publish_required::<Local>(&value);
+    bus.subscribe(&writer);
+    let active = bus.publish_required::<Local>(&value);
+    assert!(bus.unsubscribe(&writer));
+    assert_eq!(immediate(empty), Err(PublishError::NoDurable));
+    assert_eq!(immediate(bus.publish_required::<Local>(&value)), Err(PublishError::NoDurable));
+    assert!(calls.lock().unwrap().is_empty());
+    assert_eq!(immediate(active), Ok(vec![]));
+    assert_eq!(*calls.lock().unwrap(), vec![1, -2]);
+}
+
+type Latch = Arc<Mutex<(bool, Option<Waker>)>>;
+struct Paused(Calls, Latch, Result<(), i32>);
+impl DomainEventHandler<Local> for Paused {}
+impl AsyncDomainEventHandler<Local, Field, i32> for Paused {
+    fn handle_async<'a>(&'a self, _: &'a DomainEvent<Field>) -> PendingWrite<'a, i32> {
+        self.0.lock().unwrap().push(1);
+        Box::pin(async move {
+            std::future::poll_fn(|cx| {
+                let mut latch = self.1.lock().unwrap();
+                if latch.0 { return Poll::Ready(()); }
+                latch.1 = Some(cx.waker().clone());
+                Poll::Pending
+            }).await;
+            self.0.lock().unwrap().push(2);
+            self.2
+        })
+    }
+}
+
+fn release_write(latch: &Latch) {
+    let waker = {
+        let mut state = latch.lock().unwrap();
+        state.0 = true;
+        state.1.take().unwrap()
+    };
+    waker.wake();
+}
+
+#[test]
+fn registry_keeps_one_snapshot_across_suspension_and_concurrent_replacement() {
+    let bus = Arc::new(Registry::new());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let latch = Arc::new(Mutex::new((false, None)));
+    let value = event();
+    let first = Registration::durable::<Local>(Paused(calls.clone(), latch.clone(), Ok(())));
+    let second = Registration::durable::<Local>(Probe(calls.clone(), 3, Ok(())));
+    let old = Registration::observer::<Local>(Probe(calls.clone(), 4, Ok(())));
+    bus.subscribe(&old);
+    bus.subscribe(&first);
+    bus.subscribe(&second);
+    let (wake, woken) = wake_channel();
+    let waker = Waker::from(wake);
+    let mut cx = TaskContext::from_waker(&waker);
+    let mut pending = Box::pin(bus.publish_async::<Local>(&value));
+    assert!(pending.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(*calls.lock().unwrap(), vec![1]);
+    let other = bus.clone();
+    let trace = calls.clone();
+    let (changed, received) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        assert!(other.unsubscribe(&first));
+        assert!(other.unsubscribe(&second));
+        assert!(other.unsubscribe(&old));
+        other.subscribe(&Registration::observer::<Local>(Probe(trace.clone(), 6, Ok(()))));
+        other.subscribe(&Registration::durable::<Local>(Probe(trace, 5, Ok(()))));
+        changed.send(immediate(other.publish_async::<Local>(&event()))).unwrap();
+    });
+    assert_eq!(received.recv_timeout(TIMEOUT).unwrap(), Ok(vec![]));
+    worker.join().unwrap();
+    assert_eq!(*calls.lock().unwrap(), vec![1, 5, -6]);
+    assert_eq!(woken.try_recv(), Err(TryRecvError::Empty));
+    release_write(&latch);
+    woken.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(pending.as_mut().poll(&mut cx), Poll::Ready(Ok(vec![])));
+    assert_eq!(immediate(bus.publish_async::<Local>(&value)), Ok(vec![]));
+    assert_eq!(*calls.lock().unwrap(), vec![1, 5, -6, 2, 3, -4, 5, -6]);
+}
+
+#[test]
+fn registry_cancelled_write_after_wake_skips_both_phases_remaining() {
+    let bus = Registry::new();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let latch = Arc::new(Mutex::new((false, None)));
+    let value = event();
+    // A handler reports cancellation explicitly as its own error, not via a bus token.
+    let cancelled = -42;
+    bus.subscribe(&Registration::durable::<Local>(Paused(calls.clone(), latch.clone(), Err(cancelled))));
+    bus.subscribe(&Registration::both::<Local>(Probe(calls.clone(), 3, Ok(()))));
+    bus.subscribe(&Registration::observer::<Local>(Probe(calls.clone(), 4, Ok(()))));
+    let (wake, woken) = wake_channel();
+    let waker = Waker::from(wake);
+    let mut cx = TaskContext::from_waker(&waker);
+    let mut pending = Box::pin(bus.publish_required::<Local>(&value));
+    assert!(pending.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(*calls.lock().unwrap(), vec![1]);
+    release_write(&latch);
+    woken.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(pending.as_mut().poll(&mut cx), Poll::Ready(Err(PublishError::Durable(cancelled))));
+    assert_eq!(*calls.lock().unwrap(), vec![1, 2]);
+}
+
+#[test]
+fn registry_concurrent_changes_preserve_each_registration() {
+    let bus = Arc::new(Registry::new());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut workers = Vec::new();
+    let mut release = Vec::new();
+    for i in 0..32 {
+        let item = Registration::observer::<Local>(Probe(calls.clone(), i, Ok(())));
+        if i % 2 == 0 { bus.subscribe(&item); }
+        let other = bus.clone();
+        let (start, ready) = mpsc::channel();
+        release.push(start);
+        workers.push(std::thread::spawn(move || {
+            ready.recv_timeout(TIMEOUT).unwrap();
+            if i % 2 == 0 { assert!(other.unsubscribe(&item)); }
+            else { other.subscribe(&item); }
+        }));
+    }
+    for start in release { start.send(()).unwrap(); }
+    for worker in workers { worker.join().unwrap(); }
+    assert_eq!(immediate(bus.publish_async::<Local>(&event())), Ok(vec![]));
+    let mut actual = calls.lock().unwrap().clone();
+    actual.sort();
+    assert_eq!(actual, vec![-31, -29, -27, -25, -23, -21, -19, -17, -15, -13, -11, -9, -7, -5, -3, -1]);
+}

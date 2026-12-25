@@ -1,0 +1,157 @@
+//! One immutable delivery snapshot for both phases. Never call a handler, poll
+//! a future, or destroy the last reference to user code under the registry lock.
+
+use dtf_seedworks::{AsyncDomainEventHandler, BoundedContext, DomainEvent, PendingWrite, SharedObserver};
+use std::any::{Any, TypeId};
+use std::future::Future;
+use std::marker::PhantomData;
+use std::sync::{Arc, Mutex};
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PublishError<E> {
+    WrongContext,
+    NoDurable,
+    Durable(E),
+}
+
+// Erase only the context at the storage boundary. The three constructors
+// require a handler for exactly C, including both roles on the same object.
+trait Dispatch<V, E>: Send + Sync {
+    fn start<'a>(&'a self, _: &'a DomainEvent<V>) -> Option<PendingWrite<'a, E>> { None }
+    fn notify(&self, _: &DomainEvent<V>, _: bool) -> Result<(), E> { Ok(()) }
+}
+
+struct Writer<C, H>(PhantomData<C>, H);
+struct View<C, H>(PhantomData<C>, H);
+struct Both<C, H>(PhantomData<C>, H);
+
+impl<C: BoundedContext + Send + Sync, V, E, H: AsyncDomainEventHandler<C, V, E>> Dispatch<V, E> for Writer<C, H> {
+    fn start<'a>(&'a self, event: &'a DomainEvent<V>) -> Option<PendingWrite<'a, E>> {
+        Some(self.1.handle_async(event))
+    }
+}
+
+impl<C: BoundedContext + Send + Sync, V, E, H: SharedObserver<C, V, E>> Dispatch<V, E> for View<C, H> {
+    fn notify(&self, event: &DomainEvent<V>, _: bool) -> Result<(), E> {
+        self.1.on_next(event)
+    }
+}
+
+impl<C: BoundedContext + Send + Sync, V, E, H> Dispatch<V, E> for Both<C, H>
+where H: AsyncDomainEventHandler<C, V, E> + SharedObserver<C, V, E>
+{
+    fn start<'a>(&'a self, event: &'a DomainEvent<V>) -> Option<PendingWrite<'a, E>> {
+        Some(self.1.handle_async(event))
+    }
+
+    fn notify(&self, event: &DomainEvent<V>, legacy: bool) -> Result<(), E> {
+        if legacy { self.1.on_next(event) } else { Ok(()) }
+    }
+}
+
+/// Retain the registration to unsubscribe. Each subscribe adds an occurrence;
+/// equality is identity of this registration, not equality of handler values.
+pub struct Registration<V, E> {
+    context: TypeId,
+    handler: Arc<dyn Dispatch<V, E>>,
+}
+
+impl<V, E> Registration<V, E> {
+    pub fn durable<C: BoundedContext + Any + Send + Sync + 'static>(handler: impl AsyncDomainEventHandler<C, V, E> + 'static) -> Self {
+        Self { context: TypeId::of::<C>(), handler: Arc::new(Writer(PhantomData::<C>, handler)) }
+    }
+
+    pub fn observer<C: BoundedContext + Any + Send + Sync + 'static>(handler: impl SharedObserver<C, V, E> + 'static) -> Self {
+        Self { context: TypeId::of::<C>(), handler: Arc::new(View(PhantomData::<C>, handler)) }
+    }
+
+    pub fn both<C: BoundedContext + Any + Send + Sync + 'static>(
+        handler: impl AsyncDomainEventHandler<C, V, E> + SharedObserver<C, V, E> + 'static) -> Self
+    {
+        Self { context: TypeId::of::<C>(), handler: Arc::new(Both(PhantomData::<C>, handler)) }
+    }
+}
+
+/// Share this registry with Arc. A given registry has one payload and error
+/// family but can serve several marker types, even with identical wire names.
+pub struct Registry<V, E> {
+    entries: Mutex<Vec<Registration<V, E>>>,
+}
+
+impl<V, E> Registry<V, E> {
+    pub fn new() -> Self { Self { entries: Mutex::new(Vec::new()) } }
+
+    pub fn subscribe(&self, entry: &Registration<V, E>) {
+        let item = Registration { context: entry.context, handler: entry.handler.clone() };
+        self.entries.lock().unwrap().push(item);
+    }
+
+    pub fn unsubscribe(&self, entry: &Registration<V, E>) -> bool {
+        let mut entries = self.entries.lock().unwrap();
+        let index = entries.iter().position(|item|
+            item.context == entry.context && Arc::ptr_eq(&item.handler, &entry.handler));
+        if let Some(i) = index {
+            let removed = entries.remove(i);
+            drop(entries);
+            drop(removed);
+            return true;
+        }
+        false
+    }
+
+    fn snapshot<C: BoundedContext + Any>(&self, event: &DomainEvent<V>) -> Result<Vec<Arc<dyn Dispatch<V, E>>>, PublishError<E>> {
+        if C::description() != event.context() { return Err(PublishError::WrongContext); }
+        let key = TypeId::of::<C>();
+        let entries = self.entries.lock().unwrap();
+        let mut selected = Vec::new();
+        for item in entries.iter() {
+            if item.context == key { selected.push(item.handler.clone()); }
+        }
+        Ok(selected)
+    }
+
+    fn observe(handlers: &[Arc<dyn Dispatch<V, E>>], event: &DomainEvent<V>, legacy: bool) -> Vec<E> {
+        let mut errors = Vec::new();
+        for handler in handlers {
+            if let Err(error) = handler.notify(event, legacy) { errors.push(error); }
+        }
+        errors
+    }
+
+    /// Legacy notification only, including the observer role of dual handlers.
+    pub fn publish<C: BoundedContext + Any>(&self, event: &DomainEvent<V>) -> Result<Vec<E>, PublishError<E>> {
+        let handlers = self.snapshot::<C>(event)?;
+        Ok(Self::observe(&handlers, event, true))
+    }
+
+    /// Compatibility mode: an empty snapshot succeeds, as in .NET PublishAsync.
+    /// Freeze membership at the call, even if the first poll is delayed.
+    pub fn publish_async<'a, C: BoundedContext + Any>(&'a self, event: &'a DomainEvent<V>)
+        -> impl Future<Output = Result<Vec<E>, PublishError<E>>> + 'a
+    {
+        Self::deliver(self.snapshot::<C>(event), event, false)
+    }
+
+    /// Command mode: require a durable subscriber in the actual delivery
+    /// snapshot, not an earlier, racy check of a different list.
+    pub fn publish_required<'a, C: BoundedContext + Any>(&'a self, event: &'a DomainEvent<V>)
+        -> impl Future<Output = Result<Vec<E>, PublishError<E>>> + 'a
+    {
+        Self::deliver(self.snapshot::<C>(event), event, true)
+    }
+
+    async fn deliver(snapshot: Result<Vec<Arc<dyn Dispatch<V, E>>>, PublishError<E>>, event: &DomainEvent<V>,
+        required: bool) -> Result<Vec<E>, PublishError<E>>
+    {
+        let handlers = snapshot?;
+        let mut saved = false;
+        for handler in &handlers {
+            if let Some(write) = handler.start(event) {
+                write.await.map_err(PublishError::Durable)?;
+                saved = true;
+            }
+        }
+        if required && !saved { return Err(PublishError::NoDurable); }
+        Ok(Self::observe(&handlers, event, false))
+    }
+}

@@ -161,6 +161,7 @@ class QueryRead(unittest.TestCase):
                           ('Option<&mut dyn dtf_seedworks::ReadModelStore<i32,E>>', 'ReadModelStore'),
                           ('impl dtf_seedworks::EventWriter<X,E>', 'EventWriter'),
                           ('dtf_seedworks::Model<X>', 'Model'), ('dtf_eventbus::CommandQueue<X,E>', 'CommandQueue'),
+                          ('std::sync::Arc<dtf_eventbus::registry::Registry<X,E>>', 'Registry'),
                           ('dtf_eventbus::AggregateProvider<X,E>', 'AggregateProvider'),
                           ('dyn IOrderAggregate', 'IOrderAggregate'), ('model::IQueryRepository', 'IQueryRepository'),
                           ('IOrderQueryRepository', 'IOrderQueryRepository'), ('IEventStoreRepository', 'IEventStoreRepository'),

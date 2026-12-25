@@ -45,3 +45,57 @@ impl<'a> Handler<'a> {
         let _ = self.bus.publish_durable(r.event().unwrap());
     }
 }
+
+use dtf_eventbus::registry::{PublishError, Registry};
+use dtf_seedworks::{BoundedContext, Context, ValueObject};
+
+struct Counts;
+impl BoundedContext for Counts {
+    fn description() -> Context { Scalar::context() }
+}
+
+pub struct BusAdapter<'a> { bus: &'a Registry<Scalar, i32> }
+
+impl<'a> BusAdapter<'a> {
+    pub async fn field_registry_adapter(&self, event: &DomainEvent<Scalar>) -> Result<Vec<i32>, PublishError<i32>> {
+        self.bus.publish_required::<Counts>(event).await
+    }
+}
+
+pub struct Publisher<'a> { bus: &'a Registry<Scalar, i32> }
+
+impl<'a> Publisher<'a> {
+    pub async fn field_registry_checked(&self, r: &AggregateResult<Scalar>) -> Result<Option<Vec<i32>>, PublishError<i32>> {
+        if let Some(event) = r.event() {
+            return Ok(Some(Registry::publish_async::<Counts>(self.bus, event).await?));
+        }
+        Ok(None)
+    }
+
+    pub fn field_registry_lost_future(&self, event: &DomainEvent<Scalar>) {
+        let _ = self.bus.publish_async::<Counts>(event);
+    }
+
+    pub fn field_registry_lost_required(&self, event: &DomainEvent<Scalar>) {
+        let pending = Registry::publish_required::<Counts>(self.bus, event);
+        drop(pending);
+    }
+
+    pub async fn field_registry_lost_result(&self, event: &DomainEvent<Scalar>) {
+        let pending = self.bus.publish_async::<Counts>(event);
+        let _ = pending.await;
+    }
+
+    pub fn field_registry_force(&self, r: &AggregateResult<Scalar>) -> Result<Vec<i32>, PublishError<i32>> {
+        self.bus.publish::<Counts>(r.event().unwrap())
+    }
+
+    pub async fn field_registry_force_async(&self, r: &AggregateResult<Scalar>) -> Result<Vec<i32>, PublishError<i32>> {
+        Registry::publish_async::<Counts>(self.bus, r.event().expect("accepted")).await
+    }
+
+    pub async fn field_registry_drop_and_force(&self, r: &AggregateResult<Scalar>) {
+        let bus = self.bus;
+        let _ = bus.publish_required::<Counts>(r.event().unwrap()).await;
+    }
+}

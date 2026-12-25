@@ -4,6 +4,7 @@ use dtf_seedworks::{BoundedContext, Context, DomainEvent, DomainEventHandler, Ev
 
 mod delivery;
 mod provider;
+pub mod registry;
 pub use delivery::{CommandQueue, Completion, DeliveryError, Projection, Receipt};
 pub use provider::AggregateProvider;
 

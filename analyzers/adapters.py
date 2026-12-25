@@ -10,15 +10,17 @@ from collections import defaultdict
 from .catalog import diagnostic
 from .infrastructure import product_items
 from .resilience import FileTypes, WRITER
-from .syntax import SCOPES, children, field, local, parents, path, position, qualified, text, walk
+from .syntax import SCOPES, bare, children, field, local, parents, path, position, qualified, text, walk
 
 
 EVENT = 'dtf_seedworks::DomainEvent'
 PRODUCER = 'dtf_seedworks::EventBusProducer'
 MEMORY = 'dtf_eventbus::InMemoryBus'
+REGISTRY = 'dtf_eventbus::registry::Registry'
 BUSES = {PRODUCER, MEMORY}
 PUBLISH = {'publish', 'publish_durable'}
-ENTRIES = {'publish', 'publish_durable', 'send', 'dispatch', 'on_next'}
+ASYNC_PUBLISH = {'publish_async', 'publish_required'}
+ENTRIES = PUBLISH | ASYNC_PUBLISH | {'send', 'dispatch', 'on_next'}
 BOTH = '<EventBusProducer + EventWriter>'
 
 
@@ -34,7 +36,7 @@ class _Ports(FileTypes):
         if not node or node.type not in ('identifier', 'type_identifier', 'generic_type', 'scoped_type_identifier',
                                          'scoped_identifier', 'generic_type_with_turbofish'):
             return resolved
-        if resolved not in (MEMORY, PRODUCER, WRITER, EVENT, 'InMemoryBus', 'DomainEvent'):
+        if resolved not in (MEMORY, REGISTRY, PRODUCER, WRITER, EVENT, 'InMemoryBus', 'Registry', 'DomainEvent'):
             return resolved
         # Source.resolve normally erases crate::/self:: for local paths. Never use
         # that normalization to turn a local lookalike into an external library.
@@ -50,13 +52,26 @@ class _Ports(FileTypes):
                     return ''
                 break
             if resolved == head and head not in self.source.types:
-                for full in (MEMORY, EVENT):
-                    crate, _, name = full.partition('::')
-                    if name == head and crate in self.source.globs.get(scope, ()) and crate not in self.source.types:
+                for full in (MEMORY, REGISTRY, EVENT):
+                    module, _, name = full.rpartition('::')
+                    if (name == head and module in self.source.globs.get(scope, ())
+                            and module.partition('::')[0] not in self.source.types):
                         return full
             if scope.parent and scope.parent.type == 'mod_item':
                 break
         return resolved
+
+    def receiver_type(self, node, depth=0):
+        node = bare(node)
+        if node and depth < 32 and node.type == 'call_expression':
+            fn = self.value(field(node, 'function'))
+            if (fn and fn.type == 'scoped_identifier' and path(field(fn, 'name')) == 'new'
+                    and self.nominal(field(fn, 'path')) == REGISTRY):
+                return REGISTRY
+            if (text(field(fn, 'field')) == 'clone' and not children(field(node, 'arguments'))
+                    and self.receiver_type(field(fn, 'value'), depth + 1) == REGISTRY):
+                return REGISTRY
+        return super().receiver_type(node, depth)
 
     def origin(self, expr):
         """Follow direct reborrows and short local chains, not arbitrary results."""
@@ -72,7 +87,7 @@ class _Ports(FileTypes):
         if not fn or fn.type not in ('field_expression', 'scoped_identifier'):
             return None
         method = text(field(fn, 'field') or field(fn, 'name')).removeprefix('r#')
-        if method != 'save' and method not in PUBLISH:
+        if method != 'save' and method not in PUBLISH and method not in ASYNC_PUBLISH:
             return None
         args = children(field(call, 'arguments'))
         if fn.type == 'field_expression' and len(args) == 1:
@@ -83,8 +98,10 @@ class _Ports(FileTypes):
             port = self.nominal(field(fn, 'path'))  # UFCS selects a particular implementation.
         else:
             return None
-        if port == BOTH or (port == WRITER if method == 'save' else port in BUSES):
-            return method, self.origin(receiver), self.origin(args[-1])
+        if ((port == REGISTRY and (method == 'publish' or method in ASYNC_PUBLISH))
+                or (method == 'save' and port in (BOTH, WRITER))
+                or (method in PUBLISH and (port == BOTH or port in BUSES))):
+            return method, self.origin(receiver), self.origin(args[-1]), port
         return None
 
 
@@ -92,27 +109,34 @@ def _member(expr):
     return expr and expr.type == 'field_expression' and path(field(expr, 'value')) == 'self'
 
 
-def _field_routes(source):
-    if not source.types or not source.calls:
+def _port_routes(source):
+    if not source.calls:
         return
     types = _Ports(source)
     for call in source.calls:
         route = types.route(call)
-        if route and _member(route[1]):
+        if route and (_member(route[1]) or route[3] == REGISTRY):
             yield call, route[0]
 
 
 def publication_methods(source):
-    """Field receivers of any struct, including aliases. No QG-104 scope or event filtering."""
-    return {call: method for call, method in _field_routes(source) if method != 'save'}
+    """Typed fields and Registry calls, including UFCS. No QG-104 scope or event filtering."""
+    return {call: method for call, method in _port_routes(source) if method != 'save'}
 
 
 def writer_saves(source):
     """Field receiver calls on the writer port, independent of result handling."""
-    return {call for call, method in _field_routes(source) if method == 'save'}
+    return {call for call, method in _port_routes(source) if method == 'save'}
 
 
-def _direct(call, fn):
+def _direct(call, fn, method):
+    # Constructing a lazy publication future alone never delegates the event.
+    if method in ASYNC_PUBLISH:
+        while call.parent.type == 'parenthesized_expression':
+            call = call.parent
+        if call.parent.type != 'await_expression':
+            return False
+        call = call.parent
     # A nested item, closure, conditional expression, loop or macro is not a
     # straight-line witness. Nor is a call after an early return or a `?`.
     body = field(fn, 'body')
@@ -131,8 +155,8 @@ def _direct(call, fn):
 def _forwards(fn, event, calls):
     if len(calls) != 1 or not event:
         return False
-    call, receiver, argument = calls[0]
-    if not _direct(call, fn) or local(argument) != event:
+    call, method, receiver, argument = calls[0]
+    if not _direct(call, fn, method) or local(argument) != event:
         return False
     # A freshly constructed empty bus or a factory result is not the injected port.
     param = local(receiver)
@@ -166,11 +190,11 @@ def diagnostics(source, filename):
                     route = types.route(call)
                     if not route or next((p for p in parents(call) if p.type == 'impl_item'), None) != impl:
                         continue
-                    method, receiver, argument = route
+                    method, receiver, argument, _ = route
                     if method == 'save':
                         saves.append(call.start_point.row + 1)
                     else:
-                        calls.append((call, receiver, argument))
+                        calls.append((call, method, receiver, argument))
                 if not field(impl, 'trait') and not any(c.type == 'visibility_modifier' for c in children(fn)):
                     continue
                 events = [p for p in children(field(fn, 'parameters')) if types.nominal(field(p, 'type')) == EVENT]

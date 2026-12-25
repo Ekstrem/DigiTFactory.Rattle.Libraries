@@ -15,8 +15,8 @@ SeedWorks.Events|DomainEvent`1 IDomainEvent`1|Профиль|seedworks/operation
 SeedWorks.Events|IDomainEvent`2|Пробел|-|Нет отдельного AggregateId произвольного типа наряду с Guid Id.
 SeedWorks.Events|DomainEventNotifier`2|Замена|seedworks/notifier:ResultNotifier seedworks/notifier:ResultObservers|Декоратор через композицию, не базовый класс.
 SeedWorks.Events|IDomainEventHandler`1|Профиль|seedworks/lib:DomainEventHandler seedworks/lib:EventObserver|Маркер контекста и отдельный синхронный обработчик.
-SeedWorks.Events|IAsyncDomainEventHandler`1|Пробел|-|Нет контракта асинхронного обработчика с ожиданием каждого подписчика.
-SeedWorks.Events|IEventBus IEventBusConsumer IEventBusProducer|Профиль|seedworks/lib:EventBusProducer eventbus/lib:InMemoryBus|Синхронный publish и durable-first; нет общего асинхронного реестра по BC.
+SeedWorks.Events|IAsyncDomainEventHandler`1|Профиль|seedworks/lib:AsyncDomainEventHandler eventbus/registry:Registry|Последовательный await каждого durable, привязка к маркеру BC. Передаваемый Future вместо горячего Task, E для отмены и отказа.
+SeedWorks.Events|IEventBus IEventBusConsumer IEventBusProducer|Профиль|seedworks/lib:EventBusProducer eventbus/lib:InMemoryBus eventbus/registry:Registry eventbus/registry:Registration|Отдельные синхронный порт и конкурентный реестр по типу BC; не общий интерфейс для всех реализаций.
 SeedWorks.Invariants|BusinessOperationData`2|Профиль|seedworks/operation:AggregateResult|before, candidate и дельта только для Model с Guid.
 SeedWorks.Invariants|IBusinessOperationAssertion`2 IBusinessOperationSpecification`2 IBusinessOperationValidator`2|Профиль|seedworks/operation:BusinessOperationSpecification seedworks/operation:SpecificationFailure|Отдельные роли валидатора и проверки состояния; два возможных исхода отказа.
 SeedWorks.Invariants|IBusinessOperationAssertion`3 IBusinessOperationSpecification`3 IBusinessOperationValidator`3|Пробел|-|Произвольный TResults не представлен парой допустимых исходов.
@@ -46,8 +46,8 @@ SeedWorks.TacticalPatterns.Repository|IPaging|Профиль|seedworks/repositor
 SeedWorks.TacticalPatterns.Repository|IQueryableReadRepository`2|Профиль|seedworks/query:QueryableReadRepository seedworks/query:RowQuery|Ограниченный набор фильтров, сортировок и пагинации, не произвольный LINQ.
 SeedWorks.TacticalPatterns.Repository|IReadRepository`2 IReadModelStore`2|Профиль|seedworks/repository:ReadRepository seedworks/repository:ReadModelStore|Чтение и запись строк по Guid с обязательной версией.
 SeedWorks.TacticalPatterns.Repository|IRebuildService`1|Профиль|postgres/rebuild:rebuild_full|Полная история, новый проектор на запись, без автоматической очистки MV.
-EventBus.InMemory|InMemoryEventBus|Профиль|eventbus/lib:InMemoryBus|Нет конкурентного снимка подписок по типу BC и последовательного await durable. Очередь — отдельный протокол.
-EventBus.InMemory.Extensions|ServiceCollectionExtensions|Замена|eventbus/lib:InMemoryBus|Явное создание и регистрация, lifetime задаёт владелец, не IServiceCollection.
+EventBus.InMemory|InMemoryEventBus|Профиль|eventbus/lib:InMemoryBus eventbus/registry:Registry eventbus/registry:Registration seedworks/lib:SharedObserver|Снимок по типу BC, последовательный await, наблюдатели после durable. В реестре одно семейство VO и ошибок, отписка по идентичности регистрации.
+EventBus.InMemory.Extensions|ServiceCollectionExtensions|Замена|eventbus/lib:InMemoryBus eventbus/registry:Registry|Явное создание и регистрация, lifetime задаёт владелец, не IServiceCollection.
 CommandRepository.Postgres.Configuration|EventStoreOptions EventStoreStrategy|Профиль|postgres/event:FullEventStore postgres/strategy:SnapshotStore postgres/strategy:StateStore|Выбор типом. Снимки пересчитываются, StateOnly хранит состояние, не последнюю дельту.
 CommandRepository.Postgres.Entities|AggregateStateEntry SnapshotEntry|Профиль|postgres/strategy:StateStore postgres/strategy:SnapshotStore|Хранимые представления вместо открытых EF-сущностей; ручной импорт снимков не заявлен.
 CommandRepository.Postgres.Entities|DomainEventEntry|Профиль|postgres/event:Entry|Строка совместимого журнала, версия записи отличается от версии до команды.

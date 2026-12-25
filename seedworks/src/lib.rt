@@ -36,5 +36,18 @@ pub trait EventBusProducer<V, E> {
     fn publish_durable(&mut self, event: &DomainEvent<V>) -> Result<Vec<E>, E>;
 }
 
+/// A durable subscriber completes only after the outcome of the write is known.
+/// Keep cancellation and unknown commit outcomes distinct in the caller's E.
+pub type PendingWrite<'a, E> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), E>> + Send + 'a>>;
+
+pub trait AsyncDomainEventHandler<C: BoundedContext, V, E>: DomainEventHandler<C> + Send + Sync {
+    fn handle_async<'a>(&'a self, event: &'a DomainEvent<V>) -> PendingWrite<'a, E>;
+}
+
+/// Concurrent observation, not an acknowledgement of durable storage.
+pub trait SharedObserver<C: BoundedContext, V, E>: DomainEventHandler<C> + Send + Sync {
+    fn on_next(&self, event: &DomainEvent<V>) -> Result<(), E>;
+}
+
 #[cfg(test)]
 mod tests;

@@ -21,7 +21,8 @@ FORBIDDEN = {
     'dtf_seedworks::' + name for name in ('ModelRepository', 'EventWriter', 'ReadModelStore', 'EventBusProducer',
                                          'Aggregate', 'AggregateOperation', 'AggregateResult', 'AnemicModel',
                                          'Model', 'DomainEvent')
-} | {'dtf_eventbus::AggregateProvider', 'dtf_eventbus::CommandQueue', 'dtf_eventbus::InMemoryBus'}
+} | {'dtf_eventbus::AggregateProvider', 'dtf_eventbus::CommandQueue', 'dtf_eventbus::InMemoryBus',
+     'dtf_eventbus::registry::Registry'}
 SEED_NAMES = {s.split('::')[-1] for s in FORBIDDEN | READ_PORTS | {TOKEN} if s.startswith('dtf_seedworks::')}
 EXTENDED = {'select', 'count_matching'}
 ARITY = {'get': 2, 'page': 2, 'count': 1, 'select': 2, 'count_matching': 2}

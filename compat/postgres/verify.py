@@ -50,6 +50,10 @@ def main(source, bindir, work):
     check_trx(work / 'bus.trx', suites[suite])
     print('InMemory source OK: 3 original xUnit cases, none skipped', flush=True)
     dll = Path(__file__).parent / 'bin/Release/net10.0/Reference.dll'
+    controls = 'InMemory controls OK: type isolation; durable order; observer errors; cancellation; snapshot; duplicates; concurrent changes'
+    if subprocess.check_output(['dotnet', dll, 'bus'], env=env, text=True, timeout=30).splitlines() != [controls]:
+        raise ValueError('Missing source InMemoryEventBus controls')
+    print(controls, flush=True)
     for command, marker in [(['dotnet', dll, 'seed'], 'EF seed OK: 7 query rows'),
                             (['dotnet', dll, 'fold-seed'], 'EF fold seed OK: Add 10 + 5'),
                             (['bazel-bin/compat/postgres/exchange'], 'Rattle exchange OK: Full ES rebuild writes 2 then 0; filtered query OK; custom fold 10/15/23'),

@@ -307,10 +307,22 @@ def report(cases, gates, diagnostics):
     projected = {k for k in native if k.startswith('eventbus::projected_publish_')}
     wired = {k for k, path in postgres.items() if '/live_composition.rt#' in path}
     inputs = 'postgres::composition_policy_rejects_bad_inputs_before_use'
-    delivery = projected | (wired - {inputs})
+    composition = projected | (wired - {inputs})
+    registry = {name for name in native if name.startswith('eventbus::registry_')}
+    suspended = 'eventbus::registry_keeps_one_snapshot_across_suspension_and_concurrent_replacement'
+    ordered = 'eventbus::registry_orders_writes_then_observers_and_dual_once'
+    failed = 'eventbus::registry_propagates_durable_error_without_later_delivery'
+    strict = 'eventbus::registry_required_checks_the_call_snapshot_before_notifying'
+    awaited = {suspended, ordered, failed, strict, 'eventbus::registry_cancelled_write_after_wake_skips_both_phases_remaining'}
+    changes = {suspended, 'eventbus::registry_isolates_types_even_with_identical_descriptions',
+               'eventbus::registry_unsubscribes_only_the_first_matching_registration',
+               'eventbus::registry_concurrent_changes_preserve_each_registration'}
+    require(registry == awaited | changes and Counter(k for k in partial['111'][1:] if k in registry) == Counter(awaited),
+            'Missing native registry controls')
     require(len(projected) == 2 and len(wired) == 3 and inputs in wired and actions <= native.keys() and
             all(Counter(partial.get(n, [])[1:]) == Counter(keys) for n, keys in [
-                ('403', actions), ('404', wired), ('405', delivery), ('406', delivery | subscriptions | {subscribed})]),
+                ('403', actions), ('404', wired), ('405', composition | {strict}),
+                ('406', composition | subscriptions | {subscribed} | changes)]),
             'Missing API dispatch or composition controls')
     witnesses = {'journal_integration_tests::' + name for name in (
         'http_trace_record_delta_to_find_response', 'query_response_preserves_the_public_columns_of_the_committed_view',
@@ -382,6 +394,19 @@ def report(cases, gates, diagnostics):
         text = (ROOT / 'compat/postgres' / path).read_text(encoding='utf-8')
         require(all(marker in text for marker in query_checks), f'Missing shared EF query check in {path}')
     originals = [k for k, (p, _) in cases.items() if p == 'EventBus.InMemory.Tests']
+    controls = (ROOT / 'compat/postgres/BusControls.cs').read_text(encoding='utf-8')
+    bus_marker = 'InMemory controls OK: type isolation; durable order; observer errors; cancellation; snapshot; duplicates; concurrent changes'
+    require([mapped.get(k) for k in ('PublishAsync_WaitsForDurableHandler_ThenDispatchesProjection',
+                                     'PublishAsync_DurableFailure_PropagatesAndSkipsProjection',
+                                     'PublishAsync_DurableHandlerWithObserver_DeliversOnlyOnce')] == [suspended, failed, ordered]
+            and verify_pg.count(bus_marker) == controls.count(bus_marker) == 1
+            and "subprocess.check_output(['dotnet', dll, 'bus']" in verify_pg
+            and 'await BusControls.Run();' in (ROOT / 'compat/postgres/Program.cs').read_text(encoding='utf-8')
+            and all(controls.count('await ' + probe + '();') == 1 for probe in (
+                'ContextsAndEmpty', 'OrderAndObservers', 'FailureAndCancellation', 'SnapshotAcrossAwait',
+                'DuplicateRemoval', 'ConcurrentChanges')) and 'new InMemoryEventBus(log)' in controls
+            and 'await entered.Task.WaitAsync(Limit);' in controls and 'await Task.WhenAll(changes)' in controls,
+            'Missing InMemory source or registry comparison')
     require((ROOT / 'postgres/src/liveprogram.rt').is_file() and (ROOT / 'compat/postgres/Composition.cs').is_file()
             and len(originals) == 3 and all(mapped[k].startswith('eventbus::') for k in originals)
             and all(name in verify_pg for name in ['EF composition OK: cancelled at 42, resumed to 93; both rebuilds match incremental',
@@ -507,7 +532,7 @@ def report(cases, gates, diagnostics):
             'Missing compiled provider or infrastructure controls')
     for package, cases_for_gate, expected in (
             ('notifiers', decorators, {'допуск': 5, 'отказ': 12}), ('adapters', buses, {'допуск': 10, 'отказ': 15}),
-            ('field_ports', fields, {'допуск': 2, 'отказ': 6}),
+            ('field_ports', fields, {'допуск': 4, 'отказ': 12}),
             ('invariants', outside, {'допуск': 8, 'отказ': 12}), ('interfaces', duplicates, {'допуск': 6, 'предупреждение': 10}),
             ('application', handlers, {'допуск': 6, 'отказ': 22, 'предупреждение': 1}),
             ('dto', contracts, {'допуск': 4, 'отказ': 9, 'предупреждение': 12}),
@@ -611,7 +636,7 @@ def report(cases, gates, diagnostics):
         f'**{len(mapped)} из {len(cases)} сценариев имеют отдельные связи с Rattle.** '
         f'Нативных тестов с клиентами: {len(native)}. Связь фиксирует проверяемое поведение, '
         'а не тождество API. Несколько проверок могут находиться в одном тесте. '
-        'У InMemory есть синхронный API и отдельный путь с фоновыми записью и проекцией; Completion::wait блокирует поток, receive().await — нет. '
+        'У InMemory есть синхронный API, конкурентный реестр и отдельная очередь. Completion::wait блокирует поток, receive().await — нет. '
         'Ошибки выражены через Result/Option вместо исключений. Проверки .NET-эталонов не засчитаны.', '',
         '[Реестр публичных типов](surface.md) ведётся отдельно: запись о типе не означает перенос всех его методов. '
         'Проверка по метаданным шести собранных библиотек не зависит от того, вызывают ли их тесты.', '',
@@ -661,6 +686,11 @@ def report(cases, gates, diagnostics):
         '[доставка](../postgres/src/live_composition.rt). Мутации исходников не входят в число компилируемых клиентов. '
         'В .NET нет четырёх отдельных диагностик Roslyn. [Эталон DI](../compat/postgres/Composition.cs) читает историю и '
         'проекцию после обмена EF → Rattle → EF. Отдельно проверяются три исходных xUnit InMemory по TRX.', '',
+        f'QG-111/405/406: {len(registry)} нативных тестов [реестра](../eventbus/src/registry.rt) и '
+        '[контрольные сценарии исходной шины](../compat/postgres/BusControls.cs) сверх трёх xUnit. '
+        'Снимок при вызове, а не при первом poll. Отписка во время await не исключает оставшихся подписчиков '
+        'из уже начатой доставки. В Rattle отмена durable передаётся как ошибка обработчика. '
+        'Нет автоматического исполнения Future, отката предыдущих записей или проверки внешнего хоста.', '',
         f'QG-408: [отдельный хост](../bearer/src/livehost.rt), [анализатор](../analyzers/bearer.py) и '
         f'[подмены](../analyzers/test_bearer.py). На loopback [контроль](bearer.py) требует {len(bearer.CASES)} '
         f'вариантов Authorization × POST/GET, из них {len(bearer.INVALID)} невалидных. [Библиотека](../bearer/src/lib.rt) '
