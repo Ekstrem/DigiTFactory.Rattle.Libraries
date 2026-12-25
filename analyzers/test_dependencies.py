@@ -99,7 +99,7 @@ def _crate(label, deps, source='lib.rt', kind='_library'):
 
 
 def _synthetic():
-    rows = _crate(DOMAIN, EXPECTED[DOMAIN], 'IJournal.rt') + _crate(SERVICES, EXPECTED[SERVICES], 'provider.rt')
+    rows = _crate(DOMAIN, EXPECTED[DOMAIN], 'IJournal.rt') + _crate(SERVICES, EXPECTED[SERVICES], 'JournalProvider.rt')
     for label in (CONTRACTS, API, APPLICATION, STORAGE, TESTS, INTEGRATION):
         rows.extend(_crate(label, [CORE, STD, BUS]))
     for suffix, kind in (('_files', 'filegroup'), ('.dev', '_dev'), ('.tests.dev', '_dev')):

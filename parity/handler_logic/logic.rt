@@ -1,0 +1,81 @@
+use super::Record;
+use dtf_seedworks::{AggregateOperation as Start, AggregateResult, BusinessOperationSpecification as Rule,
+    BusinessOperationValidator, Check, CommandChecks, Model, Rules, SpecificationFailure, StateChecks, commit as decide};
+use dtf_serialization::Scalar;
+
+pub fn branch(input: Record) -> bool {
+    if input.amount <= 0 { return false; }
+    true
+}
+
+pub fn branch_alias(request: &Record) -> i32 {
+    let order = request;
+    let allowed = order.enabled;
+    if allowed { order.amount } else { 0 }
+}
+
+pub fn match_input(input: Record) -> bool {
+    match input.amount { 1..=10 => true, _ => false }
+}
+
+pub struct AmountValidator;
+impl AmountValidator {
+    pub fn allowed(&self, value: i32) -> bool { value > 0 }
+}
+use self::AmountValidator as Limit;
+
+pub fn named_alias(gate: &Limit, input: Record) -> bool {
+    gate.allowed(input.amount)
+}
+
+pub struct Greater;
+impl Rule<Scalar> for Greater {
+    fn is_satisfied_by(&self, before: &Model<Scalar>, next: &Model<Scalar>) -> bool {
+        next.key().version > before.key().version
+    }
+    fn failure(&self) -> SpecificationFailure { SpecificationFailure::Exception("stale".to_string()) }
+}
+impl BusinessOperationValidator<Scalar> for Greater {}
+
+pub fn invoke_local(old: &Model<Scalar>, next: &Model<Scalar>) -> bool {
+    Greater.is_satisfied_by(old, next)
+}
+
+pub fn invoke_generic<R>(rule: &R, old: &Model<Scalar>, next: &Model<Scalar>) -> bool
+where R: Rule<Scalar> {
+    rule.is_satisfied_by(old, next)
+}
+
+pub fn invoke_ufcs(old: &Model<Scalar>, next: &Model<Scalar>) -> bool {
+    <Greater as Rule<Scalar>>::is_satisfied_by(&Greater, old, next)
+}
+
+fn validate(old: &Model<Scalar>, next: &Model<Scalar>) -> Check {
+    if next.key().version > old.key().version { Check::Pass } else { Check::Block("stale".to_string()) }
+}
+
+pub fn invoke_predicate(old: &Model<Scalar>, next: &Model<Scalar>) -> Check {
+    let test = validate;
+    test(old, next)
+}
+
+pub fn flat(old: &Model<Scalar>, next: &Model<Scalar>) -> AggregateResult<Scalar> {
+    let transition = decide;
+    transition(old, next, Rules::skip(), Rules::skip())
+}
+
+pub fn staged(old: &Model<Scalar>, next: &Model<Scalar>) -> AggregateResult<Scalar> {
+    Start::commit(old, next).validator(&Greater).without_state_assertions()
+}
+
+pub fn finish(stage: StateChecks<'_, Scalar>) -> AggregateResult<Scalar> {
+    stage.finish()
+}
+
+pub fn extend_checks<'a>(stage: CommandChecks<'a, Scalar>) -> CommandChecks<'a, Scalar> {
+    CommandChecks::validate_command(stage, &validate)
+}
+
+pub fn rule_set() -> Rules<'static, Scalar> {
+    Rules::one(&validate)
+}

@@ -1,0 +1,67 @@
+use dtf_seedworks::{AggregateOperation, AggregateResult, Command, ComplexKey, Guid, Model as Snapshot, Values};
+use dtf_serialization::Scalar;
+
+pub type StateData = Snapshot<Scalar>;
+
+pub fn empty_stream(id: Guid) -> StateData {
+    Snapshot::<Scalar>::empty(id)
+}
+
+pub fn factory(id: Guid, cmd: Command) -> StateData {
+    StateData::new(id, cmd, Values::new())
+}
+
+pub fn persisted(key: ComplexKey, values: Values<Scalar>) -> StateData {
+    dtf_seedworks::Model::from_key(key, None, values)
+}
+
+pub fn fork(old: &StateData, cmd: Command) -> StateData {
+    let previous = old;
+    previous.candidate(cmd)
+}
+
+pub fn change(model: StateData) -> StateData {
+    model.with("amount", Some(Scalar::Int(7)))
+}
+
+pub fn qualified(old: &StateData, cmd: Command) -> StateData {
+    let copy = Snapshot::candidate;
+    copy(old, cmd)
+}
+
+pub fn chained(old: &Snapshot<Scalar>, cmd: Command) -> StateData {
+    old.candidate(cmd).with("amount", None)
+}
+
+pub struct LedgerRoot(pub Guid);
+pub struct LedgerState { pub amount: i32 }
+pub struct LedgerAnemicModel(pub StateData);
+impl LedgerAnemicModel {
+    pub fn create_instance(model: StateData) -> Self { Self(model) }
+}
+
+pub fn tuple_root(id: Guid) -> LedgerRoot {
+    LedgerRoot(id)
+}
+
+pub fn named_state(amount: i32) -> LedgerState {
+    LedgerState { amount }
+}
+
+pub fn anemic(model: StateData) -> LedgerAnemicModel {
+    LedgerAnemicModel::create_instance(model)
+}
+
+pub struct LedgerBuilder(pub i32);
+impl LedgerBuilder {
+    pub fn build(self) -> LedgerState { LedgerState { amount: self.0 } }
+}
+
+pub fn build_state(builder: LedgerBuilder) -> LedgerState {
+    builder.build()
+}
+
+pub fn decide_here(old: &Snapshot<Scalar>, cmd: Command) -> AggregateResult<Scalar> {
+    let next = old.candidate(cmd).with("amount", Some(Scalar::Int(1)));
+    AggregateOperation::commit(old, &next).without_validation()
+}

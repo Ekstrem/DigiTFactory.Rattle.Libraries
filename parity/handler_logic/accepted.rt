@@ -1,0 +1,65 @@
+use super::Record;
+use dtf_seedworks::{AggregateResult, Cancellation, Command, Guid, Model, Outcome, ReadRepository, Row, StoreError};
+use dtf_serialization::Scalar;
+
+pub fn forward(input: Record, metadata: Command, apply: impl FnOnce(Record, Command) -> AggregateResult<Scalar>)
+    -> AggregateResult<Scalar>
+{
+    apply(input, metadata)
+}
+
+pub fn map_error(input: Record, apply: impl FnOnce(Guid) -> Result<(), i32>) -> i32 {
+    if let Err(status) = apply(input.id) { return status; }
+    200
+}
+
+pub fn map_result(result: &AggregateResult<Scalar>) -> bool {
+    if result.outcome() == Outcome::Exception { return false; }
+    result.event().is_some()
+}
+
+pub fn read_candidate(result: &AggregateResult<Scalar>) -> i64 {
+    result.candidate().key().version
+}
+
+pub fn map_outcome(input: Record, apply: impl FnOnce(i32) -> AggregateResult<Scalar>) -> usize {
+    match apply(input.amount).outcome() {
+        Outcome::Exception => 400,
+        _ => 200,
+    }
+}
+
+pub fn query_filter(view: &mut dyn ReadRepository<i32, ()>, input: Record, ct: &Cancellation)
+    -> Result<Option<Row<i32>>, StoreError<()>>
+{
+    Ok(view.get(input.id, ct)?.filter(|row| row.data >= input.amount))
+}
+
+pub fn read_model(old: &Model<Scalar>) -> Option<Scalar> {
+    old.values().get(&"amount".to_string()).cloned().flatten()
+}
+
+pub struct Envelope;
+impl Envelope {
+    pub fn candidate(self, _: Command) -> Self { self }
+    pub fn with(self, _: &str, _: Option<Scalar>) -> Self { self }
+    pub fn commit(self) -> bool { true }
+    pub fn is_satisfied_by(&self, _: i32) -> bool { true }
+}
+
+pub fn foreign_methods(envelope: Envelope, metadata: Command) -> bool {
+    envelope.is_satisfied_by(3) && envelope.candidate(metadata).with("amount", None).commit()
+}
+
+pub struct ResponseBuilder;
+impl ResponseBuilder {
+    pub fn build(self) -> bool { true }
+}
+
+pub fn response_builder(builder: ResponseBuilder) -> bool {
+    builder.build()
+}
+
+pub fn vo_input(input: Record) -> Scalar {
+    Scalar::Int(input.amount)
+}

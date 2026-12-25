@@ -4,6 +4,7 @@ use dtf_eventbus::{CommandQueue, DeliveryError, Receipt};
 use dtf_seedworks::{AggregateResult, Cancellation, Command, ModelRepository};
 use journal_contracts::Record;
 use journal_domain::Field;
+use journal_services::JournalProvider;
 use std::sync::Mutex;
 
 pub struct CommandController;
@@ -21,6 +22,7 @@ impl CommandController {
         store: &Mutex<R>, listener: &mut dyn FnMut(&AggregateResult<Field>),
         input: Record, metadata: Command, ct: &Cancellation) -> Result<Receipt<Field>, DeliveryError<E>>
     {
-        journal_application::record(queue, store, listener, input, metadata, ct)
+        let provider = JournalProvider::new(queue, store, listener);
+        journal_application::record(provider, input, metadata, ct)
     }
 }

@@ -1,0 +1,12 @@
+#![dialect(Rust)]
+
+//! Individually selected functions, not a package of runnable commands.
+pub mod accepted;
+pub mod logic;
+pub mod assembly;
+
+pub struct Record {
+    pub id: dtf_seedworks::Guid,
+    pub amount: i32,
+    pub enabled: bool,
+}

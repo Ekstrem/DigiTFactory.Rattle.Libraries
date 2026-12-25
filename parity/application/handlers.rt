@@ -1,0 +1,154 @@
+use dtf_eventbus::{AggregateProvider, CommandQueue, Completion, DeliveryError, Receipt};
+use dtf_seedworks::{Cancellation, Command, Guid, ModelRepository, ReadRepository, Row, StoreError};
+use journal_contracts::Record as Input;
+use journal_domain::Field;
+use journal_services::JournalProvider as Port;
+
+pub fn handler_direct<R: ModelRepository<Field, ()>>(p: Port<'_, R, ()>, q: Input, m: Command, ct: &Cancellation)
+    -> Result<Receipt<Field>, DeliveryError<()>>
+{
+    p.record(q, m, ct)?.wait()
+}
+
+pub fn handler_pending<R: ModelRepository<Field, ()>>(p: Port<'_, R, ()>, q: Input, m: Command, ct: &Cancellation)
+    -> Result<Receipt<Field>, DeliveryError<()>>
+{
+    let response = p.record(q, m, ct)?;
+    response.wait()
+}
+
+pub fn handler_ufcs<R: ModelRepository<Field, ()>>(p: Port<'_, R, ()>, q: Input, m: Command, ct: &Cancellation)
+    -> Result<Receipt<Field>, DeliveryError<()>>
+{
+    Port::record(p, q, m, ct)?.wait()
+}
+
+pub async fn handler_receive<R: ModelRepository<Field, ()>>(p: Port<'_, R, ()>, q: Input, m: Command, ct: &Cancellation)
+    -> Result<Receipt<Field>, DeliveryError<()>>
+{
+    let response = p.record(q, m, ct)?;
+    response.receive().await
+}
+
+pub async fn handler_full<R>(port: journal_services::JournalProvider<'_, R, ()>,
+    input: journal_contracts::Record, metadata: dtf_seedworks::Command, token: &dtf_seedworks::Cancellation)
+    -> std::result::Result<dtf_eventbus::Receipt<Field>, dtf_eventbus::DeliveryError<()>>
+    where R: ModelRepository<Field, ()>
+{
+    journal_services::JournalProvider::record(port, input, metadata, token)?.receive().await
+}
+
+pub fn handler_missing(_: Input) -> bool { false }
+
+pub fn handler_raw(_: &CommandQueue<Field, ()>, _: Input) -> bool { false }
+
+pub fn handler_unbound(_: AggregateProvider<'_, Field, ()>, _: Input) -> bool { false }
+
+pub fn handler_optional<R>(_: Option<Port<'_, R, ()>>, _: Input) -> bool { false }
+
+pub fn handler_borrow<R>(_: &Port<'_, R, ()>, _: Input) -> bool { false }
+
+pub fn handler_wrong_order<R: ModelRepository<Field, ()>>(q: Input, p: Port<'_, R, ()>, m: Command, ct: &Cancellation)
+    -> Result<Receipt<Field>, DeliveryError<()>>
+{
+    p.record(q, m, ct)?.wait()
+}
+
+pub fn handler_ignored<R>(p: Port<'_, R, ()>, q: Input, m: Command, ct: &Cancellation)
+    -> Result<Receipt<Field>, DeliveryError<()>>
+{
+    let _unused = (p, q, m, ct);
+    Err(DeliveryError::Closed)
+}
+
+pub fn handler_admission<R: ModelRepository<Field, ()>>(p: Port<'_, R, ()>, q: Input, m: Command, ct: &Cancellation)
+    -> Result<Completion<Field, ()>, DeliveryError<()>>
+{
+    p.record(q, m, ct)
+}
+
+pub fn handler_token<R: ModelRepository<Field, ()>>(p: Port<'_, R, ()>, q: Input, m: Command, _ct: &Cancellation)
+    -> Result<Receipt<Field>, DeliveryError<()>>
+{
+    p.record(q, m, &Cancellation::new())?.wait()
+}
+
+pub fn handler_actor<R: ModelRepository<Field, ()>>(p: Port<'_, R, ()>, q: Input, m: Command, ct: &Cancellation)
+    -> Result<Receipt<Field>, DeliveryError<()>>
+{
+    p.record(q, Command { subject: "forged".to_string(), ..m }, ct)?.wait()
+}
+
+pub fn handler_version<R: ModelRepository<Field, ()>>(p: Port<'_, R, ()>, q: Input, m: Command, ct: &Cancellation)
+    -> Result<Receipt<Field>, DeliveryError<()>>
+{
+    p.record(Input { id: q.id, amount: q.amount, expected: 0 }, m, ct)?.wait()
+}
+
+pub fn handler_mutated<R: ModelRepository<Field, ()>>(p: Port<'_, R, ()>, mut q: Input, m: Command, ct: &Cancellation)
+    -> Result<Receipt<Field>, DeliveryError<()>>
+{
+    q.amount = 7;
+    p.record(q, m, ct)?.wait()
+}
+
+pub fn handler_unwrap<R: ModelRepository<Field, ()>>(p: Port<'_, R, ()>, q: Input, m: Command, ct: &Cancellation)
+    -> Result<Receipt<Field>, DeliveryError<()>>
+{
+    p.record(q, m, ct).unwrap().wait()
+}
+
+pub fn handler_mask<R: ModelRepository<Field, ()>>(p: Port<'_, R, ()>, q: Input, m: Command, ct: &Cancellation)
+    -> Result<Receipt<Field>, DeliveryError<()>>
+{
+    p.record(q, m, ct)?.wait().map_err(|_| DeliveryError::Closed)
+}
+
+pub async fn handler_blocked<R: ModelRepository<Field, ()>>(p: Port<'_, R, ()>, q: Input, m: Command, ct: &Cancellation)
+    -> Result<Receipt<Field>, DeliveryError<()>>
+{
+    p.record(q, m, ct)?.wait()
+}
+
+pub fn handler_extra<R: ModelRepository<Field, ()>>(p: Port<'_, R, ()>, q: Input, m: Command, ct: &Cancellation,
+    _: &mut dyn ReadRepository<i32, ()>) -> Result<Receipt<Field>, DeliveryError<()>>
+{
+    p.record(q, m, ct)?.wait()
+}
+
+pub fn handler_rule<R: ModelRepository<Field, ()>>(p: Port<'_, R, ()>, q: Input, m: Command, ct: &Cancellation)
+    -> Result<Receipt<Field>, DeliveryError<()>>
+{
+    if q.amount < 0 { return Err(DeliveryError::WrongBase); }
+    p.record(q, m, ct)?.wait()
+}
+
+pub fn handler_lookup(view: &mut dyn ReadRepository<i32, ()>, id: Guid, ct: &Cancellation)
+    -> Result<Option<Row<i32>>, StoreError<()>>
+{
+    view.get(id, ct)
+}
+
+pub fn handler_query_port<R>(_: Port<'_, R, ()>, view: &mut dyn ReadRepository<i32, ()>, id: Guid, ct: &Cancellation)
+    -> Result<Option<Row<i32>>, StoreError<()>>
+{
+    view.get(id, ct)
+}
+
+pub fn handler_query_nested<R>(_: Option<Port<'_, R, ()>>, view: &mut dyn ReadRepository<i32, ()>, ct: &Cancellation)
+    -> Result<u64, StoreError<()>>
+{
+    view.count(ct)
+}
+
+pub fn handler_query_low(_: AggregateProvider<'_, Field, ()>, view: &mut dyn ReadRepository<i32, ()>, ct: &Cancellation)
+    -> Result<u64, StoreError<()>>
+{
+    view.count(ct)
+}
+
+pub fn handler_refresh(flag: &mut bool) { *flag = true; }
+
+pub fn handler_queue_exception(_: &CommandQueue<Field, ()>) {}
+
+pub fn handler_port_exception<R>(_: Port<'_, R, ()>) {}

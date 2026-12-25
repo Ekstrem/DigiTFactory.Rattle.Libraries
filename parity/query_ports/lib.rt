@@ -1,0 +1,164 @@
+#![dialect(Rust)]
+
+//! Compile-only clients. The independent catalogue assigns the role of each function.
+use dtf_seedworks::{Cancellation, EventWriter, Guid, Model, ModelRepository, Page, ReadModelStore,
+    ReadRepository as Reader, Row, StoreError};
+use dtf_seedworks as platform;
+use std::sync::Mutex;
+
+pub type Count = Result<u64, StoreError<()>>;
+pub type View<'a> = dyn Reader<i32, ()> + 'a;
+pub type Token = Cancellation;
+
+pub struct Replica;
+impl Replica {
+    pub fn count(&mut self, _: &Cancellation) -> Count { Ok(0) }
+}
+
+// Name controls for Roslyn's old model repository, not a Rattle implementation.
+pub mod legacy {
+    pub struct IQueryRepository;
+    pub struct IReadRepository;
+}
+use legacy::IQueryRepository as Old;
+
+pub fn by_id(view: &mut dyn Reader<i32, ()>, id: Guid, ct: &Cancellation) -> Result<Option<Row<i32>>, StoreError<()>> {
+    view.get(id, ct)
+}
+
+pub fn by_page(view: &mut impl Reader<i32, ()>, p: Page, ct: &Cancellation) -> Result<Vec<Row<i32>>, StoreError<()>> {
+    view.page(p, ct)
+}
+
+pub fn total<R: Reader<i32, ()>>(view: &mut R, ct: &Cancellation) -> Count {
+    view.count(ct)
+}
+
+pub fn bounded<R>(view: &mut R, ct: &Cancellation) -> Count where R: Reader<i32, ()> + Send {
+    R::count(view, ct)
+}
+
+pub fn trait_path(view: &mut dyn Reader<i32, ()>, ct: &Cancellation) -> Count {
+    Reader::count(view, ct)
+}
+
+pub fn qualified<R: Reader<i32, ()>>(view: &mut R, ct: &Cancellation) -> Count {
+    <R as platform::ReadRepository<i32, ()>>::count(view, ct)
+}
+
+pub fn aliased(view: &mut View<'_>, ct: &Token) -> Count {
+    let rows = &mut *view;
+    let token = ct;
+    rows.count(token)
+}
+
+pub fn result_binding(view: &mut dyn Reader<i32, ()>, ct: &Cancellation) -> Count {
+    let value = view.count(ct)?;
+    return Ok(value);
+}
+
+pub fn minimum(view: &mut dyn Reader<i32, ()>, id: Guid, n: i32, ct: &Cancellation)
+    -> Result<Option<Row<i32>>, StoreError<()>>
+{
+    Ok(view.get(id, ct)?.filter(|row| row.data >= n))
+}
+
+pub fn rows_with_total(view: &mut dyn Reader<i32, ()>, p: Page, ct: &Cancellation)
+    -> Result<(Vec<Row<i32>>, u64), StoreError<()>>
+{
+    let rows = view.page(p, ct)?;
+    Ok((rows, view.count(ct)?))
+}
+
+pub fn crate_alias(view: &mut dyn platform::ReadRepository<i32, ()>, ct: &platform::Cancellation) -> Count {
+    platform::ReadRepository::count(view, ct)
+}
+
+pub fn only_history<V>(store: &mut dyn ModelRepository<V, ()>, id: Guid, ct: &Cancellation)
+    -> Result<Vec<Model<V>>, StoreError<()>>
+{
+    store.history(id, ct)
+}
+
+pub fn injected_history<V>(view: &mut View<'_>, _: &mut dyn ModelRepository<V, ()>, ct: &Token) -> Count {
+    view.count(ct)
+}
+
+pub fn injected_writer<V>(view: &mut View<'_>, _: &mut dyn EventWriter<V, ()>, ct: &Token) -> Count {
+    view.count(ct)
+}
+
+pub fn injected_projection(view: &mut View<'_>, _: &mut dyn ReadModelStore<i32, ()>, ct: &Token) -> Count {
+    view.count(ct)
+}
+
+pub fn injected_model<V>(view: &mut View<'_>, _: &Model<V>, ct: &Token) -> Count {
+    view.count(ct)
+}
+
+pub fn combined<R>(view: &mut R, ct: &Token) -> Count where R: Reader<i32, ()> + ReadModelStore<i32, ()> {
+    view.count(ct)
+}
+
+pub fn wrong_receiver(_: &mut View<'_>, other: &mut Replica, ct: &Token) -> Count {
+    other.count(ct)
+}
+
+pub fn fresh_token(view: &mut View<'_>, _: &Token) -> Count {
+    view.count(&Token::new())
+}
+
+pub fn shadow_token(view: &mut View<'_>, ct: &Token) -> Count {
+    let _original = ct;
+    let ct = &Cancellation::new();
+    view.count(ct)
+}
+
+pub fn nested(_: &mut View<'_>, _: &Token) -> Count {
+    fn unused(view: &mut View<'_>, ct: &Token) -> Count { view.count(ct) }
+    let _reference = unused;
+    Ok(0)
+}
+
+pub fn deferred(view: &mut View<'_>, ct: &Token) -> Count {
+    let _later = || view.count(ct);
+    Ok(0)
+}
+
+pub fn discarded(view: &mut View<'_>, ct: &Token) -> Count {
+    let _ = view.count(ct)?;
+    Ok(0)
+}
+
+pub fn bypass(view: &mut View<'_>, ct: &Token, skip: bool) -> Count {
+    if skip { return Ok(0); }
+    view.count(ct)
+}
+
+pub fn legacy_model(view: &mut View<'_>, _: &Old, ct: &Token) -> Count {
+    view.count(ct)
+}
+
+pub fn command_history<V>(model: &mut dyn ModelRepository<V, ()>, id: Guid, ct: &Cancellation)
+    -> Result<Vec<Model<V>>, StoreError<()>>
+{
+    model.history(id, ct)
+}
+
+pub fn command_with_writer<V>(_: &mut dyn EventWriter<V, ()>) {}
+
+pub fn command_unrelated(_: &mut Replica) {}
+
+pub fn command_named_only(_: &legacy::IReadRepository) {}
+
+pub fn command_read(_: &mut dyn Reader<i32, ()>) {}
+
+pub fn command_opaque(_: &mut impl Reader<i32, ()>) {}
+
+pub fn command_generic<R>(_: &R) where R: Reader<i32, ()> {}
+
+pub fn command_wrapped<R: Reader<i32, ()>>(_: &Mutex<R>) {}
+
+pub fn command_alias(_: Option<&mut View<'_>>) {}
+
+pub fn command_old(_: &Old) {}

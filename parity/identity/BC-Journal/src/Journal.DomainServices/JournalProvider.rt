@@ -1,0 +1,32 @@
+#![dialect(Rust)]
+
+use dtf_eventbus::{CommandQueue, Completion, DeliveryError};
+use dtf_seedworks::{AggregateResult, Cancellation, Command, ModelRepository};
+use journal_contracts::Record;
+use journal_domain::Field;
+use std::sync::Mutex;
+
+mod provider;
+
+/// A request-scoped port. The handler never sees the queue, lock or listener.
+pub struct JournalProvider<'a, R, E> {
+    queue: &'a CommandQueue<Field, E>,
+    store: &'a Mutex<R>,
+    listener: &'a mut dyn FnMut(&AggregateResult<Field>),
+}
+
+impl<'a, R: ModelRepository<Field, E>, E: Send + 'static> JournalProvider<'a, R, E> {
+    pub fn new(queue: &'a CommandQueue<Field, E>, store: &'a Mutex<R>,
+        listener: &'a mut dyn FnMut(&AggregateResult<Field>)) -> Self
+    {
+        Self { queue, store, listener }
+    }
+
+    pub fn record(self, input: Record, metadata: Command, ct: &Cancellation)
+        -> Result<Completion<Field, E>, DeliveryError<E>>
+    {
+        // A poisoned store cannot accept work. No admission or decision in this branch.
+        let mut reader = self.store.lock().map_err(|_| DeliveryError::Closed)?;
+        provider::submit(self.queue, &mut *reader, self.listener, input, metadata, ct)
+    }
+}

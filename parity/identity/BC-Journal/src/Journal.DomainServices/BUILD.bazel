@@ -2,8 +2,8 @@ load("@rattle//bazel:rules.bzl", "rattle_library")
 
 rattle_library(
     name = "journal_services",
-    root = "provider.rt",
-    srcs = ["provider.rt"],
+    root = "JournalProvider.rt",
+    srcs = ["JournalProvider.rt", "provider.rt"],
     deps = [
         "@rattle//library/std",
         "//seedworks:dtf_seedworks",

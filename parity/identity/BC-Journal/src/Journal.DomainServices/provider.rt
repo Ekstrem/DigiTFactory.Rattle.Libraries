@@ -1,5 +1,3 @@
-#![dialect(Rust)]
-
 use dtf_eventbus::{AggregateProvider, CommandQueue, Completion, DeliveryError};
 use dtf_seedworks::{AggregateResult, Cancellation, Command, ModelRepository, Version};
 use journal_contracts::Record;

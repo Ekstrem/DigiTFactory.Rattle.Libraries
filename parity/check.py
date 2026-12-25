@@ -12,11 +12,13 @@ from pathlib import Path
 from contracts import inventory as compiler_probes
 import adapters
 import aggregates
+import application
 import completion
 import decisions
 import descriptors
 import factories
 import field_ports
+import handler_logic
 import identity
 import infrastructure
 import layout
@@ -24,6 +26,7 @@ import markers
 import mutability
 import notifiers
 import providers
+import query_ports
 import reachability
 import resilience
 from live import live_tests
@@ -136,9 +139,10 @@ def report(cases, gates, diagnostics):
     registration, ports = providers.inventory(), infrastructure.inventory()
     decorators, buses = notifiers.inventory(), adapters.inventory()
     fields, paths = field_ports.inventory(), reachability.inventory()
+    handlers, logic, readers = application.inventory(), handler_logic.inventory(), query_ports.inventory()
     for group in (shape_probes(), identity.inventory(), suites.inventory(), decisions.inventory(),
                   resilience.inventory(), delivery, types, members, models, results, rules, modules, registration, ports,
-                  decorators, buses, fields, paths):
+                  decorators, buses, fields, paths, handlers, logic, readers):
         require(not (clients.keys() & group.keys()), 'Duplicate analyzer clients')
         clients.update(group)
     identity_gates = {}
@@ -207,10 +211,16 @@ def report(cases, gates, diagnostics):
             '//parity/field_ports:field_clients', 'analyzers.test_field_ports',
             '//parity/reachability:reach_api', 'analyzers.test_reachability',
             '//parity/dispatch:dtf_dispatch_clients', '//parity/dispatch:dispatch_test',
+            '//parity/application:handler_clients', 'analyzers.test_application',
+            '//parity/handler_logic:logic_clients', 'analyzers.test_handler_logic',
+            '//parity/query_ports:query_clients', 'analyzers.test_query_ports',
             '-m analyzers.reachability "$service" "$RUNNER_TEMP/journal.jsonl" --entry journal_api::Api::handle '
-            '--require journal_services::submit',
+            '--require journal_services::JournalProvider::new --require journal_services::JournalProvider::record '
+            '--require journal_services::provider::submit',
             '-m analyzers.provider "$service/src/Journal.DomainServices/provider.rt" --domain-crate journal_domain '
             '--contracts-crate journal_contracts --entry submit=Record:record:expected',
+            '-m analyzers.application "$service/src/Journal.Application/handlers.rt" --services-crate journal_services '
+            '--contracts-crate journal_contracts --command record=Record:JournalProvider:record --query query',
             '-m analyzers.layout "$service/src/Journal.Domain"', '-m analyzers.layout parity/transitions/BC-Ledger/src/Ledger.Domain',
             '-m analyzers --require-context --require-operations parity/transitions/BC-Ledger/src/Ledger.Domain',
             '//parity/transitions/BC-Ledger/src/Ledger.Domain.Tests:domain_test',
@@ -222,7 +232,8 @@ def report(cases, gates, diagnostics):
             'parity/naming/verify.py "$RUNNER_TEMP/naming.log"')), 'Missing analyzer client or coverage controls')
     verifier = (ROOT / 'compat/analyzers/verify.py').read_text(encoding='utf-8')
     for mode, name in (('resilience', 'Resilience'), ('completion', 'Completion'), ('domain-types', 'DomainType'),
-                       ('factories', 'Factory'), ('specifications', 'Specification'), ('services', 'Services')):
+                       ('factories', 'Factory'), ('specifications', 'Specification'), ('services', 'Services'),
+                       ('application', 'Application')):
         require('--' + mode in verifier and (ROOT / f'compat/analyzers/{name}Controls.cs').is_file(),
                 f'Missing .NET {mode} controls')
     require({'005', '006', '007', '010', '011', '012', '013', '014', '015', '020'} <= partial.keys(),
@@ -256,13 +267,23 @@ def report(cases, gates, diagnostics):
     for package, cases_for_gate, expected in (
             ('notifiers', decorators, {'допуск': 5, 'отказ': 12}), ('adapters', buses, {'допуск': 10, 'отказ': 15}),
             ('field_ports', fields, {'допуск': 2, 'отказ': 6}),
+            ('application', handlers, {'допуск': 6, 'отказ': 22, 'предупреждение': 1}),
+            ('handler_logic', logic, {'допуск': 10, 'отказ': 25}), ('query_ports', readers, {'допуск': 15, 'отказ': 20}),
             ('reachability', paths, {'допуск': 5, 'предупреждение': 7, 'не определено': 2})):
         require(Counter(kind for _, kind, _ in cases_for_gate.values()) == expected
                 and (HERE / package / 'BUILD.bazel').is_file()
                 and (ROOT / 'analyzers' / f'test_{package}.py').is_file(), f'Missing {package} clients or tests')
-    for key, (numbers, _, _) in {**registration, **ports, **decorators, **buses, **fields, **paths}.items():
+    for key, (numbers, _, _) in {**registration, **ports, **decorators, **buses, **fields, **paths,
+                                 **handlers, **logic, **readers}.items():
         for number in numbers:
-            require(partial.get(number, [])[1:].count('analyze::' + key) == 1, f'Missing service witness: {key}')
+            require(partial.get(number, [])[1:].count('analyze::' + key) == 1, f'Missing QG-{number} witness: {key}')
+    for name, numbers in (
+            ('handler_propagates_load_and_admission_cancellation_separately', ('202', '210')),
+            ('handler_forwards_command_and_returns_the_actual_writer_error', ('202', '210')),
+            ('command_and_query_posts_use_distinct_ports', ('202', '204', '211', '212'))):
+        witness = 'journal_integration_tests::' + name
+        require(witness in native and all(partial.get(n, [])[1:].count(witness) == 1 for n in numbers),
+                f'Missing handler execution witness: {witness}')
     dispatch = {'notifier_preserves_each_original_decision': ('103',),
                 'dispatch_saves_success_and_warning_once_and_skips_refusal': ('104', '112'),
                 'dispatch_propagates_stale_write_without_projecting': ('104', '111'),
@@ -357,6 +378,12 @@ def report(cases, gates, diagnostics):
         'и две неопределённые ссылки. Для [Journal](../analyzers/test_reachability.py) дополнительно нужен путь '
         'от API до submit по рабочим модулям и зависимостям запроса Bazel. У QG-108 нет Roslyn ID. '
         'Недостижимость от указанных корней не доказывает отсутствие вызовов вне этого графа.', '',
+        f'[Application](../analyzers/application.py): [обработчики](application) — {len(handlers)}, '
+        f'[доменная логика](handler_logic) — {len(logic)}, [чтение](query_ports) — {len(readers)}. '
+        '[90 контрольных компиляций Roslyn](../compat/analyzers/ApplicationControls.cs) проверяют 108 диагностик '
+        'всех десяти анализаторов Application; это не xUnit и не проверка JWT или MediatR. '
+        '[JournalProvider](identity/BC-Journal/src/Journal.DomainServices/JournalProvider.rt) освобождает блокировку до '
+        'ожидания ответа. CI требует три пути: создание провайдера, обработка команды, делегирование в submit.', '',
         f'[Подтверждение записи](completion/__init__.py): основные клиенты QG-110/111/612 — {len(delivery)}. '
         '[18 компиляций Roslyn](../compat/analyzers/CompletionControls.cs) подтверждают: исходный QG110 '
         'ищет вызов GetAggregateAsync по имени и не замечает потери completion. Для QG-111 в исходнике нет '
@@ -441,12 +468,15 @@ def report(cases, gates, diagnostics):
             require(len(set(names)) >= 2 and note, f'Need controls: QG-{number}')
             if number in ('002', '003', '004', '005', '006', '007', '010', '011', '012', '013', '014', '015',
                           '016', '017', '020', '023', '024', '025',
-                          '101', '102', '103', '104', '105', '106', '108', '109', '110', '111', '112', '410', '602', '603',
+                          '101', '102', '103', '104', '105', '106', '108', '109', '110', '111', '112',
+                          '202', '203', '204', '210', '211', '212', '213', '410', '602', '603',
                           '609', '610', '611', '612', '613', '614', '615', '616', '619', '706', '707'):
                 kinds = {clients[name.removeprefix('analyze::')][1] for name in names if name.startswith('analyze::')}
                 expected = {'допуск', 'предупреждение' if number in ('108', '110') else 'отказ'}
                 if number == '108':
                     expected.add('не определено')
+                if number == '210':
+                    expected.add('предупреждение')
                 if number in ('706', '707'):
                     expected.add('вне области')
                 require(kinds == expected, f'Need analyzer controls {expected}: QG-{number}')

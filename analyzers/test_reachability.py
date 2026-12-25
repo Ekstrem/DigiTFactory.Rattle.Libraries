@@ -16,13 +16,14 @@ from .test_dependencies import (_synthetic, _lines, _attr, ROOT, API, SERVICES, 
 START = 'journal_api::Api::handle'
 JOURNAL = ['journal_api::Program::Program::handle', 'journal_api::Program::Program::dispatch',
            'journal_api::CommandController::CommandController::post', 'journal_application::record',
-           'journal_services::submit']
+           'journal_services::JournalProvider::record', 'journal_services::provider::submit']
+CONSTRUCTOR = 'journal_services::JournalProvider::new'
 
 
 def journal_rows():
     rows = _synthetic()
     _attr(rows, APPLICATION, 'root')['stringValue'] = APPLICATION.partition(':')[0] + ':handlers.rt'
-    _attr(rows, API)['stringListValue'].append(APPLICATION)
+    _attr(rows, API)['stringListValue'].extend([APPLICATION, SERVICES])
     _attr(rows, APPLICATION)['stringListValue'].append(SERVICES)
     return rows
 
@@ -53,13 +54,15 @@ class Reachability(unittest.TestCase):
 
     def test_multifile_journal_reaches_provider_only_through_command_branch(self):
         report = self.journal()
-        self.assertEqual(report, {'entries': JOURNAL[:1], 'paths': {JOURNAL[-1]: JOURNAL}, 'diagnostics': [], 'gaps': []})
+        self.assertEqual(report, {'entries': JOURNAL[:1], 'paths': {JOURNAL[-1]: JOURNAL, JOURNAL[-2]: JOURNAL[:-1],
+                          CONSTRUCTOR: JOURNAL[:3] + [CONSTRUCTOR]}, 'diagnostics': [], 'gaps': []})
         for name in ('journal_api::Api::new', 'journal_api::Read::post', 'journal_api::routes'):
             report = self.journal(entries=[name])
             self.assertEqual((report['paths'], report['gaps']), ({}, []))
-            issue, = report['diagnostics']
+            self.assertCountEqual([d['symbol'] for d in report['diagnostics']], [*JOURNAL[-2:], CONSTRUCTOR])
+            issue, = (d for d in report['diagnostics'] if d['symbol'] == JOURNAL[-1])
             self.assertEqual((issue['id'], issue['severity'], issue['symbol'], issue['line'], issue['column']),
-                             ('QG108', 'warning', JOURNAL[-1], 8, 8))
+                             ('QG108', 'warning', JOURNAL[-1], 6, 8))
             self.assertIn('02-domainservices.md#qg-108', issue['help_uri'])
             self.assertEqual(issue['path'], 'src/Journal.DomainServices/provider.rt')
 
@@ -83,25 +86,29 @@ class Reachability(unittest.TestCase):
 
     def test_mutated_journal_cannot_use_tests_or_the_other_post(self):
         for filename, before, after in (
-                ('handlers.rt', 'journal_services::submit(', 'someone_else::submit('),
+                ('JournalProvider.rt', 'provider::submit(', 'someone_else::submit('),
                 ('handlers.rt', 'pub fn record', '#[cfg(test)] pub fn record'),
                 ('handlers.rt', 'pub fn record', '#[test] pub fn record'),
                 ('Program.rt', 'Write.post(', 'Read.post('),
                 ('Program.rt', 'match Write.post(', 'return Err(400); match Write.post(')):
             with self.subTest(after=after), changed(filename, before, after):
                 report = self.journal()
-                self.assertEqual([d['symbol'] for d in report['diagnostics']], [JOURNAL[-1]])
+                expected = ([JOURNAL[-1]] if filename == 'JournalProvider.rt' else JOURNAL[-2:]
+                            if filename == 'handlers.rt' else [*JOURNAL[-2:], CONSTRUCTOR])
+                self.assertCountEqual([d['symbol'] for d in report['diagnostics']], expected)
                 self.assertFalse(report['gaps'])
 
     def test_macro_callback_closure_and_unknown_receiver_do_not_prove_a_path(self):
         for filename, before, after in (
-                ('handlers.rt', 'journal_services::submit(', 'call!(journal_services::submit, '),
-                ('handlers.rt', 'journal_services::submit(', '|| journal_services::submit('),
+                ('JournalProvider.rt', 'provider::submit(', 'call!(provider::submit, '),
+                ('JournalProvider.rt', 'provider::submit(', '|| provider::submit('),
                 ('Program.rt', 'Write.post(', 'unknown.post(')):
             with self.subTest(after=after), changed(filename, before, after):
                 report = self.journal()
-                self.assertEqual([d['symbol'] for d in report['gaps']], [JOURNAL[-1]])
-                self.assertFalse(report['diagnostics'] or report['paths'])
+                expected = [JOURNAL[-1]] if filename == 'JournalProvider.rt' else [*JOURNAL[-2:], CONSTRUCTOR]
+                self.assertCountEqual([d['symbol'] for d in report['gaps']], expected)
+                self.assertFalse(report['diagnostics'])
+                self.assertNotIn(JOURNAL[-1], report['paths'])
 
     def test_missing_dependency_wrong_root_or_empty_product_is_not_clean(self):
         rows = journal_rows()
@@ -113,7 +120,7 @@ class Reachability(unittest.TestCase):
             _attr(rows, SERVICES, 'root')['stringValue'] = SERVICES.partition(':')[0] + ':' + root
             with self.subTest(root=root), self.assertRaises(ValueError):
                 self.journal(rows)
-        with changed('provider.rt', 'pub fn submit', '#[test] fn submit'), self.assertRaisesRegex(ValueError, 'at least one'):
+        with changed('JournalProvider.rt', '#![dialect(Rust)]', '#![cfg(test)]'), self.assertRaisesRegex(ValueError, 'at least one'):
             self.journal()
 
     def test_test_only_and_private_or_duplicate_entries_are_rejected(self):
@@ -127,7 +134,7 @@ class Reachability(unittest.TestCase):
                 ('lib.rt', 'mod Program;', '#[path="X.rt"] mod Program;'),
                 ('Program.rt', 'fn dispatch(', '#[cfg(target_os="linux")] fn dispatch('),
                 ('handlers.rt', 'use journal_domain::Field;', 'use journal_domain::*;'),
-                ('handlers.rt', 'let pending = {', 'fn local() {} let pending = {'),
+                ('handlers.rt', 'let pending = ', 'fn local() {} let pending = '),
                 ('handlers.rt', '#![dialect(Rust)]', '// <auto-generated>')):
             with self.subTest(after=after), changed(filename, before, after), self.assertRaises(ValueError):
                 self.journal()
@@ -141,7 +148,9 @@ class Reachability(unittest.TestCase):
                 with redirect_stdout(out), redirect_stderr(err):
                     rc = graph.main([str(ROOT), str(query), '--entry', entry, *options])
                 return rc, out.getvalue(), err.getvalue()
-            self.assertEqual(invoke(START), (0, 'QG108: ' + ' -> '.join(JOURNAL) + '\n', ''))
+            rc, out, err = invoke(START)
+            self.assertEqual((rc, err), (0, ''))
+            self.assertIn('QG108: ' + ' -> '.join(JOURNAL) + '\n', out)
             self.assertEqual(invoke(START, '--require', JOURNAL[-1])[0], 0)
             self.assertEqual(invoke(START, '--require', 'journal_services::old')[0], 2)
             self.assertEqual(invoke('journal_api::Read::post', '--require', JOURNAL[-1])[0], 2)
@@ -153,7 +162,7 @@ class Reachability(unittest.TestCase):
             with changed('Program.rt', 'Write.post(', 'unknown.post('):
                 rc, out, err = invoke(START, '--json')
                 self.assertEqual((rc, err), (2, ''))
-                self.assertEqual(json.loads(out)['gaps'][0]['symbol'], JOURNAL[-1])
+                self.assertIn(JOURNAL[-1], [g['symbol'] for g in json.loads(out)['gaps']])
                 self.assertIn('incomplete:', invoke(START)[2])
 
 

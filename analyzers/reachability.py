@@ -315,7 +315,7 @@ def main(argv=None):
     parser.add_argument('root', type=Path)
     parser.add_argument('query', type=Path)
     parser.add_argument('--entry', required=True, action='append', metavar='journal_api::Api::handle')
-    parser.add_argument('--require', action='append', default=[], metavar='journal_services::submit',
+    parser.add_argument('--require', action='append', default=[], metavar='journal_services::provider::submit',
                         help='require a direct path to this canonical function as a separate CI assertion')
     parser.add_argument('--json', action='store_true')
     args = parser.parse_args(argv)

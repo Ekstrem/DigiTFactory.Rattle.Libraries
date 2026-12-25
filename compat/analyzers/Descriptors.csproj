@@ -8,6 +8,10 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="$(DtfSource)/Testing/AggregateCoverage.cs" Link="Original/AggregateCoverage.cs" />
+    <!-- Compile the real command/query markers and opt-out attribute in the Roslyn controls. -->
+    <EmbeddedResource Include="$(DtfSource)/Source/TacticalPatterns/ICommandHandler.cs" LogicalName="ICommandHandler.cs" />
+    <EmbeddedResource Include="$(DtfSource)/Source/TacticalPatterns/IQueryHandler.cs" LogicalName="IQueryHandler.cs" />
+    <EmbeddedResource Include="$(DtfSource)/Source/TacticalPatterns/CommandHandlerNoAggregateAttribute.cs" LogicalName="CommandHandlerNoAggregateAttribute.cs" />
     <!-- Reuse Roslyn from the tested build, not a second package resolution. -->
     <Reference Include="Microsoft.CodeAnalysis" HintPath="$(AnalyzerBin)/Microsoft.CodeAnalysis.dll" />
     <Reference Include="Microsoft.CodeAnalysis.CSharp" HintPath="$(AnalyzerBin)/Microsoft.CodeAnalysis.CSharp.dll" />

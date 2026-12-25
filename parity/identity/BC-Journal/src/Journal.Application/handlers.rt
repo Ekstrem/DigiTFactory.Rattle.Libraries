@@ -1,19 +1,16 @@
 #![dialect(Rust)]
 
-use dtf_eventbus::{CommandQueue, DeliveryError, Receipt};
-use dtf_seedworks::{AggregateResult, Cancellation, Command, Guid, ModelRepository, ReadRepository, Row, StoreError};
+use dtf_eventbus::{DeliveryError, Receipt};
+use dtf_seedworks::{Cancellation, Command, Guid, ModelRepository, ReadRepository, Row, StoreError};
 use journal_contracts::Record;
 use journal_domain::Field;
-use std::sync::Mutex;
+use journal_services::JournalProvider;
 
-pub fn record<E: Send + 'static, R: ModelRepository<Field, E>>(queue: &CommandQueue<Field, E>, store: &Mutex<R>,
-    listener: &mut dyn FnMut(&AggregateResult<Field>), input: Record, metadata: Command, ct: &Cancellation)
+pub fn record<E: Send + 'static, R: ModelRepository<Field, E>>(
+    provider: JournalProvider<'_, R, E>, input: Record, metadata: Command, ct: &Cancellation)
     -> Result<Receipt<Field>, DeliveryError<E>>
 {
-    let pending = {
-        let mut reader = store.lock().unwrap();
-        journal_services::submit(queue, &mut *reader, listener, input, metadata, ct)?
-    };
+    let pending = provider.record(input, metadata, ct)?;
     pending.wait()
 }
 

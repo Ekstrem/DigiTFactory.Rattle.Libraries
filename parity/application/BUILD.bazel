@@ -1,0 +1,17 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "handler_clients",
+    root = "lib.rt",
+    srcs = ["lib.rt", "handlers.rt"],
+    deps = [
+        "@rattle//library/std",
+        "//seedworks:dtf_seedworks",
+        "//eventbus:dtf_eventbus",
+        "//parity/identity/BC-Journal/src/Journal.Domain:journal_domain",
+        "//parity/identity/BC-Journal/src/Journal.DomainServices:journal_services",
+        "//parity/identity/BC-Journal/src/Journal.InternalContracts:journal_contracts",
+    ],
+    testonly = True,
+    tags = ["manual"],
+)
