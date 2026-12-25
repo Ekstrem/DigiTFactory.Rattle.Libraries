@@ -37,6 +37,11 @@ jobs:
     env:
       LIBRARIES: //seedworks:dtf_seedworks //eventbus:dtf_eventbus //testing:dtf_testing //serialization:dtf_serialization //transport:dtf_transport //crosscutting:dtf_crosscutting
     steps:
+      - name: Install system headers for the hosted JWT check
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends libjose-dev
+          dpkg-query -W libjose-dev libjansson-dev libssl-dev
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: dtf
@@ -133,7 +138,7 @@ jobs:
             analyzers.test_domain_types analyzers.test_factories analyzers.test_validators analyzers.test_layout analyzers.test_transitions analyzers.test_provider analyzers.test_infrastructure \
             analyzers.test_notifiers analyzers.test_adapters analyzers.test_field_ports analyzers.test_reachability \
             analyzers.test_application analyzers.test_handler_logic analyzers.test_query_ports analyzers.test_dto analyzers.test_actor \
-            analyzers.test_read_models analyzers.test_projections analyzers.test_actions analyzers.test_composition analyzers.test_bearer
+            analyzers.test_read_models analyzers.test_projections analyzers.test_actions analyzers.test_composition analyzers.test_bearer analyzers.test_trace
           "$py" -m analyzers.bearer bearer/src/livehost.rt --issuer https://issuer.example --audience records --path /records --post records.write --get records.read --deny-warnings
       - name: Run native Rattle tests without proofs
         working-directory: dtf
@@ -147,6 +152,7 @@ jobs:
           py="$RUNNER_TEMP/analysis/bin/python"
           service=parity/identity/BC-Journal
           "$py" -m analyzers.coverage "$service/src/Journal.Domain.Tests" --domain-crate journal_domain --test-crate dtf_journal_domain_tests --log "$RUNNER_TEMP/native.log"
+          "$py" -m analyzers.trace "$service" "$RUNNER_TEMP/journal.jsonl" --contract "$service/trace.json" --log "$RUNNER_TEMP/native.log"
           "$py" -m analyzers.coverage parity/transitions/BC-Ledger/src/Ledger.Domain.Tests --domain-crate ledger_domain --transitions --test-crate dtf_ledger_domain_tests --log "$RUNNER_TEMP/native.log"
           ../bazel test --color=no --curses=no --nocache_test_results --test_output=all //parity/naming:naming_tests 2>&1 | tee "$RUNNER_TEMP/naming.log"
           "$py" parity/naming/verify.py "$RUNNER_TEMP/naming.log"
@@ -192,9 +198,6 @@ jobs:
         working-directory: dtf
         run: |
           ulimit -c 0
-          sudo apt-get -o Acquire::Retries=3 update -qq
-          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends libjose-dev
-          dpkg-query -W libjose-dev libjansson-dev libssl-dev
           ../bazel build //bearer:live
           python3 parity/bearer.py bazel-bin/bearer/live
       - name: Run all six original CrossCutting Fact bodies directly and check concurrent cancellation

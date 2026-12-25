@@ -249,7 +249,17 @@ def report(cases, gates, diagnostics):
             all(Counter(partial.get(n, [])[1:]) == Counter(keys) for n, keys in [
                 ('403', actions), ('404', wired), ('405', delivery), ('406', delivery | subscriptions | {subscribed})]),
             'Missing API dispatch or composition controls')
-    for analyzer, controls in [('bearer', ['strict_host_and_different_policy', 'registration', 'protected_dispatch', 'warning_cli']),
+    witnesses = {'journal_integration_tests::' + name for name in (
+        'http_trace_record_delta_to_find_response', 'query_response_preserves_the_public_columns_of_the_committed_view',
+        'http_record_and_find_enforce_grants_and_preserve_read_only_state')}
+    trace = json.loads((HERE / 'identity/BC-Journal/trace.json').read_text(encoding='utf-8'))
+    require(len(trace) == 13 and trace['event']['changedVO'] == 'Amount' and trace['handled']['command'] == 'Record'
+            and Counter(partial.get('601', [])[1:]) == Counter(witnesses) and witnesses <= native.keys()
+            and 'analyzers.test_trace' in workflow and '-m analyzers.trace "$service" "$RUNNER_TEMP/journal.jsonl" '
+            '--contract "$service/trace.json" --log "$RUNNER_TEMP/native.log"' in workflow,
+            'Missing Journal trace contract, analyzer or native results')
+    for analyzer, controls in [('trace', ['journal_links', 'routes_and_responses', 'delta_and_view', 'native_evidence']),
+                               ('bearer', ['strict_host_and_different_policy', 'registration', 'protected_dispatch', 'warning_cli']),
                                ('actions', ['journal_and_catalog', 'real_api_mutations', 'parser_boundaries_and_disguised_sites']),
                                ('composition', ['graph', 'store_bindings', 'bus_and_receipt', 'projection_and_connection'])]:
         tests = (ROOT / f'analyzers/test_{analyzer}.py').read_text(encoding='utf-8')
@@ -471,6 +481,11 @@ def report(cases, gates, diagnostics):
         f'вариантов Authorization × POST/GET, из них {len(bearer.INVALID)} невалидных. [Библиотека](../bearer/src/lib.rt) '
         'использует [libjose](../bearer/verify.c). Это выбранный профиль RS256, не порт готового JwtBearer из .NET или '
         'смена контрактов Journal. QG-614 не проверяет JWT.', '',
+        f'QG-601: {len(trace)} разделов [технического контракта Journal](identity/BC-Journal/trace.json). '
+        '[Проверка](../analyzers/trace.py) требует граф зависимостей, согласованные исходники и лог нативных тестов. '
+        '[Подмены](../analyzers/test_trace.py) не считаются компилируемыми клиентами. '
+        'Три записи через HTTP: 17 → 17 → 23 при версиях 42 → 50 → 93. Второе событие не меняет Amount. '
+        'Стенд работает с памятью и не заменяет сверку с пятью канвасами реального сервиса.', '',
         '[SnapshotAfterN и StateOnly](../postgres/src/live_strategy.rt) добавляют проверки сверх исходного xUnit. '
         'В .NET на этой ревизии восстановление обеих стратегий не закончено. [Обмен с EF](../compat/postgres/Program.cs) '
         'проверяет исходные таблицы и новый явный контракт AggregateJson v1, а не несуществующий .NET-десериализатор агрегата. '

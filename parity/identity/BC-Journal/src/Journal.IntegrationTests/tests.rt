@@ -367,3 +367,127 @@ fn http_health_observes_failure_and_recovery_without_command_access() {
     assert!(view.lock().unwrap().keys.is_empty());
     assert!(view.lock().unwrap().inner.rows().is_empty());
 }
+
+#[test]
+fn http_trace_record_delta_to_find_response() {
+    let id = [1; 16];
+    let store = Arc::new(Mutex::new(Journal::<Field>::new()));
+    let view = Arc::new(Mutex::new(Meter { inner: amounts(), keys: Vec::new() }));
+    let writer = store.clone();
+    let worker = view.clone();
+    let (written, saved) = mpsc::channel();
+    let (release, permit) = mpsc::channel();
+    let (projected, applied) = mpsc::channel();
+    let queue = CommandQueue::start(1,
+        move |event: &DomainEvent<Field>| {
+            writer.lock().unwrap().append(event)?;
+            written.send(event.clone()).unwrap();
+            Ok(())
+        },
+        move |event| {
+            permit.recv_timeout(Duration::from_secs(10)).unwrap();
+            worker.lock().unwrap().inner.apply(event)?;
+            projected.send(event.clone()).unwrap();
+            Ok(())
+        },
+        |_, _| panic!("projection failed"),
+    ).unwrap();
+    let (observed, decisions) = mpsc::channel();
+    let mut stamps = 0usize;
+    let mut reads = Vec::new();
+    let mut previous = Model::<Field>::empty(id);
+    {
+        let mut listener = move |r: &AggregateResult<Field>| {
+            observed.send((r.before().clone(), r.candidate().clone(), r.event().unwrap().clone())).unwrap();
+        };
+        let mut clock = || {
+            let next = [([11; 16], 42), ([12; 16], 50), ([13; 16], 93)][stamps];
+            stamps += 1;
+            next
+        };
+        let mut probe = |_: &Cancellation| panic!("unexpected readiness probe");
+        let api = Api::new(&queue, &*store, &*view, &mut listener, authenticate, &mut clock,
+            |error| *error == FixtureError::VersionConflict, &mut probe).unwrap();
+        let mut client = WebApplicationFactory::new(Host(api));
+        let mut prior_body = Vec::new();
+        for (expected, version, token, amount, delta) in [
+            (0, 42, 11, 17, Some(17)), (42, 50, 12, 17, None), (50, 93, 13, 23, Some(23)),
+        ] {
+            let body = format!("{{\"amount\":{},\"expected\":{}}}", amount, expected);
+            let reply = client.request("POST", RECORD, Some(WRITE), body.as_bytes()).unwrap();
+            assert_eq!(reply.status, 200);
+            assert_eq!(reply.body, format!("{{\"version\":{}}}", version).as_bytes().to_vec());
+            let (before, candidate, decision) = decisions.try_recv().unwrap();
+            let event = saved.try_recv().unwrap();
+            assert_eq!(before, previous);
+            assert_eq!(event, decision);
+            assert_eq!(event.command(), &Command { name: "Record".to_string(), subject: "Anne".to_string(),
+                version, correlation_token: [token; 16] });
+            assert_eq!(event.acted_on_key(), dtf_seedworks::ComplexKey::new(id, expected, [token; 16]));
+            assert_eq!(event.recorded_key(), dtf_seedworks::ComplexKey::new(id, version, [token; 16]));
+            assert_eq!(event.context(), JournalContext::description());
+            assert_eq!(event.context().name, "Journal");
+            assert_eq!(event.context().microservice_version, 1);
+            assert_eq!(event.outcome(), Outcome::Success);
+            assert_eq!(event.reason(), "");
+            assert_eq!(candidate.key(), event.recorded_key());
+            assert_eq!(candidate.command(), event.command());
+            assert_eq!(candidate.values().len(), 1);
+            let key = "Amount".to_string();
+            assert_eq!(candidate.values().get(&key), Some(&Some(Field::create_instance(amount))));
+            assert_eq!(store.lock().unwrap().load(id).unwrap(), candidate);
+            if delta.is_some() {
+                assert_eq!(event.changes(), candidate.values());
+            } else {
+                assert!(event.changes().is_empty());
+            }
+            assert_eq!(decode(&event).unwrap().amount, delta);
+
+            // The writer acknowledged the new version, but Find still sees only the old MV.
+            assert_eq!(view.lock().unwrap().keys, reads);
+            let early = client.request("POST", FIND, Some(READ), FILTER).unwrap();
+            assert_eq!(early.status, if expected == 0 { 404 } else { 200 });
+            assert_eq!(early.body, prior_body);
+            reads.push(id);
+            assert_eq!(view.lock().unwrap().keys, reads);
+            release.send(()).unwrap();
+            assert_eq!(applied.recv_timeout(Duration::from_secs(5)).unwrap(), event);
+            let rows = view.lock().unwrap().inner.rows().clone();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows.get(&id), Some(&(version, amount)));
+
+            // The ID is the lookup key, not a public column of Found.
+            prior_body = format!("{{\"amount\":{},\"version\":{}}}", amount, version).as_bytes().to_vec();
+            for _ in 0..2 {
+                let found = client.request("POST", FIND, Some(READ), FILTER).unwrap();
+                assert_eq!(found.status, 200);
+                assert_eq!(found.body, prior_body);
+                reads.push(id);
+                assert_eq!(view.lock().unwrap().keys, reads);
+            }
+            assert_eq!(view.lock().unwrap().inner.rows(), &rows);
+            assert_eq!(store.lock().unwrap().load(id).unwrap(), candidate);
+            previous = candidate;
+        }
+        expect_failure(&mut client, "POST", RECORD, Some(READ), NEW, 403);
+        expect_failure(&mut client, "POST", FIND, Some(WRITE), FILTER, 403);
+        assert_eq!(view.lock().unwrap().keys, reads);
+        expect_failure(&mut client, "POST", FIND, Some(READ), br#"{"minimum":24}"#, 404);
+        reads.push(id);
+        expect_failure(&mut client, "POST", "/api/v1/queries/records/09090909-0909-0909-0909-090909090909",
+            Some(READ), FILTER, 404);
+        reads.push([9; 16]);
+    }
+    queue.shutdown();
+    assert_eq!(stamps, 3);
+    assert!(matches!(decisions.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+    assert!(matches!(saved.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+    assert!(matches!(applied.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+    assert_eq!(store.lock().unwrap().len(), 3);
+    assert_eq!(store.lock().unwrap().load(id).unwrap(), previous);
+    let live = view.lock().unwrap();
+    assert_eq!(live.keys, reads);
+    let mut clean = amounts();
+    store.lock().unwrap().rebuild(&mut clean).unwrap();
+    assert_eq!(live.inner.rows(), clean.rows());
+}

@@ -28,7 +28,7 @@ def verify_catalog(gates, diagnostics, revision):
         if (code != item.id or number not in gates or (item.assembly is None and number in diagnostics
                 and not (code == 'QG025W' and item.severity == 'warning'))):
             raise ValueError(f'Invalid catalog key: {code}')
-        if code in ('QG019', 'QG022', 'QG108', 'QG205', 'QG403', 'QG404', 'QG405', 'QG406', 'QG408', 'QG501', 'QG502', 'QG605'):
+        if code in ('QG019', 'QG022', 'QG108', 'QG205', 'QG403', 'QG404', 'QG405', 'QG406', 'QG408', 'QG501', 'QG502', 'QG601', 'QG605'):
             expected = 'warning' if gates[number][2] in ('🟡', '🟠') else 'error'
             if item.assembly is not None or item.severity != expected:
                 raise ValueError(f'Invalid external gate severity: {code}')

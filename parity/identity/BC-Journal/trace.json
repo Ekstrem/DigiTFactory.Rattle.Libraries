@@ -1,0 +1,15 @@
+{
+  "context": {"name": "Journal", "version": "1"},
+  "handled": {"command": "Record", "operation": "journal_domain::record", "expected": "Record.expected", "input": "Record.amount"},
+  "command": {"operationId": "Record", "method": "POST", "uri": "/api/v1/commands/records/{id}", "apiVersion": "1.0.0", "role": "Command", "resource": "records"},
+  "Record": {"id": "Guid", "expected": "i64", "amount": "i32"},
+  "Recorded": {"version": "i64"},
+  "event": {"envelope": "DomainEvent<Field>", "command": "Record", "changedVO": "Amount", "decoded": "AmountDeltaEvent.amount"},
+  "AmountDeltaEvent": {"amount": "i32?"},
+  "projection": {"factory": "journal_storage::amounts", "key": "Row.id", "absent": "preserve", "null": "InvalidDelta", "amount": "Row.data", "version": "Row.version"},
+  "RecordReadModel": {"amount": "i32", "version": "i64"},
+  "query": {"operationId": "Find", "method": "POST", "uri": "/api/v1/queries/records/{id}", "apiVersion": "1.0.0", "role": "QueryFilter", "resource": "records", "schema": "Filter"},
+  "Find": {"id": "Guid", "minimum": "i32"},
+  "selection": {"amount": "RecordReadModel.amount", "version": "RecordReadModel.version", "filter": "amount >= Find.minimum"},
+  "Found": {"amount": "i32", "version": "i64"}
+}
