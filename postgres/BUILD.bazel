@@ -20,7 +20,8 @@ rattle_library(
     visibility = ["//visibility:public"],
 )
 
-# A caller with only the platform and std as direct dependencies. No FFI here.
+# Private example linked by the hosted executable. Its generated foreign
+# shims and link rules do not inherit testonly in the pinned Rattle release.
 rattle_library(
     name = "live_program",
     root = "src/liveprogram.rt",
@@ -29,7 +30,8 @@ rattle_library(
         "@rattle//library/std", "//seedworks:dtf_seedworks", "//eventbus:dtf_eventbus",
         "//serialization:dtf_serialization", ":dtf_postgres",
     ],
-    testonly = True,
+    visibility = ["//visibility:private"],
+    tags = ["manual"],
 )
 
 rattle_binary(
@@ -43,6 +45,5 @@ rattle_binary(
     cc_deps = [],
     foreign_stack = 1048576,
     proved = False,
-    testonly = True,
     tags = ["manual"],
 )

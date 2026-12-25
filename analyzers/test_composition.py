@@ -60,6 +60,14 @@ def check_query(rows):
             raise ValueError('Substituted root or missing test companion accepted')
 
 
+def check_link(rows):
+    # This additional CI contract is specific to the hosted PostgreSQL fixture.
+    roots = {}
+    crates = composition.dependencies._rules(_lines(rows), {'//postgres': 'Composition'}, roots=roots)
+    if roots.get('//postgres:live.crate') != 'src/live.rt' or TARGET not in crates['//postgres:live.crate']:
+        raise ValueError('Expected the hosted live binary to link the checked program')
+
+
 class Composition(unittest.TestCase):
     def mutate(self, gate, edits):
         for before, after in edits:
@@ -79,6 +87,25 @@ class Composition(unittest.TestCase):
         self.assertEqual(run(rows, '--query', 'other')[0], 2)
         _attr(rows, TARGET)['stringListValue'].append('//bus:alias')
         self.assertIn('error QG405:', run(rows)[1])
+
+    def test_foreign_binary_links_to_crate_but_owns_tests(self):
+        name = '//postgres:live'
+        root = _crate(TARGET, DEPS, 'src/liveprogram.rt') + _crate(PG, [], 'src/lib.rt')
+        crate, tests = _crate(name, [TARGET, PG], 'src/live.rt')
+        crate['rule']['name'] += '.crate'
+        link = {'type': 'RULE', 'rule': {'name': name, 'ruleClass': '_hosted_binary', 'attribute': [
+            {'name': 'crate', 'type': 'LABEL', 'stringValue': name + '.crate'}]}}
+        for kind in ('_conditional_binary', '_hosted_binary'):
+            link['rule']['ruleClass'] = kind
+            self.assertEqual(run([crate, tests, link] + root)[0], 0)
+            check_link([crate, tests, link] + root)
+        for absent in ([crate, tests], [link, tests], [link, crate]):
+            self.assertEqual(run(absent + root)[0], 2)
+        _attr([crate], name + '.crate')['stringListValue'].remove(TARGET)
+        with self.assertRaisesRegex(ValueError, 'link the checked program'):
+            check_link([crate, tests, link] + root)
+        _attr([link], name, 'crate')['stringValue'] = TARGET
+        self.assertEqual(run(root + [link, tests, crate])[0], 2)
 
     def test_compiled_program_and_explicit_aliases(self):
         for text in (PROGRAM, PROGRAM.replace('ConnectPolicy', 'Policy').replace('ConnectError, Policy,',
@@ -129,5 +156,7 @@ class Composition(unittest.TestCase):
 
 
 if __name__ == '__main__':
-    check_query([json.loads(line) for line in Path(sys.argv[1]).read_text(encoding='utf-8').splitlines()])
+    graph = [json.loads(line) for line in Path(sys.argv[1]).read_text(encoding='utf-8').splitlines()]
+    check_link(graph)
+    check_query(graph)
     print('Composition query OK: six direct dependencies, five edge substitutions and two malformed dumps rejected')
