@@ -58,3 +58,35 @@ pub fn warning_validator(_: &Model<Scalar>, _: &Model<Scalar>) -> Check {
 pub fn replace_amount(old: &Model<Scalar>, amount: i32) -> Model<Scalar> {
     old.clone().with("Amount", Some(Scalar::Int(amount)))
 }
+
+use dtf_seedworks::{AggregateOperation, BusinessOperationAssertion, BusinessOperationSpecification,
+    BusinessOperationValidator, SpecificationFailure};
+
+struct NewerValidator;
+impl BusinessOperationSpecification<Scalar> for NewerValidator {
+    fn is_satisfied_by(&self, before: &Model<Scalar>, next: &Model<Scalar>) -> bool {
+        next.key().version > before.key().version
+    }
+    fn failure(&self) -> SpecificationFailure {
+        SpecificationFailure::Exception("non-increasing version".to_string())
+    }
+}
+impl BusinessOperationValidator<Scalar> for NewerValidator {}
+
+struct NamedAssertion;
+impl BusinessOperationSpecification<Scalar> for NamedAssertion {
+    fn is_satisfied_by(&self, _: &Model<Scalar>, next: &Model<Scalar>) -> bool {
+        !next.command().name.is_empty()
+    }
+    fn failure(&self) -> SpecificationFailure {
+        SpecificationFailure::WithWarnings("name missing".to_string())
+    }
+}
+impl BusinessOperationAssertion<Scalar> for NamedAssertion {}
+
+pub fn typed_rules(old: &Model<Scalar>, next: &Model<Scalar>) -> AggregateResult<Scalar> {
+    AggregateOperation::commit(old, next)
+        .validator(&NewerValidator)
+        .assertion(&NamedAssertion)
+        .finish()
+}

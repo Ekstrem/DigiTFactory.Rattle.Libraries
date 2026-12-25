@@ -48,6 +48,10 @@ class Identity(unittest.TestCase):
                 args = ['--project', 'Journal.Domain'] if key == 'project_only' else []
                 if key in ('no_marker', 'no_description'):
                     args.append('--require-context')
+                if key == 'journal_context':
+                    # The operation refers to a validator in an explicit sibling module.
+                    path = path.parent
+                    args.extend(['--require-context', '--require-operations'])
                 result = cli(*args, path)
                 self.assertEqual(result.returncode, int(key in expected), result.stderr + result.stdout)
                 self.assertEqual(verdict, 'отказ' if key in expected else 'допуск')
@@ -80,7 +84,9 @@ class Identity(unittest.TestCase):
         [description] = collect(rows, 'descriptions')
         self.assertEqual(description['name'], 'Amount')
         self.assertIn('IJournal', description['traits'])
-        self.assertEqual(len(collect(rows, 'operations')), 1)
+        [operation] = collect(rows, 'operations')
+        self.assertEqual(operation['command'], ['crate::AdvanceValidator::AdvanceValidator'])
+        self.assertEqual(operation['state'], ['positive'])
 
     def test_no_project_does_not_silently_count_as_checked(self):
         result = cli('--suite', 'identity', HERE / 'probes/project_only')

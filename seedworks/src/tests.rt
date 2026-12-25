@@ -523,3 +523,132 @@ fn decorator_observes_each_decision_without_changing_it() {
     assert_eq!(proxy.inner.calls, 3);
     assert_eq!(log.get(), 192939);
 }
+
+// Test-only spy: instrumentation is intentionally not a production input VO.
+struct Probe<'a> {
+    log: &'a Cell<i32>,
+    index: i32,
+    expected: Outcome,
+}
+
+impl<'a> crate::BusinessOperationSpecification<Field> for Probe<'a> {
+    fn is_satisfied_by(&self, before: &Model<Field>, candidate: &Model<Field>) -> bool {
+        assert_eq!(before.key().version, 42);
+        assert_eq!(candidate.key().version, 50);
+        self.log.set(self.log.get() * 10 + self.index);
+        self.expected == Outcome::Success
+    }
+
+    fn failure(&self) -> crate::SpecificationFailure {
+        self.log.set(self.log.get() * 10 + 9);
+        match self.expected {
+            Outcome::Exception => crate::SpecificationFailure::Exception(self.index.to_string()),
+            Outcome::WithWarnings => crate::SpecificationFailure::WithWarnings(self.index.to_string()),
+            Outcome::Success => panic!("a satisfied specification must not compute failure"),
+        }
+    }
+}
+impl<'a> crate::BusinessOperationValidator<Field> for Probe<'a> {}
+impl<'a> crate::BusinessOperationAssertion<Field> for Probe<'a> {}
+
+#[test]
+fn typed_command_block_collects_other_command_errors_and_skips_assertions() {
+    let (old, next) = pair();
+    let log = Cell::new(0);
+    let first = Probe { log: &log, index: 1, expected: Outcome::Exception };
+    let second = Probe { log: &log, index: 2, expected: Outcome::WithWarnings };
+    let third = Probe { log: &log, index: 3, expected: Outcome::Exception };
+    let last = Probe { log: &log, index: 4, expected: Outcome::Exception };
+    let pending = crate::AggregateOperation::commit(&old, &next)
+        .validator(&first).validator(&second).validator(&third).assertion(&last);
+    assert_eq!(log.get(), 0);
+    let result = pending.finish();
+    assert_eq!(log.get(), 192939);
+    assert_eq!(result.outcome(), Outcome::Exception);
+    assert_eq!(result.reasons(), &["1".to_string(), "3".to_string()]);
+    assert_eq!(result.before(), &old);
+    assert_eq!(result.candidate(), &next);
+    assert!(result.event().is_none());
+}
+
+#[test]
+fn typed_state_failure_runs_all_assertions_and_suppresses_warnings() {
+    let (old, next) = pair();
+    let log = Cell::new(0);
+    let allowed = Probe { log: &log, index: 1, expected: Outcome::Success };
+    let warning = Probe { log: &log, index: 2, expected: Outcome::WithWarnings };
+    let error = Probe { log: &log, index: 3, expected: Outcome::Exception };
+    let result = crate::AggregateOperation::commit(&old, &next).validator(&allowed).validator(&warning)
+        .assertion(&error).assertion(&warning).assertion(&allowed).finish();
+    assert_eq!(log.get(), 12939291);
+    assert_eq!(result.outcome(), Outcome::Exception);
+    assert_eq!(result.reasons(), &["3".to_string()]);
+    assert!(result.event().is_none());
+}
+
+#[test]
+fn mixed_typed_and_function_rules_preserve_registration_order() {
+    let (old, next) = pair();
+    let log = Cell::new(0);
+    let warn = Probe { log: &log, index: 1, expected: Outcome::WithWarnings };
+    let other = Probe { log: &log, index: 2, expected: Outcome::WithWarnings };
+    let legacy = |_: &Model<Field>, _: &Model<Field>| Check::Warn("legacy".to_string());
+    let result = crate::AggregateOperation::commit(&old, &next)
+        .validate_command(&legacy).validator(&warn).validate_command(&legacy)
+        .validate_state(&legacy).assertion(&other).validate_state(&legacy).finish();
+    assert_eq!(log.get(), 1929);
+    assert_eq!(result.outcome(), Outcome::WithWarnings);
+    assert_eq!(result.reasons(), &["legacy".to_string(), "1".to_string(), "legacy".to_string(),
+                                   "legacy".to_string(), "2".to_string(), "legacy".to_string()]);
+    assert_eq!(result.event().unwrap().reason(), "legacy");
+    assert_eq!(result.event().unwrap().changes(), next.values());
+}
+
+#[test]
+fn typed_only_and_explicit_skips_agree_with_function_predicates() {
+    let (old, next) = pair();
+    let log = Cell::new(0);
+    for expected in [Outcome::Success, Outcome::WithWarnings, Outcome::Exception] {
+        let spec = Probe { log: &log, index: 4, expected };
+        let plain = |_: &Model<Field>, _: &Model<Field>| match expected {
+            Outcome::Success => Check::Pass,
+            Outcome::WithWarnings => Check::Warn("4".to_string()),
+            Outcome::Exception => Check::Block("4".to_string()),
+        };
+        log.set(0);
+        let result = crate::AggregateOperation::commit(&old, &next).validator(&spec).without_state_assertions();
+        equivalent(&result, &commit(&old, &next, Rules::one(&plain), Rules::skip()));
+        assert_eq!(log.get(), if expected == Outcome::Success { 4 } else { 49 });
+        let result = crate::AggregateOperation::commit(&old, &next).without_command_validation().assertion(&spec).finish();
+        equivalent(&result, &commit(&old, &next, Rules::skip(), Rules::one(&plain)));
+        assert_eq!(log.get(), if expected == Outcome::Success { 44 } else { 4949 });
+    }
+}
+
+#[test]
+fn typed_command_input_does_not_enter_the_candidate_or_event() {
+    struct AccessValidator(Field);
+    impl crate::BusinessOperationSpecification<Field> for AccessValidator {
+        fn is_satisfied_by(&self, old: &Model<Field>, next: &Model<Field>) -> bool {
+            self.0 == Field::Enabled(true) && old.key().id == next.key().id
+        }
+        fn failure(&self) -> crate::SpecificationFailure {
+            crate::SpecificationFailure::Exception("access denied".to_string())
+        }
+    }
+    impl crate::BusinessOperationValidator<Field> for AccessValidator {}
+    let (old, next) = pair();
+    for enabled in [false, true] {
+        let access = AccessValidator(Field::Enabled(enabled));
+        let result = crate::AggregateOperation::commit(&old, &next).validator(&access).without_state_assertions();
+        assert_eq!(result.event().is_some(), enabled);
+        assert_eq!(result.candidate(), &next);
+        assert_eq!(result.changes(), next.values());
+        assert_eq!(result.changes().len(), 1);
+        if enabled {
+            assert_eq!(result.event().unwrap().changes(), next.values());
+        } else {
+            assert_eq!(result.reasons(), &["access denied".to_string()]);
+        }
+    }
+}

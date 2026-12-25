@@ -24,9 +24,45 @@ pub enum Check {
     Block(String),
 }
 
-/// Register pure predicates; an input-only VO can be borrowed by a closure.
+/// A failed specification chooses the severity independently of its stage.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SpecificationFailure {
+    Exception(String),
+    WithWarnings(String),
+}
+
+/// Both models are borrowed. `failure` is called only if the predicate fails.
+pub trait BusinessOperationSpecification<V> {
+    fn is_satisfied_by(&self, before: &Model<V>, candidate: &Model<V>) -> bool;
+    fn failure(&self) -> SpecificationFailure;
+}
+
+pub trait BusinessOperationValidator<V>: BusinessOperationSpecification<V> {}
+pub trait BusinessOperationAssertion<V>: BusinessOperationSpecification<V> {}
+
+enum Rule<'a, V> {
+    Predicate(&'a dyn Fn(&Model<V>, &Model<V>) -> Check),
+    Specification(&'a dyn BusinessOperationSpecification<V>),
+}
+
+impl<'a, V> Rule<'a, V> {
+    fn check(&self, old: &Model<V>, next: &Model<V>) -> Check {
+        match self {
+            Self::Predicate(f) => f(old, next),
+            Self::Specification(rule) => {
+                if rule.is_satisfied_by(old, next) { return Check::Pass; }
+                match rule.failure() {
+                    SpecificationFailure::Exception(reason) => Check::Block(reason),
+                    SpecificationFailure::WithWarnings(reason) => Check::Warn(reason),
+                }
+            }
+        }
+    }
+}
+
+/// Register pure predicates; only the staged builder can add typed rules.
 pub struct Rules<'a, V> {
-    checks: Vec<&'a dyn Fn(&Model<V>, &Model<V>) -> Check>,
+    checks: Vec<Rule<'a, V>>,
 }
 
 impl<'a, V> Rules<'a, V> {
@@ -39,13 +75,18 @@ impl<'a, V> Rules<'a, V> {
     }
 
     pub fn and(mut self, check: &'a dyn Fn(&Model<V>, &Model<V>) -> Check) -> Self {
-        self.checks.push(check);
+        self.checks.push(Rule::Predicate(check));
+        self
+    }
+
+    pub(crate) fn add_spec(mut self, spec: &'a dyn BusinessOperationSpecification<V>) -> Self {
+        self.checks.push(Rule::Specification(spec));
         self
     }
 
     fn evaluate(&self, old: &Model<V>, next: &Model<V>, warnings: &mut Vec<String>, errors: &mut Vec<String>) {
-        for check in &self.checks {
-            match check(old, next) {
+        for rule in &self.checks {
+            match rule.check(old, next) {
                 Check::Pass => (),
                 Check::Warn(reason) => warnings.push(reason),
                 Check::Block(reason) => errors.push(reason),

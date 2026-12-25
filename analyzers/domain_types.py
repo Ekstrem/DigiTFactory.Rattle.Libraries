@@ -6,20 +6,40 @@ from pathlib import Path
 
 from . import construction
 from .catalog import diagnostic
-from .syntax import children, field, join, module, mutable, parents, path, position, supertraits, text, walk
+from .syntax import (bare, binding, children, field, join, module, mutable, parents, path, pattern_binding,
+                     position, supertraits, text, uses, walk)
 
 
 MODEL = 'dtf_seedworks::AnemicModel'
 AGGREGATE = 'dtf_seedworks::Aggregate'
 ROOT = 'dtf_seedworks::AggregateRoot'
 VALUE = 'dtf_seedworks::ValueObject'
-SUPERS = {AGGREGATE: MODEL, ROOT: VALUE, 'dtf_seedworks::Entity': VALUE}
+SPECIFICATION = 'dtf_seedworks::BusinessOperationSpecification'
+VALIDATOR = 'dtf_seedworks::BusinessOperationValidator'
+ASSERTION = 'dtf_seedworks::BusinessOperationAssertion'
+ROLES = {'command': VALIDATOR, 'state': ASSERTION}
+SUPERS = {AGGREGATE: MODEL, ROOT: VALUE, 'dtf_seedworks::Entity': VALUE,
+          VALIDATOR: SPECIFICATION, ASSERTION: SPECIFICATION}
 MARKERS = {name.split('::')[-1] for name in {*SUPERS, *SUPERS.values()}}
 GUID = 'dtf_seedworks::Guid'
-EXPORTS = MARKERS | {'Guid', 'AggregateResult'}
+EXPORTS = MARKERS | {'Guid', 'AggregateResult', 'SpecificationFailure', 'Outcome', 'Check'}
 IMPLEMENTATION = {'implementation', 'Implementation'}
 TYPES = ('struct_item', 'enum_item', 'trait_item')
 CELLS = {f'{lib}::cell::{name}' for lib in ('std', 'core') for name in ('Cell', 'RefCell', 'UnsafeCell')}
+
+
+@dataclass
+class Specification:
+    name: str
+    file: Path
+    at: object
+    roles: set
+    methods: list
+    issues: set
+
+    @property
+    def key(self):
+        return self.file, self.name
 
 
 @dataclass
@@ -29,6 +49,45 @@ class TypeInfo:
     non_decision_exports: set = member(default_factory=set)
     # Key by syntax node, not name: different impls may share a method name.
     returns: dict = member(default_factory=dict)
+    # One shared nominal index per explicit module tree. Keep registrations
+    # local to the inspected file so multiple trees cannot satisfy one another.
+    prefix: str = 'crate'
+    names: object = None
+    specifications: dict = member(default_factory=dict)
+    registrations: set = member(default_factory=set)
+    declared: list = member(default_factory=list)
+
+    def specification(self, arg):
+        """Resolve unit, tuple and named forms, or explicit local type annotations."""
+        node = bare(arg)
+        while node and node.type == 'identifier':
+            decl = binding(node)
+            if pattern_binding(node, decl):
+                return None
+            if decl is None:
+                break
+            if mutable(decl):
+                return None
+            if ty := field(decl, 'type'):
+                while ty and ty.type == 'reference_type':
+                    ty = field(ty, 'type')
+                full = self.names.expression(ty, self.prefix, typed=True)
+                return self.specifications.get(full)
+            if decl.type != 'let_declaration':
+                return None
+            node = bare(field(decl, 'value'))
+        if not node:
+            return None
+        if node.type == 'call_expression':
+            node = bare(field(node, 'function'))
+            if node and (binding(node) or (node.type == 'identifier' and pattern_binding(node))):
+                return None
+        elif node.type == 'struct_expression':
+            node = field(node, 'name')
+        if not node or node.type not in ('identifier', 'type_identifier', 'scoped_type_identifier', 'scoped_identifier'):
+            return None
+        full = self.names.expression(node, self.prefix)
+        return self.specifications.get(full)
 
     def returns_result(self, source, fn):
         if fn in self.returns:
@@ -118,7 +177,34 @@ class _Names:
         return raw
 
     def resolve(self, scope, node):
-        raw = self.nominal(node)
+        return self.qualify(scope, self.nominal(node))
+
+    def expression(self, node, prefix, *, typed=False):
+        # A local declaration or parameter can hide a unit or tuple constructor.
+        raw = self.nominal(node) if typed else path(node)
+        if not raw:
+            return ''
+        head, _, tail = raw.partition('::')
+        scope = join(prefix, module(node))
+        for parent in parents(node):
+            if parent.type == 'mod_item':
+                break
+            if params := field(parent, 'type_parameters'):
+                if any(path(field(p, 'name')) == head for p in children(params)):
+                    return ''
+            if parent.type != 'block':
+                continue
+            for item in children(parent):
+                if item.type == 'use_declaration':
+                    for alias, full in uses(field(item, 'argument')):
+                        if alias == head:
+                            return self.qualify(scope, join(full, tail))
+                elif item.type in (*TYPES, 'type_item', 'const_item', 'static_item', 'function_item', 'mod_item'):
+                    if path(field(item, 'name')) == head:
+                        return ''
+        return self.qualify(scope, raw)
+
+    def qualify(self, scope, raw):
         relative = False
         seen = set()
         while raw:
@@ -171,15 +257,19 @@ def _async(fn):
                for token in part.children)
 
 
+def _returns_owner(names, scope, fn, owner):
+    target = field(fn, 'return_type')
+    return target is not None and (path(target) == 'Self' and target.type == 'type_identifier'
+                                   or names.resolve(scope, target) == owner)
+
+
 def _factory(names, scope, fn, owner, code):
     if not _public(fn) or _receiver(fn) or _async(fn):
         return False
     name = path(field(fn, 'name'))
     if name != 'create_instance' and (code == '015' or name != 'create'):
         return False
-    target = field(fn, 'return_type')
-    if not target or not (path(target) == 'Self' and target.type == 'type_identifier'
-                          or names.resolve(scope, target) == owner):
+    if not _returns_owner(names, scope, fn, owner):
         return False
     if code == '012':
         params = _parameters(fn)
@@ -187,7 +277,7 @@ def _factory(names, scope, fn, owner, code):
     return True
 
 
-def _fields(body):
+def _fields(body, *, restricted=False):
     if not body:
         return
     if body.type == 'ordered_field_declaration_list':
@@ -195,13 +285,15 @@ def _fields(body):
             prev = ty.prev_named_sibling
             while prev and prev.type in ('line_comment', 'block_comment'):
                 prev = prev.prev_named_sibling
-            yield str(index), ty, ty, prev is not None and text(prev) == 'pub'
+            visible = prev is not None and prev.type == 'visibility_modifier' and (restricted or text(prev) == 'pub')
+            yield str(index), ty, ty, visible
     for node in children(body):
         if node.type == 'field_declaration':
             at = field(node, 'name')
-            yield text(at).removeprefix('r#'), at, field(node, 'type'), _public(node)
+            visible = _public(node) or (restricted and any(c.type == 'visibility_modifier' for c in children(node)))
+            yield text(at).removeprefix('r#'), at, field(node, 'type'), visible
         if node.type == 'enum_variant':
-            yield from _fields(field(node, 'body'))
+            yield from _fields(field(node, 'body'), restricted=restricted)
 
 
 def _exposure(names, scope, item):
@@ -224,8 +316,12 @@ def _exposure(names, scope, item):
             yield member, at, 'interior mutable cell'
 
 
-def _inspect(entries, sources, result):
+def _inspect(entries, sources, result, modules):
     names = _Names(entries, sources)
+    specs = {}
+    for file, prefix in modules.items():
+        info = result[file]
+        info.names, info.prefix, info.specifications = names, prefix, specs
     bases = defaultdict(set)
     for name, parent in SUPERS.items():
         bases[name].add(parent)
@@ -267,12 +363,36 @@ def _inspect(entries, sources, result):
                 pending.extend(bases[node])
         return visited
 
+    members = defaultdict(list)
+    for file, scope, fn, owner, interface in functions:
+        if owner and interface in ('', SPECIFICATION):
+            members[owner].append((sources[file], fn, interface))
+
     for file, name, at, item in declarations:
         kind = item.type
         rule = path(at)
         traits = ancestors(name)
         findings = result[file].diagnostics
         if kind != 'trait_item':
+            if SPECIFICATION in traits:
+                roles = {stage for stage, marker in ROLES.items() if marker in traits}
+                issues = set()
+                scope = name.rpartition('::')[0]
+                if kind == 'enum_item' and len([n for n in children(field(item, 'body')) if n.type == 'enum_variant']) > 1:
+                    issues.add('state in enum variants')
+                for label, _, ty, public in _fields(field(item, 'body'), restricted=True):
+                    vo = names.resolve(scope, ty)
+                    if roles != {'command'}:
+                        issues.add(f'state in field {label}')
+                    elif public or kind == 'enum_item':
+                        issues.add(f'exposed input {label}')
+                    elif vo != 'dtf_serialization::Scalar' and VALUE not in ancestors(vo):
+                        issues.add(f'input {label} has no verified owned ValueObject type')
+                if name in specs:
+                    raise ValueError(f'{file}: ambiguous specification declaration {name}')
+                spec = Specification(name, file, at, roles, members[name], issues)
+                specs[name] = spec
+                result[file].declared.append(spec)
             if _public(item) and IMPLEMENTATION.intersection(name.split('::')[1:-1]):
                 findings.append(diagnostic('QG020', f'{rule}: implementation type must not be public',
                                            rule=rule, **position(at)))
@@ -297,6 +417,8 @@ def _inspect(entries, sources, result):
             code, need = '013', ROOT
         elif kind != 'trait_item' and rule.endswith(('ValueObject', 'Value')):
             code, need = '014', VALUE
+        elif kind != 'trait_item' and rule.endswith(('Validator', 'Assertion')):
+            code, need = '016', VALIDATOR if rule.endswith('Validator') else ASSERTION
         else:
             continue
         if need not in traits:
@@ -305,6 +427,21 @@ def _inspect(entries, sources, result):
 
     for file, scope, fn, owner, interface in functions:
         info = result[file]
+        if interface == SPECIFICATION and path(field(fn, 'name')) == 'failure':
+            for value in construction.returned(fn):
+                if (value.type in ('identifier', 'scoped_identifier') and not binding(value)
+                        and names.expression(value, result[file].prefix) in (
+                            'dtf_seedworks::Outcome::Success', 'dtf_seedworks::Check::Pass',
+                            'dtf_seedworks::SpecificationFailure::Success')):
+                    info.diagnostics.append(diagnostic('QG018', f'{owner}: failure cannot report success',
+                                                       operation=owner, rule='failure', **position(value)))
+        if owner in specs and not interface and not _receiver(fn) and _returns_owner(names, scope, fn, owner):
+            for param in children(field(fn, 'parameters')):
+                if param.type != 'parameter':
+                    continue
+                vo = names.resolve(scope, field(param, 'type'))
+                if specs[owner].roles != {'command'} or (vo != 'dtf_serialization::Scalar' and VALUE not in ancestors(vo)):
+                    specs[owner].issues.add(f'invalid input to {path(field(fn, "name"))}')
         info.returns[fn] = names.resolve(scope, field(fn, 'return_type')) == construction.RESULT
         invalid = not info.returns[fn] or _async(fn)
         if not owner and _public(fn) and invalid:
@@ -324,6 +461,9 @@ def _inspect(entries, sources, result):
 
     for file, scope, item, owner in surfaces:
         traits = ancestors(owner)
+        if owner in specs and item.type == 'impl_item':
+            for label, _, reason in _exposure(names, scope, item):
+                specs[owner].issues.add(f'{reason}: {label}')
         codes = []
         if AGGREGATE in traits or IMPLEMENTATION.intersection(file.absolute().parent.parts):
             codes.append('006')
@@ -345,7 +485,7 @@ def scan(sources):
     items = {file: list(_items(source)) for file, source in sources.items()}
     for modules in _crates(items):
         entries = [(file, join(prefix, module(n)), n) for file, prefix in modules.items() for n in items[file]]
-        _inspect(entries, sources, result)
+        _inspect(entries, sources, result, modules)
     return result
 
 

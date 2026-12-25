@@ -86,6 +86,9 @@ def main(argv=None):
         return 2
     if args.require_context:
         identity.require_context(report)
+        invalid_context = any(d['id'] in ('QG002', 'QG003', 'QG619') for r in report.values() for d in r['diagnostics'])
+        if args.suite == 'all' and not invalid_context and not any(r['gaps'] for r in report.values()):
+            domain.unregistered(info, report)
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
     else:

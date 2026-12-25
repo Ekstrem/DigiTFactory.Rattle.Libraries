@@ -14,8 +14,9 @@ SRC = Path(__file__).resolve().parents[1] / 'parity/identity/BC-Journal/src'
 HAPPY = 'record_when_positive_emits_journal_amount'
 BLOCK = 'record_rejects_positive_when_amount_is_zero'
 ORDER = 'record_when_rejected_between_writes_preserves_the_previous_version'
+ADVANCE = 'record_rejects_advance_validator_when_version_does_not_increase'
 CRATE = 'dtf_journal_domain_tests'
-LOG = ''.join(f'ok      {CRATE}::tests::{name}\n' for name in (HAPPY, BLOCK, ORDER))
+LOG = ''.join(f'ok      {CRATE}::tests::{name}\n' for name in (HAPPY, BLOCK, ORDER, ADVANCE))
 
 
 class CoverageTests(unittest.TestCase):
@@ -26,7 +27,9 @@ class CoverageTests(unittest.TestCase):
         self.root.mkdir()
         self.domain = self.root.with_name('Journal.Domain')
         self.domain.mkdir()
-        self.code = (SRC / self.domain.name / 'IJournal.rt').read_text(encoding='utf-8')
+        self.typed = (SRC / self.domain.name / 'IJournal.rt').read_text(encoding='utf-8')
+        # Also retain the original one-predicate controls, without the typed command.
+        self.code = self.typed.replace('.validator(&Advance)', '.without_command_validation()')
         self.tests = (SRC / self.root.name / 'tests.rt').read_text(encoding='utf-8')
         self.only = self.tests[:self.tests.index('#[test]\nfn ' + ORDER)]
 
@@ -47,10 +50,36 @@ class CoverageTests(unittest.TestCase):
         result = coverage.analyze(SRC / self.root.name, 'journal_domain', CRATE, LOG + 'ok dtf_other::tests::extra\n')
         self.assertTrue(result['executed'])
         self.assertFalse(result['diagnostics'])
-        self.assertEqual(result['operations']['record']['invariants'], ['positive'])
+        self.assertEqual(result['operations']['record']['invariants'], ['advance_validator', 'positive'])
         self.assertEqual({w['invariant']: [d['test'] for d in w['checks']] for w in result['witnesses']},
-                         {None: [HAPPY, ORDER], 'positive': [BLOCK]})
+                         {None: [HAPPY, ORDER], 'positive': [BLOCK], 'advance_validator': [ADVANCE]})
         self.assertFalse(self.scan()['executed'])
+
+    def test_typed_rule_requires_its_real_reason_and_one_matching_executed_test(self):
+        target = self.domain / 'AdvanceValidator.rt'
+        src = (SRC / self.domain.name / target.name).read_text(encoding='utf-8')
+        target.write_text(src, encoding='utf-8')
+        self.assertEqual(self.scan(code=self.typed, log=LOG)['diagnostics'], [])
+        with self.assertRaises(ValueError):
+            self.scan(code=self.typed, log=LOG.replace(ADVANCE, 'another_case'))
+        for change in (self.tests.replace(ADVANCE, 'record_rejects_advance_when_same'),
+                       self.tests.replace('version must advance', 'wrong'), self.only):
+            self.missing(['record:verify_invariants(advance_validator)'], change, self.typed)
+        self.missing(['unregistered specification: AdvanceValidator.rt:crate::AdvanceValidator::AdvanceValidator'])
+        for new in ('"other".into()', 'format!("version must advance")'):
+            target.write_text(src.replace('"version must advance".to_string()', new), encoding='utf-8')
+            self.missing(['record:verify_invariants(advance_validator)'], code=self.typed)
+        target.write_text(src.replace('::Exception(', '::WithWarnings('), encoding='utf-8')
+        self.missing(['record:verify_invariants(advance_validator)'], code=self.typed)
+
+    def test_typed_and_function_names_and_reasons_cannot_hide_each_other(self):
+        target = self.domain / 'AdvanceValidator.rt'
+        src = (SRC / self.domain.name / target.name).read_text(encoding='utf-8')
+        target.write_text(src, encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'ambiguous predicate names'):
+            self.scan(code=self.typed.replace('fn positive(', 'fn advance_validator(').replace('&positive', '&advance_validator'))
+        self.missing(['record:verify_invariants(advance_validator)', 'record:verify_invariants(positive)'],
+                     code=self.typed.replace('positive amount required', 'version must advance'))
 
     def test_missing_operation_or_invariant_is_not_a_name_match(self):
         i = self.only.index('#[test]\nfn ' + BLOCK)

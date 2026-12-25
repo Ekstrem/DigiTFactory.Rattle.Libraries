@@ -54,3 +54,17 @@ fn record_when_rejected_between_writes_preserves_the_previous_version() {
     assert_eq!(store.at(id, 50).unwrap(), at_42);
     assert_eq!(store.load(id).unwrap().values().get(&"Amount".to_string()), Some(&Some(Field::create_instance(21))));
 }
+
+#[test]
+fn record_rejects_advance_validator_when_version_does_not_increase() {
+    let old = Model::empty([2; 16]).candidate(metadata()).with("Amount", Some(Field::create_instance(12)));
+    let result = record(&old, metadata(), 15);
+    AggregateCoverage::verify_invariants(&result, "version must advance").unwrap();
+    assert_eq!(result.before(), &old);
+    assert_eq!(result.candidate().key().version, 42);
+    assert!(result.event().is_none());
+    // The state assertion would also fail. A command error prevents that stage.
+    let backwards = record(&old, Command { version: 41, ..metadata() }, 0);
+    assert_eq!(backwards.reasons(), &["version must advance".to_string()]);
+    assert!(backwards.event().is_none());
+}

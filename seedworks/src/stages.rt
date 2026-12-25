@@ -1,6 +1,7 @@
 //! Consuming builders. A skip is only available before registration in its
 //! stage. Evaluation is deferred to a terminal and shared with the flat API.
-use crate::{AggregateResult, Check, Model, Rules, ValueObject, commit};
+use crate::{AggregateResult, BusinessOperationAssertion, BusinessOperationValidator,
+    Check, Model, Rules, ValueObject, commit};
 
 pub struct AggregateOperation<'a, V> {
     old: &'a Model<V>,
@@ -31,6 +32,10 @@ impl<'a, V: ValueObject> AggregateOperation<'a, V> {
         CommandChecks { operation: self, commands: Rules::one(rule) }
     }
 
+    pub fn validator<S: BusinessOperationValidator<V>>(self, spec: &'a S) -> CommandChecks<'a, V> {
+        CommandChecks { operation: self, commands: Rules::skip().add_spec(spec) }
+    }
+
     pub fn without_command_validation(self) -> StateStart<'a, V> {
         StateStart { operation: self, commands: Rules::skip() }
     }
@@ -45,12 +50,20 @@ impl<'a, V: ValueObject> CommandChecks<'a, V> {
         Self { operation: self.operation, commands: self.commands.and(rule) }
     }
 
+    pub fn validator<S: BusinessOperationValidator<V>>(self, spec: &'a S) -> Self {
+        Self { operation: self.operation, commands: self.commands.add_spec(spec) }
+    }
+
     fn start(self) -> StateStart<'a, V> {
         StateStart { operation: self.operation, commands: self.commands }
     }
 
     pub fn validate_state(self, rule: &'a dyn Fn(&Model<V>, &Model<V>) -> Check) -> StateChecks<'a, V> {
         self.start().validate_state(rule)
+    }
+
+    pub fn assertion<S: BusinessOperationAssertion<V>>(self, spec: &'a S) -> StateChecks<'a, V> {
+        self.start().assertion(spec)
     }
 
     pub fn without_state_assertions(self) -> AggregateResult<V> {
@@ -63,6 +76,10 @@ impl<'a, V: ValueObject> StateStart<'a, V> {
         StateChecks { start: self, assertions: Rules::one(rule) }
     }
 
+    pub fn assertion<S: BusinessOperationAssertion<V>>(self, spec: &'a S) -> StateChecks<'a, V> {
+        StateChecks { start: self, assertions: Rules::skip().add_spec(spec) }
+    }
+
     pub fn without_state_assertions(self) -> AggregateResult<V> {
         commit(self.operation.old, self.operation.next, self.commands, Rules::skip())
     }
@@ -71,6 +88,10 @@ impl<'a, V: ValueObject> StateStart<'a, V> {
 impl<'a, V: ValueObject> StateChecks<'a, V> {
     pub fn validate_state(self, rule: &'a dyn Fn(&Model<V>, &Model<V>) -> Check) -> Self {
         Self { start: self.start, assertions: self.assertions.and(rule) }
+    }
+
+    pub fn assertion<S: BusinessOperationAssertion<V>>(self, spec: &'a S) -> Self {
+        Self { start: self.start, assertions: self.assertions.add_spec(spec) }
     }
 
     pub fn finish(self) -> AggregateResult<V> {

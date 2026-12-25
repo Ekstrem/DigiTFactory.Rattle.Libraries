@@ -24,7 +24,9 @@ def verify_catalog(gates, diagnostics, revision):
         raise ValueError(f'Descriptor inventory changed: missing {source - actual}; extra {actual - source}')
     for code, item in items.items():
         number = code[2:5]
-        if code != item.id or number not in gates or (item.assembly is None and number in diagnostics):
+        # QG025W implements the documented warning; Roslyn only exposes the duplicate error QG025.
+        if (code != item.id or number not in gates or (item.assembly is None and number in diagnostics
+                and not (code == 'QG025W' and item.severity == 'warning'))):
             raise ValueError(f'Invalid catalog key: {code}')
         path = f'/{gates[number][0]}#qg-{number}'
         canonical = 'https://github.com/Ekstrem/DigiTFactory.Libraries/blob/master' + path

@@ -22,9 +22,12 @@ def unavailable(owner, method):
 
 REJECT = {
     'mutate_model': ('011', r'^`&mut Model<Scalar>` has no visible field `values`$'),
+    'validator_as_assertion': ('016', r"^`CommandOnly` doesn't implement `BusinessOperationAssertion<Scalar>`$"),
+    'assertion_as_validator': ('016', r"^`StateOnly` doesn't implement `BusinessOperationValidator<Scalar>`$"),
     'missing_command': ('017', ARITY),
     'missing_state': ('017', ARITY),
     'success_for_rejection': ('018', r'expected `Check`, found `Outcome`'),
+    'success_for_typed_failure': ('018', r'^expected `SpecificationFailure`, found `Outcome`$'),
     'no_command_before_skip': ('017', unavailable('AggregateOperation', 'without_state_assertions')),
     'discard_command': ('017', unavailable('CommandChecks', 'without_validation')),
     'duplicate_and_discard': ('017', unavailable('CommandChecks', 'without_validation')),
@@ -42,6 +45,7 @@ REJECT = {
 }
 ACCEPT = {
     'replace_amount': ('011',),
+    'typed_rules': ('016', '018'),
     'both_stages': ('017', '023'), 'state_only': ('017', '023'),
     'command_only': ('017', '023'), 'explicit_skip': ('017', '023'),
     'captured_input': ('017',), 'other_constructor': ('023',),

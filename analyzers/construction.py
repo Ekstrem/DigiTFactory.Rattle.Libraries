@@ -10,6 +10,8 @@ NOTIFIER = 'dtf_seedworks::ResultNotifier'
 FLAT = 'dtf_seedworks::commit'
 STAGED = 'dtf_seedworks::AggregateOperation::commit'
 TERMINALS = {'finish', 'without_state_assertions', 'without_validation'}
+TYPED = {'validator': 'command', 'assertion': 'state'}
+REGISTRATIONS = {'validate_command': 'command', 'validate_state': 'state', **TYPED}
 SKIPS = {'without_command_validation': 'WithoutCommandValidation',
          'without_state_assertions': 'WithoutStateAssertions', 'without_validation': 'WithoutValidation'}
 
@@ -71,27 +73,29 @@ def stages(root):
     """Keep the matrix even for a rejected chain (e.g. duplicate + invalid skip)."""
     steps = list(chain(root))
     entries = {'command': [], 'state': []}
-    skipped = []
+    skipped, typed = [], set()
     phase = 'start'
     error = '' if len(arguments(root)) == 2 else 'Commit expects old and candidate'
     for name, args, call in steps:
         if name in SKIPS:
             skipped.append(SKIPS[name])
-        if name in ('validate_command', 'validate_state') and len(args) == 1:
-            entries[name[9:]].append(args[0])
+        if name in REGISTRATIONS and len(args) == 1:
+            entries[REGISTRATIONS[name]].append(args[0])
+            if name in TYPED:
+                typed.add(args[0])
         elif name not in (*SKIPS, 'finish') or args:
             error = error or 'unexpected operation step or arity: ' + name
             continue
         if name == 'without_validation':
             if phase != 'start':
                 error = error or 'WithoutValidation cannot discard registered stages'
-        elif name == 'validate_command' and phase in ('start', 'command'):
+        elif REGISTRATIONS.get(name) == 'command' and phase in ('start', 'command'):
             phase = 'command'
         elif name == 'without_command_validation' and phase == 'start':
             phase = 'skipped'
         elif phase == 'start':
             error = error or 'missing command stage before ' + name
-        elif name == 'validate_state' and phase in ('command', 'skipped', 'state'):
+        elif REGISTRATIONS.get(name) == 'state' and phase in ('command', 'skipped', 'state'):
             phase = 'state'
         elif name == 'finish' and phase != 'state':
             error = error or 'missing state stage before finish'
@@ -103,7 +107,7 @@ def stages(root):
         error = error or 'missing terminal; helper or split operation cannot hide finish'
     if skipped == ['WithoutValidation'] and not error:
         skipped = ['WithoutCommandValidation', 'WithoutStateAssertions', 'WithoutValidation']
-    return entries, skipped, error
+    return entries, skipped, error, typed
 
 
 def result_type(source, node, seen=()):

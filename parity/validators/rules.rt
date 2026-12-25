@@ -1,0 +1,261 @@
+use crate::{NamedValidator as Named, SubjectAssertion as Subject};
+use dtf_seedworks::{AggregateOperation, AggregateResult, BusinessOperationAssertion,
+    BusinessOperationSpecification, BusinessOperationValidator, Context, Model,
+    SpecificationFailure, ValueObject};
+use dtf_serialization::Scalar;
+
+fn blocked(reason: &str) -> SpecificationFailure {
+    SpecificationFailure::Exception(reason.to_string())
+}
+
+impl BusinessOperationSpecification<Scalar> for Named {
+    fn is_satisfied_by(&self, _: &Model<Scalar>, next: &Model<Scalar>) -> bool {
+        !next.command().name.is_empty()
+    }
+    fn failure(&self) -> SpecificationFailure { blocked("missing command") }
+}
+impl BusinessOperationValidator<Scalar> for Named {}
+
+impl BusinessOperationSpecification<Scalar> for Subject {
+    fn is_satisfied_by(&self, _: &Model<Scalar>, next: &Model<Scalar>) -> bool {
+        !next.command().subject.is_empty()
+    }
+    fn failure(&self) -> SpecificationFailure {
+        if std::env::var("LEDGER_STRICT").is_ok() { blocked("missing subject") }
+        else { SpecificationFailure::WithWarnings("missing subject".to_string()) }
+    }
+}
+impl BusinessOperationAssertion<Scalar> for Subject {}
+
+pub struct MissingValidator;
+pub enum MissingAssertion { Active }
+pub struct ValidatorOptions;
+pub enum AssertionMode { Strict, Lenient }
+
+pub mod foreign {
+    pub trait BusinessOperationSpecification<V> {}
+    pub trait BusinessOperationValidator<V>: BusinessOperationSpecification<V> {}
+}
+pub struct ForeignRule(pub i32);
+impl foreign::BusinessOperationSpecification<Scalar> for ForeignRule {}
+impl foreign::BusinessOperationValidator<Scalar> for ForeignRule {}
+
+pub struct BaseValidator;
+impl BusinessOperationSpecification<Scalar> for BaseValidator {
+    fn is_satisfied_by(&self, _: &Model<Scalar>, next: &Model<Scalar>) -> bool {
+        next.key().version > 0
+    }
+    fn failure(&self) -> SpecificationFailure { blocked("invalid version") }
+}
+
+// Both names promise the opposite stage from the implemented marker.
+pub struct ReversedValidator;
+impl BusinessOperationSpecification<Scalar> for ReversedValidator {
+    fn is_satisfied_by(&self, old: &Model<Scalar>, next: &Model<Scalar>) -> bool {
+        next.key().version > old.key().version
+    }
+    fn failure(&self) -> SpecificationFailure { blocked("stale revision") }
+}
+impl BusinessOperationAssertion<Scalar> for ReversedValidator {}
+
+pub struct ReversedAssertion;
+impl BusinessOperationSpecification<Scalar> for ReversedAssertion {
+    fn is_satisfied_by(&self, _: &Model<Scalar>, next: &Model<Scalar>) -> bool {
+        !next.command().subject.is_empty()
+    }
+    fn failure(&self) -> SpecificationFailure { blocked("missing subject") }
+}
+impl BusinessOperationValidator<Scalar> for ReversedAssertion {}
+
+pub struct PostValidator;
+impl BusinessOperationSpecification<Scalar> for PostValidator {
+    fn is_satisfied_by(&self, _: &Model<Scalar>, next: &Model<Scalar>) -> bool {
+        next.command().name == "post"
+    }
+    fn failure(&self) -> SpecificationFailure { blocked("expected post") }
+}
+impl BusinessOperationValidator<Scalar> for PostValidator {}
+
+fn amount(model: &Model<Scalar>) -> Option<i32> {
+    match model.values().get(&"amount".to_string()) {
+        Some(Some(Scalar::Int(n))) => Some(*n),
+        _ => None,
+    }
+}
+
+pub struct AmountAssertion;
+impl BusinessOperationSpecification<Scalar> for AmountAssertion {
+    fn is_satisfied_by(&self, _: &Model<Scalar>, next: &Model<Scalar>) -> bool {
+        amount(next).unwrap_or(0) > 0
+    }
+    fn failure(&self) -> SpecificationFailure { blocked("expected positive amount") }
+}
+impl BusinessOperationAssertion<Scalar> for AmountAssertion {}
+
+pub struct SameAccountValidator;
+impl BusinessOperationSpecification<Scalar> for SameAccountValidator {
+    fn is_satisfied_by(&self, old: &Model<Scalar>, next: &Model<Scalar>) -> bool {
+        old.key().id == next.key().id
+    }
+    fn failure(&self) -> SpecificationFailure { blocked("changed account") }
+}
+impl BusinessOperationValidator<Scalar> for SameAccountValidator {}
+impl BusinessOperationAssertion<Scalar> for SameAccountValidator {}
+
+fn currency_matches(model: &Model<Scalar>, expected: &Scalar) -> bool {
+    match model.values().get(&"currency".to_string()) {
+        Some(Some(value)) => value == expected,
+        _ => false,
+    }
+}
+
+pub struct CurrencyValidator(Scalar);
+impl BusinessOperationSpecification<Scalar> for CurrencyValidator {
+    fn is_satisfied_by(&self, _: &Model<Scalar>, next: &Model<Scalar>) -> bool {
+        currency_matches(next, &self.0)
+    }
+    fn failure(&self) -> SpecificationFailure { blocked("wrong currency") }
+}
+impl BusinessOperationValidator<Scalar> for CurrencyValidator {}
+
+#[derive(Clone, PartialEq)]
+pub struct Limit { maximum: i32 }
+impl Limit {
+    pub fn create_instance(maximum: i32) -> Self { Self { maximum } }
+}
+impl ValueObject for Limit {
+    fn context() -> Context { Context { name: "Ledger", microservice_version: 1 } }
+}
+
+pub struct LimitValidator(Limit);
+impl BusinessOperationSpecification<Scalar> for LimitValidator {
+    fn is_satisfied_by(&self, _: &Model<Scalar>, next: &Model<Scalar>) -> bool {
+        match amount(next) { Some(n) => n <= self.0.maximum, None => false }
+    }
+    fn failure(&self) -> SpecificationFailure { blocked("amount over limit") }
+}
+impl BusinessOperationValidator<Scalar> for LimitValidator {}
+
+pub struct OpenValidator(pub Scalar);
+impl BusinessOperationSpecification<Scalar> for OpenValidator {
+    fn is_satisfied_by(&self, _: &Model<Scalar>, next: &Model<Scalar>) -> bool {
+        currency_matches(next, &self.0)
+    }
+    fn failure(&self) -> SpecificationFailure { blocked("wrong currency") }
+}
+impl BusinessOperationValidator<Scalar> for OpenValidator {}
+
+pub struct BorrowedValidator<'a>(&'a Scalar);
+impl<'a> BusinessOperationSpecification<Scalar> for BorrowedValidator<'a> {
+    fn is_satisfied_by(&self, _: &Model<Scalar>, next: &Model<Scalar>) -> bool {
+        currency_matches(next, self.0)
+    }
+    fn failure(&self) -> SpecificationFailure { blocked("wrong currency") }
+}
+impl<'a> BusinessOperationValidator<Scalar> for BorrowedValidator<'a> {}
+
+pub struct PrimitiveValidator(i32);
+impl BusinessOperationSpecification<Scalar> for PrimitiveValidator {
+    fn is_satisfied_by(&self, _: &Model<Scalar>, next: &Model<Scalar>) -> bool {
+        match amount(next) { Some(n) => n <= self.0, None => false }
+    }
+    fn failure(&self) -> SpecificationFailure { blocked("amount over limit") }
+}
+impl BusinessOperationValidator<Scalar> for PrimitiveValidator {}
+
+pub struct CurrencyAssertion(Scalar);
+impl BusinessOperationSpecification<Scalar> for CurrencyAssertion {
+    fn is_satisfied_by(&self, _: &Model<Scalar>, next: &Model<Scalar>) -> bool {
+        currency_matches(next, &self.0)
+    }
+    fn failure(&self) -> SpecificationFailure { blocked("wrong currency") }
+}
+impl BusinessOperationAssertion<Scalar> for CurrencyAssertion {}
+
+pub struct SharedCurrency(Scalar);
+impl BusinessOperationSpecification<Scalar> for SharedCurrency {
+    fn is_satisfied_by(&self, _: &Model<Scalar>, next: &Model<Scalar>) -> bool {
+        currency_matches(next, &self.0)
+    }
+    fn failure(&self) -> SpecificationFailure { blocked("wrong currency") }
+}
+impl BusinessOperationValidator<Scalar> for SharedCurrency {}
+impl BusinessOperationAssertion<Scalar> for SharedCurrency {}
+
+pub struct CurrencyRule { expected: Scalar }
+impl BusinessOperationSpecification<Scalar> for CurrencyRule {
+    fn is_satisfied_by(&self, _: &Model<Scalar>, next: &Model<Scalar>) -> bool {
+        currency_matches(next, &self.expected)
+    }
+    fn failure(&self) -> SpecificationFailure { blocked("wrong currency") }
+}
+
+pub struct EnvironmentValidator;
+impl BusinessOperationSpecification<Scalar> for EnvironmentValidator {
+    fn is_satisfied_by(&self, _: &Model<Scalar>, _: &Model<Scalar>) -> bool {
+        std::env::var("LEDGER_CAN_POST").is_ok()
+    }
+    fn failure(&self) -> SpecificationFailure { blocked("posting disabled") }
+}
+impl BusinessOperationValidator<Scalar> for EnvironmentValidator {}
+
+pub fn post(old: &Model<Scalar>, next: &Model<Scalar>, scalar: Scalar) -> AggregateResult<Scalar> {
+    let currency = CurrencyValidator(scalar);
+    let limit = LimitValidator(Limit::create_instance(1000));
+    AggregateOperation::commit(old, next)
+        .validator(&Named)
+        .validator(&PostValidator)
+        .validator(&currency)
+        .validator(&limit)
+        .assertion(&AmountAssertion)
+        .finish()
+}
+
+pub fn reversed(old: &Model<Scalar>, next: &Model<Scalar>) -> AggregateResult<Scalar> {
+    AggregateOperation::commit(old, next)
+        .validator(&ReversedAssertion)
+        .assertion(&ReversedValidator)
+        .finish()
+}
+
+pub fn invalid_inputs(old: &Model<Scalar>, next: &Model<Scalar>, scalar: Scalar) -> AggregateResult<Scalar> {
+    let open = OpenValidator(scalar.clone());
+    let borrowed = BorrowedValidator(&scalar);
+    let primitive = PrimitiveValidator(1000);
+    let state = CurrencyAssertion(scalar.clone());
+    let shared = SharedCurrency(scalar.clone());
+    AggregateOperation::commit(old, next)
+        .validator(&open)
+        .validator(&borrowed)
+        .validator(&primitive)
+        .validator(&shared)
+        .assertion(&state)
+        .assertion(&shared)
+        .finish()
+}
+
+pub fn read_settings(old: &Model<Scalar>, next: &Model<Scalar>) -> AggregateResult<Scalar> {
+    AggregateOperation::commit(old, next)
+        .validator(&EnvironmentValidator)
+        .assertion(&Subject)
+        .finish()
+}
+
+pub fn repeat_validator(old: &Model<Scalar>, next: &Model<Scalar>) -> AggregateResult<Scalar> {
+    AggregateOperation::commit(old, next)
+        .validator(&PostValidator)
+        .validator(&PostValidator).without_state_assertions()
+}
+
+pub fn repeat_assertion(old: &Model<Scalar>, next: &Model<Scalar>) -> AggregateResult<Scalar> {
+    AggregateOperation::commit(old, next).without_command_validation()
+        .assertion(&AmountAssertion)
+        .assertion(&AmountAssertion).finish()
+}
+
+pub fn both_stages(old: &Model<Scalar>, next: &Model<Scalar>) -> AggregateResult<Scalar> {
+    AggregateOperation::commit(old, next)
+        .validator(&SameAccountValidator)
+        .assertion(&SameAccountValidator)
+        .finish()
+}

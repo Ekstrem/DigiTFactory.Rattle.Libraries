@@ -42,6 +42,8 @@ REJECT = {
 # Also require independent QG diagnostics for these intentionally ill-typed clients.
 # A compiler refusal by itself does not establish a QG025 matrix or decorator scope.
 JOINT = {
+    'validator_as_assertion': ('016',), 'assertion_as_validator': ('016',),
+    'success_for_typed_failure': ('018',),
     'no_command_before_skip': ('017',), 'discard_command': ('017',),
     'discard_state': ('017',), 'duplicate_and_discard': ('017', '025'),
     'legacy_success': ('017', '023'), 'legacy_exception': ('017', '023'),

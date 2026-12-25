@@ -1,0 +1,18 @@
+#![dialect(Rust)]
+
+use dtf_seedworks::{AggregateOperation, AggregateResult, BusinessOperationSpecification,
+    BusinessOperationValidator, Model, SpecificationFailure};
+use dtf_serialization::Scalar;
+
+struct CommandOnly;
+impl BusinessOperationSpecification<Scalar> for CommandOnly {
+    fn is_satisfied_by(&self, _: &Model<Scalar>, _: &Model<Scalar>) -> bool { false }
+    fn failure(&self) -> SpecificationFailure { SpecificationFailure::Exception("denied".to_string()) }
+}
+impl BusinessOperationValidator<Scalar> for CommandOnly {}
+
+pub fn change(old: &Model<Scalar>, next: &Model<Scalar>) -> AggregateResult<Scalar> {
+    AggregateOperation::commit(old, next).without_command_validation()
+        .assertion(&CommandOnly) // reject
+        .finish()
+}

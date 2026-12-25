@@ -5,7 +5,7 @@ import json
 import unittest
 from contextlib import redirect_stdout, redirect_stderr
 
-from parity import aggregates, decisions, factories, identity, shape, specifications, suites
+from parity import aggregates, decisions, factories, identity, shape, specifications, suites, validators
 from . import __main__, testing
 
 
@@ -35,6 +35,7 @@ class Output(unittest.TestCase):
         ids = set()
         for family, client in [('domain', specifications.CLIENT), ('domain', decisions.CLIENT),
                                ('domain', aggregates.SRC), ('domain', factories.SRC),
+                               ('domain', validators.SRC), ('domain', decisions.NEGATIVE / 'success_for_typed_failure.rt'),
                                ('services', decisions.CLIENT), ('crosscutting', shape.SRC)]:
             ids.update(self.capture(__main__.main, ['--suite', family, client]))
         for key in ('wrong_marker', 'context_controller', 'no_marker', 'no_description'):
@@ -43,5 +44,5 @@ class Output(unittest.TestCase):
             ids.update(self.capture(__main__.main, ['--suite', 'identity', *flags, path]))
         ids.update(self.capture(testing.main, [dict(suites.projects())['empty_owner']]))
         self.assertEqual(ids, {'QG002', 'QG003', 'QG005', 'QG006', 'QG007', 'QG011', 'QG012', 'QG015',
-                               'QG017', 'QG020', 'QG023', 'QG024', 'QG025', 'QG103', 'QG112',
+                               'QG016', 'QG017', 'QG018', 'QG020', 'QG023', 'QG024', 'QG025', 'QG103', 'QG112',
                                'QG410', 'QG602', 'QG603', 'QG615', 'QG616', 'QG619', 'QG706', 'QG707'})

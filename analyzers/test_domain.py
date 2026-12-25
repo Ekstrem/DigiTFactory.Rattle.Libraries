@@ -44,7 +44,7 @@ class Clients(unittest.TestCase):
                                   cwd=Path(__file__).resolve().parents[1], text=True, capture_output=True)
         clean = run('parity/compile/src/accepted.rt')
         self.assertEqual(clean.returncode, 0, clean.stderr)
-        self.assertEqual(len(next(iter(json.loads(clean.stdout).values()))['operations']), 5)
+        self.assertEqual(len(next(iter(json.loads(clean.stdout).values()))['operations']), 6)
         invalid = run(CLIENT)
         self.assertEqual(invalid.returncode, 1, invalid.stderr)
         self.assertEqual(next(iter(json.loads(invalid.stdout).values())), analyze(CLIENT.read_bytes()))

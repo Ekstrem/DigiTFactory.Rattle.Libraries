@@ -4,6 +4,8 @@ use dtf_seedworks::{AggregateOperation, AggregateResult, BoundedContext, Check, 
 
 mod Amount;
 pub use Amount::Amount as Field;
+mod AdvanceValidator;
+use AdvanceValidator::AdvanceValidator as Advance;
 
 pub trait IJournal: BoundedContext {}
 
@@ -17,7 +19,7 @@ fn positive(_: &Model<Field>, next: &Model<Field>) -> Check {
 pub fn record(old: &Model<Field>, metadata: Command, amount: i32) -> AggregateResult<Field> {
     let next = old.candidate(metadata).with("Amount", Some(Field::create_instance(amount)));
     AggregateOperation::commit(old, &next)
-        .without_command_validation()
+        .validator(&Advance)
         .validate_state(&positive)
         .finish()
 }

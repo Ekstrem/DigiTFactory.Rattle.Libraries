@@ -1,0 +1,8 @@
+#![dialect(Rust)]
+
+//! Compile-only specification clients, including intentional domain violations.
+pub mod rules;
+
+// The implementations in rules use aliases for both types.
+pub struct NamedValidator;
+pub struct SubjectAssertion;

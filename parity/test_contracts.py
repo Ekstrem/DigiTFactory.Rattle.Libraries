@@ -31,7 +31,7 @@ class CompilerControls(unittest.TestCase):
 
     def test_each_gate_has_both_controls(self):
         controls = inventory()
-        for gate in ('011', '017', '018', '023', '112', '311'):
+        for gate in ('011', '016', '017', '018', '023', '112', '311'):
             self.assertEqual({kind for gates, kind, _ in controls.values() if gate in gates},
                              {'допуск', 'отказ'})
 
@@ -69,6 +69,19 @@ class CompilerControls(unittest.TestCase):
         self.assertTrue(correct_failure(name, 1, log))
         self.assertFalse(correct_failure(name, 1, log.replace('Outcome', 'bool')))
         self.assertTrue(help_link('018').endswith('/01-domain.md#qg-018'))
+
+    def test_only_the_other_stage_or_failure_contract_can_explain_the_rejection(self):
+        for name, message, wanted in [
+                ('validator_as_assertion', "`CommandOnly` doesn't implement `BusinessOperationAssertion<Scalar>`", 'CommandOnly'),
+                ('assertion_as_validator', "`StateOnly` doesn't implement `BusinessOperationValidator<Scalar>`", 'StateOnly'),
+                ('success_for_typed_failure', 'expected `SpecificationFailure`, found `Outcome`', 'SpecificationFailure')]:
+            log = f'error: {message}\n --> parity/compile/src/{name}.rt:{location(name)}:12\n'
+            with self.subTest(name=name):
+                self.assertTrue(correct_failure(name, 1, log))
+                for bad in (log.replace(wanted, 'Other'), log.replace('BusinessOperation', 'Local').replace('Outcome', 'Check'),
+                            log.replace('Scalar', 'Field').replace('expected', 'unexpected'),
+                            log.replace(f':{location(name)}:', ':2:')):
+                    self.assertFalse(correct_failure(name, 1, bad))
 
 
 if __name__ == '__main__':

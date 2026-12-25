@@ -24,6 +24,7 @@ from native import ROOT, native_tests
 from shape import ORIGINS, inventory as shape_probes
 from specifications import inventory as analyzer_probes
 import suites
+import validators
 
 
 REV = '86813b39ba50c00189b926cfbf6f0d57c764bc05'
@@ -124,13 +125,15 @@ def report(cases, gates, diagnostics):
     delivery = completion.inventory()
     types, members = markers.inventory(), mutability.inventory()
     models, results = factories.inventory(), aggregates.inventory()
+    rules = validators.inventory()
     for group in (shape_probes(), identity.inventory(), suites.inventory(), decisions.inventory(),
-                  resilience.inventory(), delivery, types, members, models, results):
+                  resilience.inventory(), delivery, types, members, models, results, rules):
         require(not (clients.keys() & group.keys()), 'Duplicate analyzer clients')
         clients.update(group)
     identity_gates = {}
     testing_gates = {}
     decision_gates = {}
+    typed_origins = set()
     joint = {}
     for probe, gates_for_client in decisions.JOINT.items():
         require(probe in probes and probes[probe][1] == 'отказ' and probes[probe][0][0] in gates_for_client,
@@ -140,6 +143,11 @@ def report(cases, gates, diagnostics):
     for key, (_, origin) in cases.items():
         source, line = origin.rsplit('#L', 1)
         suite = Path(source).stem
+        typed = validators.ORIGINS.get(suite, {}).get(int(line))
+        if typed:
+            require(mapped.get(key) == typed and list(mapped.values()).count(typed) == 1,
+                    f'Missing or substituted typed specification case: {key}')
+            typed_origins.add(typed)
         decision = decisions.ORIGINS.get(suite, {}).get(int(line))
         if decision:
             require(mapped.get(key) == decision and list(mapped.values()).count(decision) == 1,
@@ -165,6 +173,7 @@ def report(cases, gates, diagnostics):
     require(len(identity_gates) == len(identity.ORIGINS) == 12, 'Identity probe count')
     require(len(testing_gates) == len(suites.ORIGINS) == 12, 'Testing probe count')
     require(len(decision_gates) == sum(map(len, decisions.ORIGINS.values())) == 26, 'Decision probe count')
+    require(len(typed_origins) == sum(map(len, validators.ORIGINS.values())) == 7, 'Typed specification probe count')
     expected_shape = {key: 'analyze::' + ORIGINS[int(origin.split('#L')[1])] for key, (_, origin) in cases.items()
                       if '/CodeShapeAnalyzerTests.cs#L' in origin}
     require(len(expected_shape) == len(ORIGINS) == 20 and all(mapped.get(k) == v for k, v in expected_shape.items()),
@@ -178,13 +187,14 @@ def report(cases, gates, diagnostics):
             '//parity/markers:marker_clients', '//parity/mutability:mutability_clients', 'analyzers.test_domain_types',
             '//parity/aggregates:dtf_aggregate_clients', '//parity/aggregates:factory_test',
             '//parity/factories:factory_clients', 'analyzers.test_factories',
+            '//parity/validators:validator_clients', 'analyzers.test_validators',
             '-m analyzers.health --require-app "$service/src/Journal.Api"',
             'analyzers.test_coverage', 'analyzers.test_naming', '-m analyzers.coverage ', '--domain-crate journal_domain',
             '--test-crate dtf_journal_domain_tests --log "$RUNNER_TEMP/native.log"', '//parity/naming:naming_tests',
             'parity/naming/verify.py "$RUNNER_TEMP/naming.log"')), 'Missing analyzer client or coverage controls')
     verifier = (ROOT / 'compat/analyzers/verify.py').read_text(encoding='utf-8')
     for mode, name in (('resilience', 'Resilience'), ('completion', 'Completion'), ('domain-types', 'DomainType'),
-                       ('factories', 'Factory')):
+                       ('factories', 'Factory'), ('specifications', 'Specification')):
         require('--' + mode in verifier and (ROOT / f'compat/analyzers/{name}Controls.cs').is_file(),
                 f'Missing .NET {mode} controls')
     require({'005', '006', '007', '010', '011', '012', '013', '014', '015', '020'} <= partial.keys(),
@@ -196,6 +206,22 @@ def report(cases, gates, diagnostics):
             'Missing behavior tests for factory and result contracts')
     require({'compile::replace_amount', 'compile::mutate_model'} <= set(partial['011'][1:]),
             'Missing public and private model API controls')
+    require(Counter(kind for _, kind, _ in rules.values()) == {'допуск': 10, 'отказ': 15},
+            'Missing compiled specification clients')
+    for key, (numbers, _, _) in rules.items():
+        for number in numbers:
+            require('analyze::' + key in partial.get(number, [])[1:], f'Missing specification witness: {key}')
+    for number, required in {
+        '016': ['compile::typed_rules', 'joint::assertion_as_validator', 'joint::validator_as_assertion'],
+        '018': ['compile::typed_rules', 'joint::success_for_typed_failure',
+                'seedworks::typed_command_block_collects_other_command_errors_and_skips_assertions',
+                'seedworks::typed_state_failure_runs_all_assertions_and_suppresses_warnings'],
+        '017': ['seedworks::typed_only_and_explicit_skips_agree_with_function_predicates',
+                'seedworks::mixed_typed_and_function_rules_preserve_registration_order'],
+        '024': ['seedworks::typed_command_input_does_not_enter_the_candidate_or_event'],
+        '702': ['journal_domain_tests::record_rejects_advance_validator_when_version_does_not_increase'],
+    }.items():
+        require(set(required) <= set(partial.get(number, [])[1:]), f'Missing typed rule controls: QG-{number}')
     require('parity/test_descriptors.py ../source-dotnet' in workflow and 'compat/analyzers/verify.py ../source-dotnet' in workflow
             and 'def test_every_analyzer_diagnostic_contains_canonical_qg_help_link(' in
             (HERE / 'test_descriptors.py').read_text(encoding='utf-8'), 'Missing diagnostic help checks')
@@ -264,6 +290,11 @@ def report(cases, gates, diagnostics):
         '[30 компиляций Roslyn](../compat/analyzers/FactoryControls.cs) проверяют 61 диагностику четырёх правил. '
         'В Rattle не считаются достаточными фабрика постороннего типа или префикс имени результата. '
         'Сигнатура не доказывает, что реализация фабрики сохранила состояние.', '',
+        f'[Типизированные спецификации](validators/__init__.py): {len(rules)} клиентов. '
+        '[44 компиляции Roslyn](../compat/analyzers/SpecificationControls.cs) проверяют 85 диагностик QG-016/018/024. '
+        'В Rattle роль определяется маркером стадии, а `failure` не может вернуть успех. '
+        '[Анализатор](../analyzers/test_validators.py) находит повтор типа даже у разных экземпляров. '
+        'QG025W — дополнительное предупреждение при сканировании контекста, а не новый дескриптор Roslyn.', '',
         f'Отдельно [компиляционные проверки](contracts.py): число примеров клиента — {len(probes)}. '
         'В строках «компилятор» допуск означает компиляцию корректного API, отказ — ожидаемую причину '
         'в отмеченной строке. Это проверка конкретных ограничений типов, не перенос Roslyn один к одному. '
@@ -321,7 +352,7 @@ def report(cases, gates, diagnostics):
             note, *names = partial[number]
             require(len(set(names)) >= 2 and note, f'Need controls: QG-{number}')
             if number in ('002', '003', '004', '005', '006', '007', '010', '011', '012', '013', '014', '015',
-                          '017', '020', '023', '025',
+                          '016', '017', '020', '023', '024', '025',
                           '103', '110', '111', '112', '410', '602', '603',
                           '609', '610', '611', '612', '613', '614', '615', '616', '619', '706', '707'):
                 kinds = {clients[name.removeprefix('analyze::')][1] for name in names if name.startswith('analyze::')}

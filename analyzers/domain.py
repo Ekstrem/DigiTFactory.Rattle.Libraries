@@ -1,4 +1,4 @@
-"""Domain type contracts and QG-017/023/024/025 for flat and staged SeedWorks operations."""
+"""Domain type contracts and QG-016/017/023/024/025 for flat and staged operations."""
 
 from . import catalog, construction, domain_types
 from .syntax import (Source, bare, binding, children, field, follow, mutable, parents,
@@ -114,6 +114,15 @@ def inspect_source(source, domain_project=False, types=None):
     types = types or domain_types.single(source)
     diagnostics = list(construction.diagnostics(source, domain_project, hidden, types))
     diagnostics.extend(types.diagnostics)
+    for spec in types.declared:
+        reasons = set(spec.issues)
+        for owner, fn, _ in spec.methods:
+            reasons.update(impurities(owner, fn, 'state'))
+            reasons.update(dependencies(owner, field(fn, 'parameters')))
+            reasons.update(dependencies(owner, field(fn, 'return_type')))
+        if reasons:
+            diagnostics.append(diagnostic('024', spec.at, spec.name, path(spec.at), ','.join(sorted(spec.roles)),
+                                          '; '.join(sorted(reasons))))
     checked = set()
     purity = {}
     for call in source.calls:
@@ -129,8 +138,9 @@ def inspect_source(source, domain_project=False, types=None):
                                           f'{operation} must return {construction.RESULT}'))
         args = arguments(call)
         row = {**position(call), 'operation': operation, 'skipped': []}
+        typed = set()
         if kind == construction.STAGED:
-            stages, row['skipped'], error = construction.stages(call)
+            stages, row['skipped'], error, typed = construction.stages(call)
             if error and call not in hidden:
                 diagnostics.append(diagnostic('017', call, operation, 'AggregateOperation', 'chain', error))
         else:
@@ -150,17 +160,29 @@ def inspect_source(source, domain_project=False, types=None):
                 row['skipped'].append('WithoutCommandValidation' if stage == 'command' else 'WithoutStateAssertions')
             seen, reported = set(), set()
             for arg in entries:
-                name, definition = specification(source, arg)
+                if arg in typed:
+                    spec = types.specification(arg)
+                    name = spec.name if spec else '?'
+                    if spec and stage not in spec.roles:
+                        diagnostics.append(diagnostic('016', arg, operation, name, stage,
+                                                      f'{name} requires {domain_types.ROLES[stage]} for {stage}'))
+                    elif spec:
+                        types.registrations.add(spec.key)
+                    definition = spec.at if spec else None
+                else:
+                    name, definition = specification(source, arg)
                 row[stage].append(name)
                 if definition is None:
                     gaps.append({**position(arg), 'reason': f'cannot inspect {stage} predicate {name}'})
                     continue
                 # Identity is the declaration, not the spelling or the closure body.
-                key = definition.start_byte
+                key = ('typed', name) if arg in typed else ('function', definition.start_byte)
                 if key in seen and key not in reported:
                     duplicates.append((stage, name, arg))
                     reported.add(key)
                 seen.add(key)
+                if arg in typed:
+                    continue  # checked once at its type declaration, including unregistered rules
                 reasons = set(impurities(source, definition, stage))
                 if reasons:
                     at = field(definition, 'name') or definition
@@ -178,3 +200,15 @@ def inspect_source(source, domain_project=False, types=None):
                                       '; '.join(sorted(reasons))))
     diagnostics.sort(key=lambda d: (d['line'], d['column'], d['id']))
     return {'operations': operations, 'diagnostics': diagnostics, 'gaps': gaps}
+
+
+def unregistered(infos, report):
+    """Project-only warning; absence in the supplied tree is not global dead code."""
+    used = {key for info in infos.values() for key in info.registrations}
+    for file, info in infos.items():
+        issues = report[file.as_posix()]['diagnostics']
+        for spec in info.declared:
+            if spec.roles and spec.key not in used:
+                issues.append(catalog.diagnostic('QG025W', f'{spec.name}: no typed registration in this domain',
+                                                 rule=path(spec.at), **position(spec.at)))
+        issues.sort(key=lambda d: (d['line'], d['column'], d['id']))

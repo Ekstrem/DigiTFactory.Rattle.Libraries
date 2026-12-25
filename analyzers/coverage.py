@@ -37,11 +37,13 @@ def _name(full):
     return full.rsplit('::', 1)[-1]
 
 
-def _reasons(source, predicate):
+def _reasons(source, predicate, *, typed=False):
     # Match the exact literal in a blocking branch of this specific predicate,
     # not a message of an unrelated failure (or any warning in the same function).
-    for call in walk(field(predicate, 'body')):
-        if call.type != 'call_expression' or source.resolve(field(call, 'function')) != 'dtf_seedworks::Check::Block':
+    target = 'dtf_seedworks::SpecificationFailure::Exception' if typed else 'dtf_seedworks::Check::Block'
+    calls = construction.returned(predicate) if typed else walk(field(predicate, 'body'))
+    for call in calls:
+        if call.type != 'call_expression' or source.resolve(field(call, 'function')) != target:
             continue
         if next(n for n in parents(call) if n.type in ('function_item', 'closure_expression')) != predicate:
             continue
@@ -52,11 +54,26 @@ def _reasons(source, predicate):
                 yield text(receiver)
 
 
+def _predicate(file, source, info, rule):
+    spec = info.specifications.get(rule)
+    if spec:
+        methods = [(src, f) for src, f, port in spec.methods if port == domain_types.SPECIFICATION
+                   and path(field(f, 'name')) == 'failure']
+        if len(methods) != 1:
+            raise ValueError(f'{file}: need one explicit failure method for {rule}')
+        label = re.sub(r'(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])', '_', _name(rule)).lower()
+        return spec.file, label, _reasons(*methods[0], typed=True)
+    if not _name(rule).isidentifier() or rule not in source.functions:
+        raise ValueError(f'{file}: use a named predicate function: {rule}')
+    return file, _name(rule), _reasons(source, source.functions[rule])
+
+
 def _inventory(root):
     operations, declared, attached = {}, set(), set()
     sources = dict(_project(root))
     types = domain_types.scan(sources)
     for file, source in sources.items():
+        declared.update((file, spec.name) for spec in types[file].declared if spec.roles)
         report = domain.inspect_source(source, domain_project=True, types=types[file])
         if report['gaps'] or report['diagnostics']:
             raise ValueError(f'{file}: fix domain diagnostics and gaps before measuring coverage')
@@ -78,21 +95,20 @@ def _inventory(root):
             op = _name(name)
             if op in operations or not entries[name]:
                 raise ValueError(f'{file}: ambiguous operation or no direct commit for {op}')
-            rules = set()
-            for entry in entries[name]:
-                for rule in entry['command'] + entry['state']:
-                    if not _name(rule).isidentifier() or rule not in source.functions:
-                        raise ValueError(f'{file}: use a named predicate function for {op}: {rule}')
-                    if any(_name(r) == _name(rule) and r != rule for r in rules):
-                        raise ValueError(f'{file}: ambiguous predicate: {rule}')
-                    attached.add((file, rule))
-                    rules.add(rule)
-            reasons = {_name(r): sorted(set(_reasons(source, source.functions[r]))) for r in sorted(rules)}
+            rules = {rule for entry in entries[name] for rule in entry['command'] + entry['state']}
+            reasons = {}
+            for rule in sorted(rules):
+                origin, label, literals = _predicate(file, source, types[file], rule)
+                if label in reasons:
+                    raise ValueError(f'{file}: {op} has ambiguous predicate names: {label}')
+                reasons[label] = sorted(set(literals))
+                attached.add((origin, rule))
             operations[op] = {'function': name, 'invariants': sorted(reasons), 'reasons': reasons,
                               'path': file.relative_to(root).as_posix(), **position(field(fn, 'name'))}
     if not operations:
         raise ValueError(f'{root}: no public AggregateResult operations')
-    unused = sorted(f'{p.relative_to(root).as_posix()}:{name}' for p, name in declared - attached)
+    unused = sorted(('unregistered specification: ' if name.startswith('crate::') else 'unregistered Check: ')
+                    + f'{p.relative_to(root).as_posix()}:{name}' for p, name in declared - attached)
     return operations, unused
 
 
@@ -211,7 +227,7 @@ def analyze(root, domain_crate, test_crate=None, log=None):
                 missing.append(f'{op}:verify_invariants({rule})' if rule else f'{op}:verify')
     if not any(row['invariants'] for row in operations.values()):
         missing.append('verify_invariants: no registered predicates; review explicit skips')
-    missing.extend('unregistered Check: ' + item for item in unused)
+    missing.extend(unused)
     issues = [diagnostic('QG702', root.name + ': missing coverage: ' + ', '.join(missing),
                          project=root.name, missing=missing)] if missing else []
     return {'project': root.name, 'operations': operations, 'tests': sorted(tests), 'executed': log is not None,

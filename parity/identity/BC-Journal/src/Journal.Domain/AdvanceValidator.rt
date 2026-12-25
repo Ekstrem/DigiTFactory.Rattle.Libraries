@@ -1,0 +1,16 @@
+use super::Field;
+use dtf_seedworks::{BusinessOperationSpecification, BusinessOperationValidator, Model, SpecificationFailure};
+
+pub(crate) struct AdvanceValidator;
+
+impl BusinessOperationSpecification<Field> for AdvanceValidator {
+    fn is_satisfied_by(&self, before: &Model<Field>, candidate: &Model<Field>) -> bool {
+        candidate.key().version > before.key().version
+    }
+
+    fn failure(&self) -> SpecificationFailure {
+        SpecificationFailure::Exception("version must advance".to_string())
+    }
+}
+
+impl BusinessOperationValidator<Field> for AdvanceValidator {}
