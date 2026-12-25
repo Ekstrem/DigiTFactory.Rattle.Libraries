@@ -7,6 +7,7 @@ rattle_library(
         "@rattle//library/std", "//seedworks:dtf_seedworks", "//crosscutting:dtf_crosscutting",
         "//eventbus:dtf_eventbus", "//postgres:dtf_postgres",
     ],
-    cc_deps = [],
+    # This is a library with no extern block. Only postgres and the final
+    # hosted binary need shims. Extra shims here would lose testonly.
     testonly = True,
 )
