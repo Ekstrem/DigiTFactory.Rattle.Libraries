@@ -11,6 +11,7 @@ mod live_connect;
 mod live_once;
 mod live_projection;
 mod live_composition;
+mod live_soft_delete;
 
 fn main() {
     let socket = std::env::var("DTF_TEST_PG_SOCKET").expect("missing isolated database socket");
@@ -141,4 +142,10 @@ fn main() {
     println!("ok postgres::composition_rejects_failed_save_and_keeps_projection_errors");
     live_composition::composition_reads_committed_projection_without_writing_history(&dsn);
     println!("ok postgres::composition_reads_committed_projection_without_writing_history");
+    live_soft_delete::soft_delete_filters_before_paging_and_preserves_history(&dsn);
+    println!("ok postgres::soft_delete_filters_before_paging_and_preserves_history");
+    live_soft_delete::soft_delete_requires_exact_predecessor_and_terminal_marker(&dsn);
+    println!("ok postgres::soft_delete_requires_exact_predecessor_and_terminal_marker");
+    live_soft_delete::soft_delete_concurrent_redelivery_changes_one_row_once(&dsn);
+    println!("ok postgres::soft_delete_concurrent_redelivery_changes_one_row_once");
 }

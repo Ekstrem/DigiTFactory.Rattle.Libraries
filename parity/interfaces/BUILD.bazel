@@ -1,0 +1,19 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "interface_ports",
+    root = "src/clean/ports.rt",
+    srcs = ["src/clean/ports.rt"],
+    deps = ["@rattle//library/std", "//seedworks:dtf_seedworks"],
+    testonly = True,
+    tags = ["manual"],
+)
+
+rattle_library(
+    name = "interface_clients",
+    root = "src/duplicates.rt",
+    srcs = ["src/duplicates.rt"],
+    deps = ["@rattle//library/std", "//seedworks:dtf_seedworks", ":interface_ports"],
+    testonly = True,
+    tags = ["manual"],
+)

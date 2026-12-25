@@ -1,0 +1,42 @@
+#![dialect(Rust)]
+
+use dtf_seedworks::{AggregateResult, Check, Command};
+use dtf_serialization::Scalar;
+
+pub struct Adjust { pub amount: i32 }
+pub struct Search { pub minimum: i32 }
+
+pub fn invariant_delegate(change: Adjust, submit: impl FnOnce(i32) -> Result<(), u16>) -> Result<(), u16> {
+    submit(change.amount)
+}
+
+pub fn invariant_authorize(change: Adjust, allowed: bool) -> Result<i32, u16> {
+    if !allowed { return Err(403); }
+    Ok(change.amount)
+}
+
+pub fn invariant_binding(raw: &str) -> Result<Adjust, u16> {
+    let amount = raw.parse::<i32>().map_err(|_| 400u16)?;
+    Ok(Adjust { amount })
+}
+
+pub fn invariant_query(filter: Search, stored: i32) -> Result<i32, u16> {
+    if stored < filter.minimum { Err(404) } else { Ok(stored) }
+}
+
+pub fn invariant_result(check: Check) -> u16 {
+    match check { Check::Block(_) => 409, _ => 200 }
+}
+
+pub fn invariant_ack(receipt: &AggregateResult<Scalar>) -> i64 {
+    receipt.candidate().key().version
+}
+
+pub fn invariant_metadata(meta: Command) -> Result<String, u16> {
+    if meta.subject.is_empty() { return Err(401); }
+    Ok(meta.subject)
+}
+
+pub struct Transport;
+impl Transport { pub fn validate(&self) -> bool { true } }
+pub fn invariant_foreign(client: &Transport) -> bool { client.validate() }

@@ -1,0 +1,75 @@
+#![dialect(Rust)]
+
+use dtf_seedworks::{Cancellation, DomainEvent, Guid, Model, Page, Row, StoreError};
+
+// A second service crate can compile while repeating an existing role.
+pub trait ICountsAggregateProvider { fn version(&self, id: Guid) -> i64; }
+pub fn interface_repeated_provider(a: &dyn interface_ports::ICountsAggregateProvider,
+                                   b: &dyn ICountsAggregateProvider, id: Guid) -> bool {
+    interface_ports::interface_single_provider(a, id) == b.version(id)
+}
+
+pub trait CountsProvider { fn current(&self, id: Guid) -> i64; }
+pub fn interface_short_provider(port: &dyn CountsProvider, id: Guid) -> i64 {
+    port.current(id)
+}
+
+pub trait ICountsAggregateRepository { fn history(&self, id: Guid) -> Vec<i64>; }
+pub fn interface_aggregate_repository(port: &dyn ICountsAggregateRepository, id: Guid) -> Vec<i64> {
+    port.history(id)
+}
+
+pub trait CountsCommandRepository { fn latest(&self, id: Guid) -> Option<i64>; }
+pub fn interface_command_repository(port: &dyn CountsCommandRepository, id: Guid) -> Option<i64> {
+    port.latest(id)
+}
+
+pub trait ICountsQueryRepository { fn amount(&self, id: Guid) -> Option<i32>; }
+pub fn interface_query_repository(port: &dyn ICountsQueryRepository, id: Guid) -> Option<i32> {
+    port.amount(id)
+}
+
+// Explicit local copies of the five SeedWorks infrastructure ports.
+pub trait ModelRepository<V, E> {
+    fn history(&mut self, id: Guid, ct: &Cancellation) -> Result<Vec<Model<V>>, StoreError<E>>;
+    fn through(&mut self, id: Guid, version: i64, ct: &Cancellation) -> Result<Option<Model<V>>, StoreError<E>>;
+    fn by_correlation(&mut self, token: Guid, ct: &Cancellation) -> Result<Option<Model<V>>, StoreError<E>>;
+}
+pub fn interface_model_clone<V, E>(port: &mut dyn ModelRepository<V, E>, id: Guid, ct: &Cancellation)
+    -> Result<Vec<Model<V>>, StoreError<E>> {
+    port.history(id, ct)
+}
+
+pub trait ReadRepository<R, E> {
+    fn get(&mut self, id: Guid, ct: &Cancellation) -> Result<Option<Row<R>>, StoreError<E>>;
+    fn page(&mut self, page: Page, ct: &Cancellation) -> Result<Vec<Row<R>>, StoreError<E>>;
+    fn count(&mut self, ct: &Cancellation) -> Result<u64, StoreError<E>>;
+}
+pub fn interface_read_clone<R, E>(port: &mut dyn ReadRepository<R, E>, ct: &Cancellation) -> Result<u64, StoreError<E>> {
+    port.count(ct)
+}
+
+pub trait EventWriter<V, E> {
+    fn save(&mut self, event: &DomainEvent<V>) -> Result<(), E>;
+}
+pub fn interface_writer_clone<V, E>(port: &mut dyn EventWriter<V, E>, event: &DomainEvent<V>) -> Result<(), E> {
+    port.save(event)
+}
+
+pub trait ReadModelStore<R, E> {
+    fn upsert(&mut self, row: Row<R>, ct: &Cancellation) -> Result<(), StoreError<E>>;
+    fn upsert_if_newer(&mut self, row: Row<R>, ct: &Cancellation) -> Result<bool, StoreError<E>>;
+    fn delete(&mut self, id: Guid, ct: &Cancellation) -> Result<(), StoreError<E>>;
+}
+pub fn interface_store_clone<R, E>(port: &mut dyn ReadModelStore<R, E>, row: Row<R>, ct: &Cancellation)
+    -> Result<bool, StoreError<E>> {
+    port.upsert_if_newer(row, ct)
+}
+
+pub trait EventBusProducer<V, E> {
+    fn publish(&mut self, event: &DomainEvent<V>) -> Vec<E>;
+    fn publish_durable(&mut self, event: &DomainEvent<V>) -> Result<Vec<E>, E>;
+}
+pub fn interface_bus_clone<V, E>(port: &mut dyn EventBusProducer<V, E>, event: &DomainEvent<V>) -> Result<Vec<E>, E> {
+    port.publish_durable(event)
+}

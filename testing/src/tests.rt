@@ -799,3 +799,132 @@ fn trace_detects_omitted_deletions_and_new_null_keys() {
         assert_eq!(trace.current(), &full);
     }
 }
+
+use crate::soft_delete::{Failure, Snapshot, SoftDelete, Stage};
+
+type DeletionRead = Snapshot<u8, i64, (i64, i32), i32, (i64, String)>;
+
+fn deletion_contract() -> SoftDelete<u8, i64, (i64, i32), i32, (i64, String)> {
+    SoftDelete {
+        target: 1, control: 2, deleted_at: 1700000000123,
+        before: (42, 17), after: (93, 17), other: (31, 23), visible: 17, survivor: 23,
+        history: vec![(11, "first".to_string()), (42, "second".to_string())],
+    }
+}
+
+// Scripted observations for testing the checker itself, not a storage implementation.
+fn deletion_read(deliveries: u8) -> DeletionRead {
+    let active = deliveries == 0;
+    DeletionRead {
+        retained: if active { Some((1, None, (42, 17))) } else { Some((1, Some(1700000000123), (93, 17))) },
+        other: Some((2, None, (31, 23))),
+        get: if active { Some((1, 17)) } else { None },
+        control_get: Some((2, 23)),
+        list: if active { vec![(2, 23), (1, 17)] } else { vec![(2, 23)] },
+        history: vec![(11, "first".to_string()), (42, "second".to_string())],
+        writes: if active { 7 } else { 8 },
+    }
+}
+
+fn deletion_fault(at: Stage, mut change: impl FnMut(&mut DeletionRead), expected: Failure<i32>) {
+    let mut deliveries = 0u8;
+    let result = deletion_contract().verify(&mut deliveries, |n| {
+        let stage = match *n { 0 => Stage::Before, 1 => Stage::Deleted, _ => Stage::Repeated };
+        let mut read = deletion_read(*n);
+        if stage == at { change(&mut read); }
+        Ok(read)
+    }, |n| { *n += 1; Ok(()) });
+    assert_eq!(result, Err(expected));
+    assert_eq!(deliveries, match at { Stage::Before => 0, Stage::Deleted => 1, Stage::Repeated => 2 });
+}
+
+#[test]
+fn soft_delete_requires_fresh_reads_and_one_effect_for_two_deliveries() {
+    let mut calls = Vec::new();
+    let result = deletion_contract().verify(&mut calls, |log| {
+        let read = deletion_read((log.len() / 2) as u8);
+        log.push("read");
+        Ok::<_, i32>(read)
+    }, |log| { log.push("deliver"); Ok(()) });
+    assert_eq!(result, Ok(()));
+    assert_eq!(calls, vec!["read", "deliver", "read", "deliver", "read"]);
+    // A cached pre-delete observation and a stale image after replay must both fail.
+    for stage in [Stage::Deleted, Stage::Repeated] {
+        deletion_fault(stage, |s| *s = deletion_read(0), Failure::Retained(stage));
+    }
+}
+
+#[test]
+fn soft_delete_rejects_vacuous_fixtures_and_counter_overflow_before_delivery() {
+    let mut same = deletion_contract();
+    same.control = same.target;
+    let mut empty = deletion_contract();
+    empty.history.clear();
+    for invalid in [same, empty] {
+        let result = invalid.verify(&mut (), |_| Err(1), |_| Err(2));
+        assert_eq!(result, Err(Failure::InvalidFixture));
+    }
+    deletion_fault(Stage::Before, |s| s.writes = u64::MAX, Failure::CounterOverflow);
+    deletion_fault(Stage::Before, |s| s.retained = Some((1, Some(1700000000123), (42, 17))),
+                   Failure::DeletedAt(Stage::Before));
+}
+
+#[test]
+fn soft_delete_checks_retention_timestamp_history_and_write_count() {
+    for stage in [Stage::Before, Stage::Deleted, Stage::Repeated] {
+        deletion_fault(stage, |s| s.retained = None, Failure::Retained(stage));
+        deletion_fault(stage, |s| s.other = None, Failure::Control(stage));
+        deletion_fault(stage, |s| s.other = Some((2, Some(93), (31, 23))), Failure::Control(stage));
+        deletion_fault(stage, |s| s.history.clear(), Failure::History(stage));
+        deletion_fault(stage, |s| s.history[0].1 = "wrong".to_string(), Failure::History(stage));
+        deletion_fault(stage, |s| s.history[1].0 = 93, Failure::History(stage));
+    }
+    for stage in [Stage::Deleted, Stage::Repeated] {
+        deletion_fault(stage, |s| s.retained = Some((2, Some(1700000000123), (93, 17))), Failure::Retained(stage));
+        deletion_fault(stage, |s| s.retained = Some((1, Some(1700000000123), (94, 17))), Failure::Retained(stage));
+        deletion_fault(stage, |s| s.retained = Some((1, None, (93, 17))), Failure::DeletedAt(stage));
+        deletion_fault(stage, |s| s.retained = Some((1, Some(1700000000124), (93, 17))), Failure::DeletedAt(stage));
+        deletion_fault(stage, |s| s.writes = 7, Failure::Writes(stage));
+        deletion_fault(stage, |s| s.writes = 9, Failure::Writes(stage));
+    }
+}
+
+#[test]
+fn soft_delete_filters_list_and_both_lookups_independently() {
+    deletion_fault(Stage::Before, |s| s.get = None, Failure::Get(Stage::Before));
+    deletion_fault(Stage::Before, |s| s.get = Some((2, 17)), Failure::Get(Stage::Before));
+    deletion_fault(Stage::Before, |s| s.list[1] = (2, 23), Failure::List(Stage::Before));
+    for stage in [Stage::Before, Stage::Deleted, Stage::Repeated] {
+        deletion_fault(stage, |s| s.control_get = None, Failure::ControlGet(stage));
+        deletion_fault(stage, |s| s.control_get = Some((2, 17)), Failure::ControlGet(stage));
+        deletion_fault(stage, |s| s.list.clear(), Failure::List(stage));
+        deletion_fault(stage, |s| s.list.push((2, 23)), Failure::List(stage));
+        deletion_fault(stage, |s| s.list[0] = (2, 17), Failure::List(stage));
+    }
+    for stage in [Stage::Deleted, Stage::Repeated] {
+        deletion_fault(stage, |s| s.get = Some((1, 17)), Failure::Get(stage));
+        deletion_fault(stage, |s| s.list.push((1, 17)), Failure::List(stage));
+        deletion_fault(stage, |s| s.list[0] = (1, 17), Failure::List(stage));
+    }
+}
+
+#[test]
+fn soft_delete_propagates_adapter_failures_and_stops_immediately() {
+    for (fail_at, error) in [(1, Failure::Capture(Stage::Before, 51)),
+                             (2, Failure::Deliver(Stage::Deleted, 52)),
+                             (3, Failure::Capture(Stage::Deleted, 51)),
+                             (4, Failure::Deliver(Stage::Repeated, 52)),
+                             (5, Failure::Capture(Stage::Repeated, 51))] {
+        let mut calls = 0;
+        let result = deletion_contract().verify(&mut calls, |n| {
+            *n += 1;
+            if *n == fail_at { return Err(51); }
+            Ok(deletion_read((*n / 2) as u8))
+        }, |n| {
+            *n += 1;
+            if *n == fail_at { Err(52) } else { Ok(()) }
+        });
+        assert_eq!(result, Err(error));
+        assert_eq!(calls, fail_at);
+    }
+}

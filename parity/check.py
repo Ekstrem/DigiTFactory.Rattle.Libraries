@@ -23,6 +23,8 @@ import field_ports
 import handler_logic
 import identity
 import infrastructure
+import interfaces
+import invariants
 import layout
 import markers
 import mutability
@@ -146,13 +148,15 @@ def report(cases, gates, diagnostics):
     handlers, logic, readers = application.inventory(), handler_logic.inventory(), query_ports.inventory()
     contracts, principals = dto.inventory(), actors.inventory()
     views, observers = read_models.inventory(), projections.inventory()
+    outside, duplicates = invariants.inventory(), interfaces.inventory()
     typed = {key: kind for key, (numbers, kind, _) in probes.items() if '201' in numbers}
     require(Counter(typed.values()) == {'допуск': 2, 'отказ': 8}
             and all(partial.get('201', [])[1:].count('compile::' + key) == 1 for key in typed),
             'Missing request/response compiler controls')
     for group in (shape_probes(), identity.inventory(), suites.inventory(), decisions.inventory(),
                   resilience.inventory(), delivery, types, members, models, results, rules, modules, registration, ports,
-                  decorators, buses, fields, paths, handlers, logic, readers, contracts, principals, views, observers):
+                  decorators, buses, fields, paths, handlers, logic, readers, contracts, principals, views, observers,
+                  outside, duplicates):
         require(not (clients.keys() & group.keys()), 'Duplicate analyzer clients')
         clients.update(group)
     identity_gates = {}
@@ -259,6 +263,8 @@ def report(cases, gates, diagnostics):
             '--contract "$service/trace.json" --log "$RUNNER_TEMP/native.log"' in workflow,
             'Missing Journal trace contract, analyzer or native results')
     for analyzer, controls in [('trace', ['journal_links', 'routes_and_responses', 'delta_and_view', 'native_evidence']),
+                               ('invariants', ['compiled_clients', 'only_direct_domain_is_exempt', 'missing_command_is_not_a_pass']),
+                               ('interfaces', ['compiled_clients', 'platform_copies_still_match_real_traits', 'warning_cli']),
                                ('bearer', ['strict_host_and_different_policy', 'registration', 'protected_dispatch', 'warning_cli']),
                                ('actions', ['journal_and_catalog', 'real_api_mutations', 'parser_boundaries_and_disguised_sites']),
                                ('composition', ['graph', 'store_bindings', 'bus_and_receipt', 'projection_and_connection'])]:
@@ -272,6 +278,13 @@ def report(cases, gates, diagnostics):
             and 'await Composition.Check(' in (ROOT / 'compat/postgres/Program.cs').read_text(encoding='utf-8'),
             'Missing source DI or InMemory check')
     once = {key for key, path in postgres.items() if '/live_once.rt#' in path}
+    retained = {k for k in native if k.startswith('testing::soft_delete_')}
+    retention_pg = {k for k, path in postgres.items() if '/live_soft_delete.rt#' in path}
+    require(len(retained) == 5 and len(retention_pg) == 3
+            and Counter(partial.get('709', [])[1:]) == Counter(retained | retention_pg)
+            and (ROOT / 'testing/src/soft_delete.rt').is_file()
+            and 'pub struct RetainedStore' in (ROOT / 'postgres/src/read.rt').read_text(encoding='utf-8'),
+            'Missing or substituted QG-709 retention controls')
     require(len(once) == 9 and Counter(partial.get('207', [])[1:]) == Counter(once)
             and 'bash postgres/live.sh bazel-bin/postgres/live ../source-dotnet' in workflow
             and 'await source.GetByCorrelationToken(first, default)' in
@@ -285,6 +298,10 @@ def report(cases, gates, diagnostics):
             '//parity/layout:layout_clients', 'analyzers.test_layout', 'analyzers.test_transitions',
             '//parity/providers:provider_clients', 'analyzers.test_provider',
             '//parity/infrastructure:infrastructure_clients', 'analyzers.test_infrastructure',
+            '//parity/invariants:invariant_clients', 'analyzers.test_invariants',
+            '//parity/interfaces:interface_clients', 'analyzers.test_interfaces',
+            '-m analyzers.invariants parity/invariants/src/clean --command Adjust',
+            '-m analyzers.interfaces parity/interfaces/src/clean --context Counts --deny-warnings',
             '//parity/notifiers:notifier_clients', 'analyzers.test_notifiers',
             '//parity/adapters:adapter_clients', 'analyzers.test_adapters',
             '//parity/field_ports:field_clients', 'analyzers.test_field_ports',
@@ -363,6 +380,7 @@ def report(cases, gates, diagnostics):
     for package, cases_for_gate, expected in (
             ('notifiers', decorators, {'допуск': 5, 'отказ': 12}), ('adapters', buses, {'допуск': 10, 'отказ': 15}),
             ('field_ports', fields, {'допуск': 2, 'отказ': 6}),
+            ('invariants', outside, {'допуск': 8, 'отказ': 12}), ('interfaces', duplicates, {'допуск': 6, 'предупреждение': 10}),
             ('application', handlers, {'допуск': 6, 'отказ': 22, 'предупреждение': 1}),
             ('dto', contracts, {'допуск': 4, 'отказ': 9, 'предупреждение': 12}),
             ('actors', principals, {'допуск': 4, 'отказ': 12}),
@@ -374,7 +392,8 @@ def report(cases, gates, diagnostics):
                 and (HERE / package / 'BUILD.bazel').is_file()
                 and (ROOT / 'analyzers' / f'test_{suite}.py').is_file(), f'Missing {package} clients or tests')
     for key, (numbers, _, _) in {**registration, **ports, **decorators, **buses, **fields, **paths,
-                                 **handlers, **logic, **readers, **contracts, **principals, **views, **observers}.items():
+                                 **handlers, **logic, **readers, **contracts, **principals, **views, **observers,
+                                 **outside, **duplicates}.items():
         for number in numbers:
             require(partial.get(number, [])[1:].count('analyze::' + key) == 1, f'Missing QG-{number} witness: {key}')
     for name, numbers in (
@@ -481,6 +500,11 @@ def report(cases, gates, diagnostics):
         f'вариантов Authorization × POST/GET, из них {len(bearer.INVALID)} невалидных. [Библиотека](../bearer/src/lib.rt) '
         'использует [libjose](../bearer/verify.c). Это выбранный профиль RS256, не порт готового JwtBearer из .NET или '
         'смена контрактов Journal. QG-614 не проверяет JWT.', '',
+        f'QG-607: {len(outside)} клиентов [переноса инвариантов](invariants). QG-608: {len(duplicates)} клиентов '
+        '[дублирования портов](interfaces). Оба анализатора работают с исходниками одного контекста, а не с графом типов.', '',
+        f'QG-709: {len(retained)} тестов [контракта](../testing/src/soft_delete.rt), {len(retention_pg)} сценария '
+        '[PostgreSQL](../postgres/src/live_soft_delete.rt). Физические изменения считает триггер. '
+        'У обычного ReadStore удаление остаётся физическим.', '',
         f'QG-601: {len(trace)} разделов [технического контракта Journal](identity/BC-Journal/trace.json). '
         '[Проверка](../analyzers/trace.py) требует граф зависимостей, согласованные исходники и лог нативных тестов. '
         '[Подмены](../analyzers/test_trace.py) не считаются компилируемыми клиентами. '
@@ -611,9 +635,9 @@ def report(cases, gates, diagnostics):
                           '016', '017', '020', '023', '024', '025',
                           '101', '102', '103', '104', '105', '106', '108', '109', '110', '111', '112',
                           '201', '202', '203', '204', '205', '206', '209', '210', '211', '212', '213', '410', '501', '602', '603',
-                          '609', '610', '611', '612', '613', '614', '615', '616', '619', '706', '707'):
+                          '607', '608', '609', '610', '611', '612', '613', '614', '615', '616', '619', '706', '707'):
                 kinds = {clients[name.removeprefix('analyze::')][1] for name in names if name.startswith('analyze::')}
-                expected = {'допуск', 'предупреждение' if number in ('108', '110', '205', '206', '501') else 'отказ'}
+                expected = {'допуск', 'предупреждение' if number in ('108', '110', '205', '206', '501', '608') else 'отказ'}
                 if number == '108':
                     expected.add('не определено')
                 if number == '210':

@@ -16,6 +16,7 @@ pub struct ReadStore<C: ReadCodec> {
     table: String,
     field: String,
     codec: C,
+    retained: bool,
 }
 
 impl<C: ReadCodec> ReadStore<C> {
@@ -28,18 +29,26 @@ impl<C: ReadCodec> ReadStore<C> {
         let table = identifier(table)?;
         let field = identifier(field)?;
         let table = format!("{}.{}", schema, table);
-        Ok(Self { db, schema, table, field, codec })
+        Ok(Self { db, schema, table, field, codec, retained: false })
     }
 
     /// Create missing objects only. Existing tables must already have this layout.
     pub fn migrate(&mut self) -> Result<(), Error> {
         let schema = format!("CREATE SCHEMA IF NOT EXISTS {}", self.schema);
+        let retention = if self.retained {
+            r#", "DeletedAt" bigint, "DeletedFrom" bigint,
+            CHECK (("DeletedAt" IS NULL) = ("DeletedFrom" IS NULL)),
+            CHECK ("DeletedAt" >= 0 AND "DeletedFrom" < "Version")"#
+        } else { "" };
         let table = format!(r#"CREATE TABLE IF NOT EXISTS {} (
-            "Id" uuid PRIMARY KEY, "Version" bigint NOT NULL, {} text NOT NULL)"#,
-            self.table, self.field);
+            "Id" uuid PRIMARY KEY, "Version" bigint NOT NULL, {} text NOT NULL{})"#,
+            self.table, self.field, retention);
+        let check = format!(r#"SELECT "DeletedAt", "DeletedFrom" FROM {} LIMIT 0"#, self.table);
+        let retained = self.retained;
         self.db.transaction(|db| {
             db.query(&schema, &[])?;
             db.query(&table, &[])?;
+            if retained { db.query(&check, &[])?; }
             Ok(())
         })
     }
@@ -60,7 +69,9 @@ impl<C: ReadCodec> ReadStore<C> {
         let data = self.codec.encode(&row.data).map_err(StoreError::Backend)?;
         // PostgreSQL evaluates the predicate on the locked conflicting row. A skipped
         // update returns no row; a separate SELECT would race with another projector.
-        let guard = if only_newer { r#"WHERE stored."Version" < EXCLUDED."Version""# } else { "" };
+        let guard = if self.retained {
+            r#"WHERE stored."DeletedAt" IS NULL AND stored."Version" < EXCLUDED."Version""#
+        } else if only_newer { r#"WHERE stored."Version" < EXCLUDED."Version""# } else { "" };
         let sql = format!(r#"INSERT INTO {} AS stored ("Id", "Version", {})
             VALUES ($1::uuid, $2::bigint, $3::text)
             ON CONFLICT ("Id") DO UPDATE SET "Version" = EXCLUDED."Version", {} = EXCLUDED.{}
@@ -80,8 +91,9 @@ impl<C: ReadCodec> ReadStore<C> {
 impl<C: ReadCodec> ReadRepository<C::Value, Error> for ReadStore<C> {
     fn get(&mut self, id: Guid, ct: &Cancellation) -> Result<Option<Row<C::Value>>, StoreError<Error>> {
         ct.check()?;
-        let sql = format!(r#"SELECT "Id", "Version", {} FROM {} WHERE "Id" = $1::uuid"#,
-            self.field, self.table);
+        let visible = if self.retained { r#" AND "DeletedAt" IS NULL"# } else { "" };
+        let sql = format!(r#"SELECT "Id", "Version", {} FROM {} WHERE "Id" = $1::uuid{}"#,
+            self.field, self.table, visible);
         let id = guid::format(id);
         let rows = self.db.query(&sql, &[Some(id.as_str())]).map_err(StoreError::Backend)?;
         ct.check()?;
@@ -104,8 +116,9 @@ impl<C: ReadCodec> ReadRepository<C::Value, Error> for ReadStore<C> {
         }
         let size = page.size().to_string();
         let offset = page.offset().to_string();
-        let sql = format!(r#"SELECT "Id", "Version", {} FROM {}
-            ORDER BY "Id" LIMIT $1::bigint OFFSET $2::bigint"#, self.field, self.table);
+        let visible = if self.retained { r#" WHERE "DeletedAt" IS NULL"# } else { "" };
+        let sql = format!(r#"SELECT "Id", "Version", {} FROM {}{}
+            ORDER BY "Id" LIMIT $1::bigint OFFSET $2::bigint"#, self.field, self.table, visible);
         let params = [Some(size.as_str()), Some(offset.as_str())];
         let rows = self.db.query(&sql, &params).map_err(StoreError::Backend)?;
         let mut page_rows = Vec::new();
@@ -119,7 +132,8 @@ impl<C: ReadCodec> ReadRepository<C::Value, Error> for ReadStore<C> {
 
     fn count(&mut self, ct: &Cancellation) -> Result<u64, StoreError<Error>> {
         ct.check()?;
-        let sql = format!("SELECT count(*) FROM {}", self.table);
+        let visible = if self.retained { r#" WHERE "DeletedAt" IS NULL"# } else { "" };
+        let sql = format!("SELECT count(*) FROM {}{}", self.table, visible);
         let rows = self.db.query(&sql, &[]).map_err(StoreError::Backend)?;
         ct.check()?;
         rows.required(0, 0).map_err(StoreError::Backend)?.parse::<u64>()
@@ -144,4 +158,66 @@ impl<C: ReadCodec> ReadModelStore<C::Value, Error> for ReadStore<C> {
         self.db.query(&sql, &[Some(id.as_str())]).map_err(StoreError::Backend)?;
         Ok(())
     }
+}
+
+/// A separate, terminal soft-deletion profile (QG-709). Use an exclusive table:
+/// never also open it as a regular ReadStore. No unconditional write or hard
+/// delete port. Historical queries belong to the event store, not this view.
+pub struct RetainedStore<C: ReadCodec> {
+    inner: ReadStore<C>,
+}
+
+impl<C: ReadCodec> RetainedStore<C> {
+    pub fn new(db: Client, schema: &str, table: &str, field: &str, codec: C) -> Result<Self, Error> {
+        if matches!(field, "DeletedAt" | "DeletedFrom") { return Err(Error::InvalidIdentifier); }
+        let mut inner = ReadStore::new(db, schema, table, field, codec)?;
+        inner.retained = true;
+        Ok(Self { inner })
+    }
+
+    /// Create missing objects only; do not silently upgrade an existing view.
+    pub fn migrate(&mut self) -> Result<(), Error> { self.inner.migrate() }
+
+    /// Full public row, not a delta. Never revive a deleted key, even at a newer version.
+    pub fn upsert_if_newer(&mut self, row: Row<C::Value>, ct: &Cancellation) -> Result<bool, StoreError<Error>> {
+        self.inner.write(row, true, ct)
+    }
+
+    /// Use the event's previous and new stream versions and its original Unix
+    /// millisecond timestamp. True = applied, false = identical redelivery.
+    /// A missing predecessor must be recovered, not silently counted as success.
+    pub fn mark_deleted(&mut self, id: Guid, previous: i64, version: i64, deleted_at: i64, ct: &Cancellation)
+        -> Result<bool, StoreError<Error>>
+    {
+        ct.check()?;
+        if version <= previous || deleted_at < 0 { return Err(StoreError::Backend(Error::InvalidData)); }
+        let id = guid::format(id);
+        let old = previous.to_string();
+        let new = version.to_string();
+        let time = deleted_at.to_string();
+        let params = [Some(id.as_str()), Some(old.as_str()), Some(new.as_str()), Some(time.as_str())];
+        let sql = format!(r#"UPDATE {} SET "DeletedFrom" = $2::bigint, "Version" = $3::bigint,
+            "DeletedAt" = $4::bigint WHERE "Id" = $1::uuid AND "Version" = $2::bigint
+            AND "DeletedAt" IS NULL RETURNING "Id""#, self.inner.table);
+        let rows = self.inner.db.query(&sql, &params).map_err(StoreError::Backend)?;
+        if rows.len() == 1 { return Ok(true); }
+        if rows.len() != 0 { return Err(StoreError::Backend(Error::InvalidData)); }
+        // A concurrent UPDATE may have won after our original snapshot. A new
+        // statement sees its commit. Under this API the tombstone is immutable.
+        ct.check()?;
+        let replay = format!(r#"SELECT 1 FROM {} WHERE "Id" = $1::uuid AND "DeletedFrom" = $2::bigint
+            AND "Version" = $3::bigint AND "DeletedAt" = $4::bigint"#, self.inner.table);
+        let result = self.inner.db.query(&replay, &params).map_err(StoreError::Backend)?;
+        if result.len() == 1 { Ok(false) } else { Err(StoreError::Conflict) }
+    }
+}
+
+impl<C: ReadCodec> ReadRepository<C::Value, Error> for RetainedStore<C> {
+    fn get(&mut self, id: Guid, ct: &Cancellation) -> Result<Option<Row<C::Value>>, StoreError<Error>> {
+        self.inner.get(id, ct)
+    }
+    fn page(&mut self, page: Page, ct: &Cancellation) -> Result<Vec<Row<C::Value>>, StoreError<Error>> {
+        self.inner.page(page, ct)
+    }
+    fn count(&mut self, ct: &Cancellation) -> Result<u64, StoreError<Error>> { self.inner.count(ct) }
 }

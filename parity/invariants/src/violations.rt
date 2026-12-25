@@ -1,0 +1,65 @@
+#![dialect(Rust)]
+
+use invariant_inputs::Adjust as Input;
+use dtf_seedworks::{AggregateOperation as Start, AggregateResult, BusinessOperationSpecification as Rule,
+    Check, Model, Rules, SpecificationFailure, StateChecks, commit as decide};
+use dtf_serialization::Scalar;
+
+pub struct ReduceCommand { pub amount: i32 }
+pub struct Controller;
+impl Controller {
+    pub fn invariant_controller(&self, edit: ReduceCommand) -> Result<(), u16> {
+        if edit.amount < 1 { return Err(422); }
+        Ok(())
+    }
+}
+
+pub fn invariant_aliased(edit: &Input) -> Result<i32, u16> {
+    let dto = edit;
+    let n = dto.amount;
+    if n > 100 { Err(409) } else { Ok(n) }
+}
+
+pub fn invariant_match(edit: &Input) -> bool {
+    match edit.amount { 1..=99 => true, _ => false }
+}
+
+pub fn invariant_predicate(old: &Model<Scalar>, next: &Model<Scalar>) -> Check {
+    if old.key().version < next.key().version { Check::Pass } else { Check::Block("stale".to_string()) }
+}
+
+pub fn invariant_callback(old: &Model<Scalar>, next: &Model<Scalar>) -> Check {
+    let apply = invariant_predicate;
+    apply(old, next)
+}
+
+pub fn invariant_flat(old: &Model<Scalar>, next: &Model<Scalar>, checks: Rules<'_, Scalar>) -> AggregateResult<Scalar> {
+    let transition = decide;
+    transition(old, next, checks, Rules::skip())
+}
+
+pub fn invariant_staged(old: &Model<Scalar>, next: &Model<Scalar>) -> AggregateResult<Scalar> {
+    Start::commit(old, next).without_command_validation().validate_state(&invariant_predicate).finish()
+}
+
+pub fn invariant_finish(checks: StateChecks<'_, Scalar>) -> AggregateResult<Scalar> { checks.finish() }
+
+pub struct Advance;
+impl Rule<Scalar> for Advance {
+    fn is_satisfied_by(&self, old: &Model<Scalar>, new: &Model<Scalar>) -> bool { new.key().version > old.key().version }
+    fn failure(&self) -> SpecificationFailure { SpecificationFailure::Exception("stale".to_string()) }
+}
+
+pub fn invariant_ufcs(old: &Model<Scalar>, next: &Model<Scalar>) -> bool {
+    <Advance as Rule<Scalar>>::is_satisfied_by(&Advance, old, next)
+}
+
+pub fn invariant_bound<T: Rule<Scalar>>(rule: &T, old: &Model<Scalar>, next: &Model<Scalar>) -> bool {
+    rule.is_satisfied_by(old, next)
+}
+
+pub struct AmountValidator;
+impl AmountValidator { pub fn validate(&self, n: i32) -> bool { n > 0 } }
+pub fn invariant_named(gate: &AmountValidator, edit: Input) -> bool { gate.validate(edit.amount) }
+
+pub fn invariant_warning() -> Check { Check::Warn("ceiling".to_string()) }

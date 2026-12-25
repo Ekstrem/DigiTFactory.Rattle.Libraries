@@ -1,0 +1,42 @@
+#![dialect(Rust)]
+
+use dtf_seedworks::{Cancellation, Guid, Model, Row, StoreError};
+
+pub trait ICountsAggregateProvider { fn version(&self, id: Guid) -> i64; }
+pub fn interface_single_provider(port: &dyn ICountsAggregateProvider, id: Guid) -> i64 {
+    port.version(id)
+}
+
+pub trait IRepository { fn history(&self, id: Guid) -> Vec<i64>; }
+pub fn interface_history_port(port: &dyn IRepository, id: Guid) -> Vec<i64> {
+    port.history(id)
+}
+
+pub trait CountsReadRepository { fn amount(&self, id: Guid) -> Option<i32>; }
+pub fn interface_read_port(port: &dyn CountsReadRepository, id: Guid) -> Option<i32> {
+    port.amount(id)
+}
+
+pub trait CountsEventWriter { fn append(&mut self, id: Guid, value: i32); }
+pub trait CountsReadModelStore { fn project(&mut self, id: Guid, value: i32); }
+pub fn interface_write_ports(log: &mut dyn CountsEventWriter, view: &mut dyn CountsReadModelStore, id: Guid, value: i32) {
+    log.append(id, value);
+    view.project(id, value);
+}
+
+// Re-exporting the same trait, implementing it and naming a type are not declarations of new ports.
+pub use self::ICountsAggregateProvider as CountsProvider;
+pub struct CountsAggregateProvider(pub i64);
+impl CountsProvider for CountsAggregateProvider {
+    fn version(&self, _: Guid) -> i64 { self.0 }
+}
+pub fn interface_impl_and_alias(port: &CountsAggregateProvider, id: Guid) -> i64 {
+    interface_single_provider(port, id)
+}
+
+pub type CountsAggregateRepository<'a> = &'a mut dyn dtf_seedworks::ModelRepository<i32, ()>;
+pub fn interface_platform_bounds<R: dtf_seedworks::ReadRepository<i32, ()>>(
+    history: CountsAggregateRepository<'_>, view: &mut R, id: Guid, ct: &Cancellation,
+) -> Result<(Option<Model<i32>>, Option<Row<i32>>), StoreError<()>> {
+    Ok((history.through(id, i64::MAX, ct)?, view.get(id, ct)?))
+}

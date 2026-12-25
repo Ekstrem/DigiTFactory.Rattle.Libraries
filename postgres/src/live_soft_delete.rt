@@ -1,0 +1,183 @@
+//! QG-709: the SQL observer and historical resolver do not use the public filter.
+use crate::live_flow::change;
+use dtf_postgres::{Client, Error};
+use dtf_postgres::event::{EventLog, FullEventStore};
+use dtf_postgres::read::{ReadCodec, ReadStore, RetainedStore};
+use dtf_seedworks::{Cancellation, Command, DomainEvent, EventWriter, Guid, Model, ModelRepository,
+    Page, ReadRepository, Row, Rules, StoreError, commit};
+use dtf_serialization::{Scalar, ScalarCodec, Serializer, guid};
+use dtf_testing::soft_delete::{Snapshot, SoftDelete};
+use std::thread;
+
+const TARGET: Guid = [1; 16];
+const OTHER: Guid = [2; 16];
+const STAMP: i64 = 1700000000123;
+struct Count;
+impl ReadCodec for Count {
+    type Value = i32;
+    fn encode(&self, n: &i32) -> Result<String, Error> { Ok(n.to_string()) }
+    fn decode(&self, text: &str) -> Result<i32, Error> { text.parse().map_err(|_| Error::InvalidData) }
+}
+
+fn open(dsn: &str, table: &str) -> RetainedStore<Count> {
+    RetainedStore::new(Client::connect(dsn).unwrap(), "Retention", table, "Count", Count).unwrap()
+}
+
+fn project_delete(store: &mut RetainedStore<Count>, event: &DomainEvent<Scalar>, ct: &Cancellation)
+    -> Result<bool, StoreError<Error>>
+{
+    if event.command().name != "Delete" { return Err(StoreError::Backend(Error::InvalidData)); }
+    let ms = match event.changes().get("deleted_at") {
+        Some(Some(Scalar::Text(value))) => value.parse::<i64>().map_err(|_| StoreError::Backend(Error::InvalidData))?,
+        _ => return Err(StoreError::Backend(Error::InvalidData)),
+    };
+    store.mark_deleted(event.id(), event.version(), event.command().version, ms, ct)
+}
+
+type Physical = (Guid, Option<i64>, (i64, i32));
+type Observation = Snapshot<Guid, i64, (i64, i32), (i64, i32), Model<Scalar>>;
+struct Adapter {
+    admin: Client,
+    view: RetainedStore<Count>,
+    log: FullEventStore<Serializer<ScalarCodec>>,
+}
+
+fn physical(db: &mut Client, id: Guid) -> Option<Physical> {
+    let key = guid::format(id);
+    let rows = db.query(r#"SELECT "Id", "DeletedAt", "Version", "Count", "DeletedFrom"
+        FROM "Retention"."Counts" WHERE "Id"=$1::uuid"#, &[Some(&key)]).unwrap();
+    if rows.len() == 0 { return None; }
+    assert_eq!(rows.len(), 1);
+    let stamp = rows.get(0, 1).unwrap().map(|n| n.parse::<i64>().unwrap());
+    let source = rows.get(0, 4).unwrap().map(|n| n.parse::<i64>().unwrap());
+    assert_eq!(source, stamp.map(|_| 42));
+    Some((guid::parse(&rows.required(0, 0).unwrap()).unwrap(), stamp,
+        (rows.required(0, 2).unwrap().parse().unwrap(), rows.required(0, 3).unwrap().parse().unwrap())))
+}
+
+fn public(row: Row<i32>) -> (Guid, (i64, i32)) { (row.id, (row.version, row.data)) }
+
+fn observe(db: &mut Adapter) -> Result<Observation, StoreError<Error>> {
+    let ct = Cancellation::new();
+    let get = db.view.get(TARGET, &ct)?.map(public);
+    let control_get = db.view.get(OTHER, &ct)?.map(public);
+    let mut list = Vec::new();
+    // The target sorts FIRST. Filtering after applying LIMIT would empty page one.
+    for number in 1..=3 {
+        let rows = db.view.page(Page::new(number, 1).unwrap(), &ct)?;
+        assert!(rows.len() <= 1);
+        if rows.is_empty() { break; }
+        for row in rows { list.push(public(row)); }
+    }
+    assert_eq!(db.view.count(&ct)?, list.len() as u64);
+    let old = db.log.through(TARGET, 42, &ct)?.ok_or(StoreError::Conflict)?;
+    let origin = db.log.by_correlation([1; 16], &ct)?.ok_or(StoreError::Conflict)?;
+    let writes = db.admin.query(r#"SELECT count(*) FROM "Retention"."Changes""#, &[]).unwrap();
+    Ok(Snapshot { retained: physical(&mut db.admin, TARGET), other: physical(&mut db.admin, OTHER),
+        get, control_get, list, history: vec![old, origin], writes: writes.required(0, 0).unwrap().parse().unwrap() })
+}
+
+pub fn soft_delete_filters_before_paging_and_preserves_history(dsn: &str) {
+    let mut view = open(dsn, "Counts");
+    view.migrate().unwrap();
+    view.migrate().unwrap();
+    let mut admin = Client::connect(dsn).unwrap();
+    admin.query(r#"CREATE TABLE "Retention"."Changes" (op text NOT NULL)"#, &[]).unwrap();
+    admin.query(r#"CREATE FUNCTION "Retention".audit() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN INSERT INTO "Retention"."Changes" VALUES (TG_OP); RETURN NULL; END; $$"#, &[]).unwrap();
+    admin.query(r#"CREATE TRIGGER audit AFTER INSERT OR UPDATE OR DELETE ON "Retention"."Counts"
+        FOR EACH ROW EXECUTE FUNCTION "Retention".audit()"#, &[]).unwrap();
+    let codec = Serializer::create_default(ScalarCodec, ScalarCodec::registry().unwrap());
+    let mut log = FullEventStore::new(EventLog::new(Client::connect(dsn).unwrap(), "RetainedHistory").unwrap(), codec);
+    log.log().migrate().unwrap();
+    let first = change(&Model::empty(TARGET), 42, 1, 17);
+    let second = change(&Model::empty(OTHER), 31, 2, 23);
+    let ct = Cancellation::new();
+    for event in [first.event().unwrap(), second.event().unwrap()] {
+        log.save(event).unwrap();
+        let count = match event.changes().get("count") {
+            Some(Some(Scalar::Int(n))) => *n,
+            _ => panic!("expected a count"),
+        };
+        let row = Row { id: event.id(), version: event.command().version, data: count };
+        assert_eq!(view.upsert_if_newer(row, &ct), Ok(true));
+    }
+    let before = first.candidate();
+    let next = before.candidate(Command { name: "Delete".to_string(), version: 93,
+        subject: "owner".to_string(), correlation_token: [3; 16] })
+        .with("deleted_at", Some(Scalar::Text(STAMP.to_string())));
+    let decision = commit(before, &next, Rules::skip(), Rules::skip());
+    let event = decision.event().unwrap();
+    log.save(event).unwrap();
+    let mut db = Adapter { admin, view, log };
+    let contract = SoftDelete {
+        target: TARGET, control: OTHER, deleted_at: STAMP, before: (42, 17), after: (93, 17), other: (31, 23),
+        visible: (42, 17), survivor: (31, 23), history: vec![before.clone(), before.clone()],
+    };
+    let mut results = Vec::new();
+    contract.verify(&mut db, observe, |db| {
+        results.push(project_delete(&mut db.view, event, &ct)?);
+        Ok(())
+    }).unwrap();
+    assert_eq!(results, vec![true, false]);
+    assert_eq!(db.log.history(TARGET, &ct).unwrap(), vec![before.clone(), next]);
+    assert_eq!(open(dsn, "Counts").get(TARGET, &ct), Ok(None));
+}
+
+pub fn soft_delete_requires_exact_predecessor_and_terminal_marker(dsn: &str) {
+    let mut view = open(dsn, "Strict");
+    view.migrate().unwrap();
+    for field in ["DeletedAt", "DeletedFrom"] {
+        assert!(matches!(RetainedStore::new(Client::connect(dsn).unwrap(), "Retention", "Bad", field, Count),
+            Err(Error::InvalidIdentifier)));
+    }
+    ReadStore::new(Client::connect(dsn).unwrap(), "Retention", "Ordinary", "Count", Count).unwrap().migrate().unwrap();
+    assert_eq!(open(dsn, "Ordinary").migrate(), Err(Error::Server(*b"42703")));
+    let ct = Cancellation::new();
+    let stopped = Cancellation::new();
+    stopped.cancel();
+    assert_eq!(view.mark_deleted(TARGET, 42, 93, STAMP, &ct), Err(StoreError::Conflict));
+    let row = Row { id: TARGET, version: 42, data: 17 };
+    assert_eq!(view.upsert_if_newer(row.clone(), &ct), Ok(true));
+    assert_eq!(view.mark_deleted(TARGET, 42, 93, STAMP, &stopped), Err(StoreError::Cancelled));
+    assert_eq!(view.mark_deleted(TARGET, 42, 42, STAMP, &ct), Err(StoreError::Backend(Error::InvalidData)));
+    assert_eq!(view.mark_deleted(TARGET, 42, 93, -1, &ct), Err(StoreError::Backend(Error::InvalidData)));
+    assert_eq!(view.mark_deleted(TARGET, 41, 93, STAMP, &ct), Err(StoreError::Conflict));
+    assert_eq!(view.get(TARGET, &ct), Ok(Some(row.clone())));
+    assert_eq!(view.mark_deleted(TARGET, 42, 93, STAMP, &ct), Ok(true));
+    for (prev, new, time) in [(42, 93, STAMP + 1), (41, 93, STAMP), (42, 94, STAMP), (93, 94, STAMP)] {
+        assert_eq!(view.mark_deleted(TARGET, prev, new, time, &ct), Err(StoreError::Conflict));
+    }
+    assert_eq!(view.upsert_if_newer(row, &ct), Ok(false));
+    assert_eq!(view.upsert_if_newer(Row { id: TARGET, version: 94, data: 99 }, &ct), Ok(false));
+    assert_eq!(view.count(&ct), Ok(0));
+    assert_eq!(view.mark_deleted(TARGET, 42, 93, STAMP, &ct), Ok(false));
+}
+
+pub fn soft_delete_concurrent_redelivery_changes_one_row_once(dsn: &str) {
+    let mut view = open(dsn, "Racing");
+    view.migrate().unwrap();
+    let ct = Cancellation::new();
+    assert_eq!(view.upsert_if_newer(Row { id: TARGET, version: 42, data: 17 }, &ct), Ok(true));
+    let mut admin = Client::connect(dsn).unwrap();
+    admin.query("BEGIN", &[]).unwrap();
+    admin.query(r#"LOCK TABLE "Retention"."Racing" IN ACCESS EXCLUSIVE MODE"#, &[]).unwrap();
+    let mut jobs = Vec::new();
+    for _ in 0..2 {
+        let conn = dsn.to_string();
+        jobs.push(thread::spawn(move || open(&conn, "Racing").mark_deleted(TARGET, 42, 93, STAMP, &Cancellation::new())));
+    }
+    let mut blocked = false;
+    for _ in 0..300 {
+        let waiting = admin.query(r#"SELECT count(DISTINCT pid) FROM pg_locks WHERE NOT granted
+            AND relation='"Retention"."Racing"'::regclass AND mode='RowExclusiveLock'"#, &[]).unwrap();
+        if waiting.required(0, 0).unwrap() == "2" { blocked = true; break; }
+        admin.query("SELECT pg_sleep(0.01)", &[]).unwrap();
+    }
+    admin.query("COMMIT", &[]).unwrap();
+    let left = jobs.pop().unwrap().join().unwrap().unwrap();
+    let right = jobs.pop().unwrap().join().unwrap().unwrap();
+    assert!(blocked && left != right);
+    assert_eq!(view.get(TARGET, &ct), Ok(None));
+    assert_eq!(view.mark_deleted(TARGET, 42, 93, STAMP, &ct), Ok(false));
+}

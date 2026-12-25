@@ -4,6 +4,7 @@
 pub mod coverage;
 pub use coverage::{AggregateCoverage, CoverageFailure};
 pub mod migration;
+pub mod soft_delete;
 pub mod transitions;
 pub use transitions::{TransitionFailure, TransitionTrace};
 pub mod web;

@@ -1,0 +1,111 @@
+//! QG-709: exercise a consumer's actual projector, two public queries and
+//! historical resolver. This module does not implement any storage or filtering.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    Before,
+    Deleted,
+    Repeated,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Failure<E> {
+    InvalidFixture,
+    CounterOverflow,
+    Capture(Stage, E),
+    Deliver(Stage, E),
+    Retained(Stage),
+    DeletedAt(Stage),
+    Control(Stage),
+    Get(Stage),
+    ControlGet(Stage),
+    List(Stage),
+    History(Stage),
+    Writes(Stage),
+}
+
+/// Independent expectations for an isolated scope with two initially visible IDs.
+/// D is the event's exact deletion instant. R includes all other stored columns
+/// (including version); Q is the public value without its key. H identifies a
+/// pre-existing historical reference and its expected resolved content.
+pub struct SoftDelete<K, D, R, Q, H> {
+    pub target: K,
+    pub control: K,
+    pub deleted_at: D,
+    pub before: R,
+    pub after: R,
+    pub other: R,
+    pub visible: Q,
+    pub survivor: Q,
+    pub history: Vec<H>,
+}
+
+/// Fresh, owned observations. Read both physical rows without the public filter.
+/// Query each ID independently and collect the entire public List (all pages,
+/// without deduplication). Resolve the same old references, in the same order,
+/// not the entire growing event stream. Missing references are not successes.
+pub struct Snapshot<K, D, R, Q, H> {
+    pub retained: Option<(K, Option<D>, R)>,
+    pub other: Option<(K, Option<D>, R)>,
+    pub get: Option<(K, Q)>,
+    pub control_get: Option<(K, Q)>,
+    pub list: Vec<(K, Q)>,
+    pub history: Vec<H>,
+    /// Cumulative physical row changes in this test scope, not delivery attempts.
+    pub writes: u64,
+}
+
+impl<K: PartialEq, D: PartialEq, R: PartialEq, Q: PartialEq, H: PartialEq> SoftDelete<K, D, R, Q, H> {
+    /// Capture before delivery, after the first application, then after replay
+    /// of the SAME event. Deliver must wait for projection completion. The
+    /// adapter must propagate read, resolution and delivery errors, not map
+    /// failures to empty results. Stop at the first discrepancy; no cleanup here.
+    pub fn verify<A, E>(&self, adapter: &mut A,
+        mut capture: impl FnMut(&mut A) -> Result<Snapshot<K, D, R, Q, H>, E>,
+        mut deliver: impl FnMut(&mut A) -> Result<(), E>,
+    ) -> Result<(), Failure<E>> {
+        if self.target == self.control || self.history.is_empty() {
+            return Err(Failure::InvalidFixture);
+        }
+        let initial = capture(adapter).map_err(|e| Failure::Capture(Stage::Before, e))?;
+        let baseline = self.check(Stage::Before, initial)?;
+        let expected = baseline.checked_add(1).ok_or(Failure::CounterOverflow)?;
+        for stage in [Stage::Deleted, Stage::Repeated] {
+            deliver(adapter).map_err(|e| Failure::Deliver(stage, e))?;
+            let snapshot = capture(adapter).map_err(|e| Failure::Capture(stage, e))?;
+            if self.check(stage, snapshot)? != expected { return Err(Failure::Writes(stage)); }
+        }
+        Ok(())
+    }
+
+    fn check<E>(&self, stage: Stage, snapshot: Snapshot<K, D, R, Q, H>) -> Result<u64, Failure<E>> {
+        let before = stage == Stage::Before;
+        let expected = if before { &self.before } else { &self.after };
+        let timestamp = if before { None } else { Some(&self.deleted_at) };
+        let (key, deleted_at, data) = snapshot.retained.as_ref().ok_or(Failure::Retained(stage))?;
+        if key != &self.target || data != expected { return Err(Failure::Retained(stage)); }
+        if deleted_at.as_ref() != timestamp { return Err(Failure::DeletedAt(stage)); }
+        match snapshot.other {
+            Some((id, None, row)) if id == self.control && row == self.other => (),
+            _ => return Err(Failure::Control(stage)),
+        }
+        match snapshot.get {
+            Some((id, value)) if before && id == self.target && value == self.visible => (),
+            None if !before => (),
+            _ => return Err(Failure::Get(stage)),
+        }
+        match snapshot.control_get {
+            Some((id, value)) if id == self.control && value == self.survivor => (),
+            _ => return Err(Failure::ControlGet(stage)),
+        }
+        // Distinct keys + exact cardinality: no duplicates, extras or dependence on order.
+        let count = if before { 2 } else { 1 };
+        if snapshot.list.len() != count
+            || !snapshot.list.iter().any(|(id, value)| id == &self.control && value == &self.survivor)
+            || (before && !snapshot.list.iter().any(|(id, value)| id == &self.target && value == &self.visible)) {
+            return Err(Failure::List(stage));
+        }
+        if snapshot.history != self.history { return Err(Failure::History(stage)); }
+        Ok(snapshot.writes)
+    }
+}

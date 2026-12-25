@@ -50,7 +50,7 @@ class HelpLinks(unittest.TestCase):
         for code, severity in (('QG019', 'error'), ('QG022', 'warning'), ('QG108', 'warning'), ('QG205', 'warning'),
                                ('QG403', 'error'), ('QG404', 'error'), ('QG405', 'error'), ('QG406', 'error'),
                                ('QG408', 'warning'), ('QG501', 'warning'), ('QG502', 'error'), ('QG601', 'error'),
-                               ('QG605', 'error')):
+                               ('QG605', 'error'), ('QG607', 'error'), ('QG608', 'warning')):
             item = catalog.descriptor(code)
             self.assertEqual((item.assembly, item.severity), (None, severity))
             bad = dict(catalog.DESCRIPTORS, **{code: replace(item, severity='other')})
