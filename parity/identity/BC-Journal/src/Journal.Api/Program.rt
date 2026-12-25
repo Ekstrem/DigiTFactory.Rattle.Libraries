@@ -3,7 +3,7 @@ use dtf_crosscutting::health::HealthChecks;
 use dtf_crosscutting::http::Response;
 use dtf_crosscutting::routing::{MatchError, RouteError, Routes};
 use dtf_eventbus::{CommandQueue, DeliveryError};
-use dtf_seedworks::{Cancellation, Command, Guid, ModelRepository, Outcome, ReadRepository, StoreError};
+use dtf_seedworks::{AggregateResult, Cancellation, Command, Guid, ModelRepository, Outcome, ReadRepository, StoreError};
 use dtf_serialization::{guid, json::{self, Json}};
 use journal_contracts::Record;
 use journal_domain::Field;
@@ -19,6 +19,7 @@ pub struct Program<'a, W, R, E> {
     queue: &'a CommandQueue<Field, E>,
     store: &'a Mutex<W>,
     view: &'a Mutex<R>,
+    listener: &'a mut dyn FnMut(&AggregateResult<Field>),
     authenticate: Authenticate,
     stamp: &'a mut dyn FnMut() -> (Guid, i64),
     conflict: fn(&E) -> bool,
@@ -27,13 +28,14 @@ pub struct Program<'a, W, R, E> {
 impl<'a, W, R, E> Program<'a, W, R, E>
 where W: ModelRepository<Field, E>, R: ReadRepository<i32, E>, E: Send + 'static {
     pub fn new(queue: &'a CommandQueue<Field, E>, store: &'a Mutex<W>, view: &'a Mutex<R>,
+        listener: &'a mut dyn FnMut(&AggregateResult<Field>),
         authenticate: Authenticate, stamp: &'a mut dyn FnMut() -> (Guid, i64), conflict: fn(&E) -> bool,
         ready: &'a mut dyn FnMut(&Cancellation) -> Result<bool, ()>)
         -> Result<Self, RouteError>
     {
         let mut health = HealthChecks::new();
         health.add_dependency("journal", &["ready"], ready).expect("first named probe");
-        Ok(Self { routes: routes()?, health, queue, store, view, authenticate, stamp, conflict })
+        Ok(Self { routes: routes()?, health, queue, store, view, listener, authenticate, stamp, conflict })
     }
 
     pub fn handle(&mut self, method: &str, path: &str, authorization: Option<&str>, body: &[u8]) -> Response {
@@ -74,7 +76,7 @@ where W: ModelRepository<Field, E>, R: ReadRepository<i32, E>, E: Send + 'static
                 let command = Command { name: operation.to_string(), subject: subject.to_string(),
                     correlation_token, version };
                 let input = Record { id, expected, amount };
-                match Write.post(self.queue, self.store, input, command, &ct) {
+                match Write.post(self.queue, self.store, self.listener, input, command, &ct) {
                     Ok(receipt) if receipt.result.outcome() == Outcome::Exception => Err(400),
                     Ok(_) => Ok(format!("{{\"version\":{}}}", version)),
                     Err(DeliveryError::Load(StoreError::Conflict)) => Err(409),

@@ -63,11 +63,12 @@ class Clients(unittest.TestCase):
                 gates, kind, link = clients[name]
                 self.assertEqual(link, f'completion/{path.name}#L{fn.start_point.row + 1}')
                 inside = [d for d in diagnostics if fn.start_point.row < d['line'] <= fn.end_point.row + 1]
-                self.assertEqual(tuple(d['id'][2:] for d in inside), gates if kind == 'отказ' else (), name)
+                self.assertEqual(tuple(d['id'][2:] for d in inside), () if kind == 'допуск' else gates, name)
                 seen.add(name)
         self.assertEqual(seen, clients.keys())
         for gate in ('110', '111', '612'):
-            self.assertEqual({kind for gates, kind, _ in clients.values() if gate in gates}, {'допуск', 'отказ'})
+            self.assertEqual({kind for gates, kind, _ in clients.values() if gate in gates},
+                             {'допуск', 'предупреждение' if gate == '110' else 'отказ'})
 
     def test_text_output_identifies_the_actual_call_and_canonical_rule(self):
         result = subprocess.run([sys.executable, '-B', '-X', 'utf8', '-m', 'analyzers', str(SRC)],

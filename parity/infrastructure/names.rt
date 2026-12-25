@@ -1,0 +1,17 @@
+// Nominal declarations: all ten exact source names and the five Rattle service ports.
+pub trait IRepository<T> {}
+pub struct IReadRepository;
+pub trait IQueryRepository {}
+pub trait ICommandRepository {}
+pub struct IEventBus<T>(pub T);
+pub trait IAnemicModelRepository {}
+pub struct ICommandDbContext;
+pub trait IBusAdapter {}
+pub trait INotifier {}
+pub trait IReadModelStore {}
+
+pub trait ModelRepository {}
+pub struct ReadRepository;
+pub enum ReadModelStore { Local }
+pub trait EventWriter {}
+pub struct EventBusProducer;

@@ -1,0 +1,47 @@
+use crate::{CommandQueue, Completion, DeliveryError};
+use dtf_seedworks::{AggregateResult, Cancellation, Guid, Model, ModelRepository,
+    ResultNotifier, ResultObservers, ValueObject, Version};
+
+/// A single command on a borrowed queue and repository. Listeners run synchronously
+/// on the caller's thread, under any lock the caller holds. They must not block,
+/// panic or publish the event. Observation is neither admission nor a durable ack.
+pub struct AggregateProvider<'a, V, E> {
+    queue: &'a CommandQueue<V, E>,
+    repo: &'a mut dyn ModelRepository<V, E>,
+    required: ResultObservers<'a, V>,
+    additional: ResultObservers<'a, V>,
+}
+
+impl<'a, V, E> ResultNotifier<'a, V> for AggregateProvider<'a, V, E> {
+    /// Additional listeners run in subscription order after the required listener.
+    /// Replacing this collection cannot detach the required listener.
+    fn observers(&mut self) -> &mut ResultObservers<'a, V> { &mut self.additional }
+}
+
+impl<'a, V: ValueObject + Send + 'static, E: Send + 'static> AggregateProvider<'a, V, E> {
+    pub fn new(queue: &'a CommandQueue<V, E>, repo: &'a mut dyn ModelRepository<V, E>,
+        listener: &'a mut dyn FnMut(&AggregateResult<V>),
+    ) -> Self {
+        let mut required = ResultObservers::new();
+        required.subscribe(listener);
+        Self { queue, repo, required, additional: ResultObservers::new() }
+    }
+
+    /// Load once, then observe the original decision (including domain refusal).
+    /// Release any repository lock before waiting on the returned completion.
+    pub fn execute(self, id: Guid, version: Version, ct: &Cancellation,
+        operation: impl FnOnce(&Model<V>) -> AggregateResult<V>,
+    ) -> Result<Completion<V, E>, DeliveryError<E>> {
+        let Self { queue, repo, mut required, mut additional } = self;
+        queue.execute(repo, id, version, ct, move |old| {
+            let result = operation(old);
+            // The queue checks both conditions after this callback. Do not expose
+            // a substituted decision to listeners before the queue rejects it.
+            if result.before() != old || result.candidate().key().id != id {
+                return result;
+            }
+            let result = required.observe(result);
+            additional.observe(result)
+        })
+    }
+}

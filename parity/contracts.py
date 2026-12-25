@@ -36,6 +36,7 @@ REJECT = {
     'legacy_success': ('023', HIDDEN), 'legacy_exception': ('023', HIDDEN), 'legacy_warning': ('023', HIDDEN),
     'custom_result': ('023', r'^expected a trait$'),
     'notifier_constructor': ('023', HIDDEN), 'aggregate_constructor': ('023', HIDDEN),
+    'missing_observer': ('105', r'(?=.*\b3\b)(?=.*\b2\b).*argument'),
     'unchecked_publish': ('112', EVENT),
     'unchecked_local': ('112', EVENT),
     'unchecked_durable': ('112', EVENT),
@@ -50,6 +51,7 @@ ACCEPT = {
     'command_only': ('017', '023'), 'explicit_skip': ('017', '023'),
     'captured_input': ('017',), 'other_constructor': ('023',),
     'warning_validator': ('018',),
+    'register_observer': ('105',),
     'typed_publish': ('112',), 'checked_publish': ('112',), 'typed_storage': ('311',),
 }
 

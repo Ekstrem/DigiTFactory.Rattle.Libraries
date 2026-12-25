@@ -1,6 +1,6 @@
 use dtf_crosscutting::http::Method;
 use dtf_eventbus::{CommandQueue, DeliveryError, Projection};
-use dtf_seedworks::{Cancellation, Command, DomainEvent, Outcome, Row};
+use dtf_seedworks::{AggregateResult, Cancellation, Command, DomainEvent, Outcome, Row};
 use dtf_testing::{FixtureError, Journal, ProjectionCheck};
 use journal_api::{Read, Search, Write, routes};
 use journal_contracts::Record;
@@ -30,17 +30,24 @@ fn command_and_query_posts_use_distinct_ports() {
         move |e| worker.lock().unwrap().apply(e),
         |_, _| panic!("projection failed"),
     ).unwrap();
-    let first = Write.post(&queue, &*store, Record { id, expected: 0, amount: 12 }, metadata(42, 1), &ct).unwrap();
+    let mut decisions = Vec::new();
+    let mut listener = |r: &AggregateResult<Field>| {
+        decisions.push((r.before().key().version, r.candidate().key().version, r.outcome()));
+    };
+    let first = Write.post(&queue, &*store, &mut listener, Record { id, expected: 0, amount: 12 }, metadata(42, 1), &ct).unwrap();
     assert_eq!(first.projection, Projection::Queued);
     assert_eq!(store.lock().unwrap().len(), 1);
-    let rejected = Write.post(&queue, &*store, Record { id, expected: 42, amount: 0 }, metadata(46, 2), &ct).unwrap();
+    let rejected = Write.post(&queue, &*store, &mut listener, Record { id, expected: 42, amount: 0 }, metadata(46, 2), &ct).unwrap();
     assert_eq!(rejected.result.outcome(), Outcome::Exception);
     assert_eq!(rejected.projection, Projection::NotPublished);
     assert_eq!(store.lock().unwrap().len(), 1);
-    let second = Write.post(&queue, &*store, Record { id, expected: 42, amount: 18 }, metadata(50, 3), &ct).unwrap();
+    let second = Write.post(&queue, &*store, &mut listener, Record { id, expected: 42, amount: 18 }, metadata(50, 3), &ct).unwrap();
     assert_eq!(second.projection, Projection::Queued);
-    let stale = Write.post(&queue, &*store, Record { id, expected: 42, amount: 21 }, metadata(60, 4), &ct);
+    let stale = Write.post(&queue, &*store, &mut listener, Record { id, expected: 42, amount: 21 }, metadata(60, 4), &ct);
     assert!(matches!(stale, Err(DeliveryError::Durable(FixtureError::VersionConflict))));
+    // The fourth decision succeeded on v42; the durable write still lost its CAS.
+    assert_eq!(decisions, vec![(0, 42, Outcome::Success), (42, 46, Outcome::Exception),
+        (42, 50, Outcome::Success), (42, 60, Outcome::Success)]);
     queue.shutdown();
 
     let mut live = view.lock().unwrap();
@@ -154,10 +161,12 @@ fn http_record_and_find_enforce_grants_and_preserve_read_only_state() {
         |_, _| panic!("projection failed"),
     ).unwrap();
     let mut stamp = 41u8;
+    let mut decisions = Vec::new();
     {
+        let mut listener = |r: &AggregateResult<Field>| decisions.push((r.candidate().key().version, r.outcome()));
         let mut clock = || { stamp += 1; ([stamp; 16], stamp as i64) };
         let mut probe = |_: &Cancellation| panic!("a business request must not execute a readiness probe");
-        let api = Api::new(&queue, &*store, &*view, authenticate, &mut clock,
+        let api = Api::new(&queue, &*store, &*view, &mut listener, authenticate, &mut clock,
             |error| *error == FixtureError::VersionConflict, &mut probe).unwrap();
         let mut client = WebApplicationFactory::new(Host(api));
         reject_bad_requests(&mut client);
@@ -188,6 +197,8 @@ fn http_record_and_find_enforce_grants_and_preserve_read_only_state() {
     }
     queue.shutdown();
     assert_eq!(stamp, 45); // No metadata created on any query, binding or authorization failure.
+    // Decision 44 was rejected by storage, while 45 failed before the aggregate ran.
+    assert_eq!(decisions, vec![(42, Outcome::Success), (43, Outcome::Exception), (44, Outcome::Success)]);
     assert_eq!(store.lock().unwrap().len(), 1);
     assert!(matches!(applied.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
     assert_eq!(view.lock().unwrap().rows().get(&id), Some(&(42, 17)));
@@ -206,7 +217,8 @@ fn http_health_observes_failure_and_recovery_without_command_access() {
             calls += 1;
             match calls { 1 => Err(()), 2 => Ok(false), _ => Ok(true) }
         };
-        let api = Api::new(&queue, &store, &view, authenticate, &mut stamp, |_| false, &mut probe).unwrap();
+        let mut listener = |_: &AggregateResult<Field>| panic!("decision");
+        let api = Api::new(&queue, &store, &view, &mut listener, authenticate, &mut stamp, |_| false, &mut probe).unwrap();
         let mut client = WebApplicationFactory::new(Host(api));
         expect_failure(&mut client, "POST", "/hc", Some(WRITE), NEW, 405);
         expect_failure(&mut client, "GET", "/HC", None, &[], 404);

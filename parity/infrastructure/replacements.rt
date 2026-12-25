@@ -1,0 +1,50 @@
+// Compile only. The real ports are implemented under an unrelated local type name.
+use dtf_seedworks::{self as platform, Cancellation, DomainEvent, Guid, Model, Page, Row, StoreError};
+use dtf_seedworks::ReadRepository as Read;
+use dtf_seedworks::ReadModelStore;
+
+pub struct Local;
+
+impl<V> dtf_seedworks::ModelRepository<V, ()> for Local {
+    fn history(&mut self, _: Guid, _: &Cancellation) -> Result<Vec<Model<V>>, StoreError<()>> {
+        Err(StoreError::Backend(()))
+    }
+    fn through(&mut self, _: Guid, _: i64, _: &Cancellation) -> Result<Option<Model<V>>, StoreError<()>> {
+        Err(StoreError::Backend(()))
+    }
+    fn by_correlation(&mut self, _: Guid, _: &Cancellation) -> Result<Option<Model<V>>, StoreError<()>> {
+        Err(StoreError::Backend(()))
+    }
+}
+
+impl Read<i32, ()> for Local {
+    fn get(&mut self, _: Guid, _: &Cancellation) -> Result<Option<Row<i32>>, StoreError<()>> {
+        Err(StoreError::Backend(()))
+    }
+    fn page(&mut self, _: Page, _: &Cancellation) -> Result<Vec<Row<i32>>, StoreError<()>> {
+        Err(StoreError::Backend(()))
+    }
+    fn count(&mut self, _: &Cancellation) -> Result<u64, StoreError<()>> { Err(StoreError::Backend(())) }
+}
+
+impl ReadModelStore<i32, ()> for Local {
+    fn upsert(&mut self, _: Row<i32>, _: &Cancellation) -> Result<(), StoreError<()>> {
+        Err(StoreError::Backend(()))
+    }
+    fn upsert_if_newer(&mut self, _: Row<i32>, _: &Cancellation) -> Result<bool, StoreError<()>> {
+        Err(StoreError::Backend(()))
+    }
+    fn delete(&mut self, _: Guid, _: &Cancellation) -> Result<(), StoreError<()>> { Err(StoreError::Backend(())) }
+}
+
+impl<V> platform::EventWriter<V, ()> for Local {
+    fn save(&mut self, _: &DomainEvent<V>) -> Result<(), ()> { Err(()) }
+}
+
+pub mod broker {
+    use dtf_seedworks::*;
+    impl<V> EventBusProducer<V, ()> for super::Local {
+        fn publish(&mut self, _: &DomainEvent<V>) -> Vec<()> { vec![()] }
+        fn publish_durable(&mut self, _: &DomainEvent<V>) -> Result<Vec<()>, ()> { Err(()) }
+    }
+}

@@ -90,3 +90,12 @@ pub fn typed_rules(old: &Model<Scalar>, next: &Model<Scalar>) -> AggregateResult
         .assertion(&NamedAssertion)
         .finish()
 }
+
+use dtf_eventbus::{AggregateProvider, CommandQueue};
+use dtf_seedworks::ModelRepository;
+
+pub fn register_observer(queue: &CommandQueue<Scalar, ()>, repo: &mut dyn ModelRepository<Scalar, ()>,
+    listener: &mut dyn FnMut(&AggregateResult<Scalar>))
+{
+    let _provider = AggregateProvider::new(queue, repo, listener);
+}

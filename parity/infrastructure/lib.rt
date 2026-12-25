@@ -1,0 +1,32 @@
+#![dialect(Rust)]
+
+pub mod names;
+pub mod replacements;
+
+// Re-exporting, using or specializing a platform port does not implement it.
+pub use dtf_seedworks::ReadRepository as IReadRepository;
+pub type EventWriter<'a, V, E> = &'a mut dyn dtf_seedworks::EventWriter<V, E>;
+pub struct IRepositoryDto { pub id: dtf_seedworks::Guid }
+pub enum Destination { IEventBus, EventWriter }
+pub trait Projection<R, E>: dtf_seedworks::ReadModelStore<R, E> {}
+pub struct Ports<'a, V, E> { pub producer: &'a mut dyn dtf_seedworks::EventBusProducer<V, E> }
+pub fn inject<V, E, R: dtf_seedworks::ModelRepository<V, E>>(repo: R) -> R {
+    repo
+}
+pub fn lookup<V, E>(repo: &mut dyn dtf_seedworks::ModelRepository<V, E>, id: dtf_seedworks::Guid,
+                    ct: &dtf_seedworks::Cancellation) -> Result<dtf_seedworks::Model<V>, dtf_seedworks::StoreError<E>> {
+    dtf_seedworks::load(repo, id, dtf_seedworks::Version::Latest, ct)
+}
+
+pub mod foreign {
+    pub trait Stream {}
+    pub use self::Stream as EventBusProducer;
+    pub struct Receiver;
+    impl EventBusProducer for Receiver {}
+}
+
+pub mod local {
+    pub mod dtf_seedworks { pub use crate::foreign::Stream as EventWriter; }
+    pub struct Audit;
+    impl dtf_seedworks::EventWriter for Audit {}
+}

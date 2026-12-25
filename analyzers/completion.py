@@ -7,7 +7,7 @@ unknown callee transfers responsibility; it does not prove delivery.
 from .catalog import diagnostic
 from .naming import test_functions
 from .publication import producer_method
-from .resilience import COMPLETION, QUEUE, WRITER, FileTypes
+from .resilience import COMPLETION, PROVIDER, QUEUE, WRITER, FileTypes
 from .syntax import bare, binding, children, field, local, parents, path, pattern_binding, position, text, walk
 
 
@@ -140,10 +140,12 @@ def _origin(file, call):
     at = (field(fun, 'field') or field(fun, 'name')) if fun == target else fun
     if method == 'publish_durable' and producer_method(file.source, call):
         return at, 'publish_durable', 'durable'
-    if (method, count) not in {('submit', 2), ('execute', 5), ('wait', 0), ('receive', 0), ('save', 1)}:
+    if (method, count) not in {('submit', 2), ('execute', 5), ('execute', 4), ('wait', 0), ('receive', 0), ('save', 1)}:
         return None
     owner = file.receiver_type(receiver) if receiver else file.nominal(field(target, 'path'))
-    if method in ('submit', 'execute') and owner == QUEUE:
+    if method == 'execute' and count == 4 and owner == PROVIDER:
+        return at, 'AggregateProvider::execute', 'admission'
+    if (method, count) in (('submit', 2), ('execute', 5)) and owner == QUEUE:
         return at, 'CommandQueue::' + method, 'admission'
     if method in ('wait', 'receive') and (owner == COMPLETION or (receiver and file.completion(receiver))):
         return at, 'Completion::' + method, 'reply' if method == 'wait' else 'future'

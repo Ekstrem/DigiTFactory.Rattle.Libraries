@@ -22,6 +22,12 @@ if (args.Length == 2 && args[1] == "--completion")
     await CompletionControls.Verify(AssemblyLoadContext.Default.LoadFromAssemblyPath(file));
     return;
 }
+if (args.Length == 2 && args[1] == "--services")
+{
+    var file = Path.Combine(Path.GetFullPath(args[0]), "DigiTFactory.Libraries.Analyzers.DomainServices.dll");
+    await ServicesControls.Verify(AssemblyLoadContext.Default.LoadFromAssemblyPath(file));
+    return;
+}
 if (args.Length == 2 && args[1] == "--domain-types")
 {
     var file = Path.Combine(Path.GetFullPath(args[0]), "DigiTFactory.Libraries.Analyzers.Domain.dll");

@@ -1,0 +1,38 @@
+use dtf_eventbus::{AggregateProvider as Provider, CommandQueue, Completion, DeliveryError, Receipt};
+use dtf_seedworks::{AggregateResult, Cancellation, Command, ModelRepository, Version};
+use journal_contracts::Record;
+use journal_domain::{Field, record};
+
+pub fn provider_forwards(p: Provider<'_, Field, ()>, dto: Record, cmd: Command, ct: &Cancellation)
+    -> Result<Completion<Field, ()>, DeliveryError<()>>
+{
+    p.execute(dto.id, Version::Expected(dto.expected), ct, |m| record(m, cmd, dto.amount))
+}
+
+pub fn provider_lost(q: &CommandQueue<Field, ()>, r: &mut dyn ModelRepository<Field, ()>,
+    see: &mut dyn FnMut(&AggregateResult<Field>), dto: Record, cmd: Command, ct: &Cancellation)
+{
+    let p = Provider::new(q, r, see);
+    let _ = p.execute(dto.id, Version::Expected(dto.expected), ct, |m| record(m, cmd, dto.amount));
+}
+
+pub fn provider_lost_ack(p: Provider<'_, Field, ()>, dto: Record, cmd: Command, ct: &Cancellation)
+    -> Result<(), DeliveryError<()>>
+{
+    let _ = Provider::execute(p, dto.id, Version::Expected(dto.expected), ct, |m| record(m, cmd, dto.amount))?;
+    Ok(())
+}
+
+pub async fn provider_waits(p: Provider<'_, Field, ()>, dto: Record, cmd: Command, ct: &Cancellation)
+    -> Result<Receipt<Field>, DeliveryError<()>>
+{
+    let pending = p.execute(dto.id, Version::Expected(dto.expected), ct, |m| record(m, cmd, dto.amount))?;
+    pending.wait()
+}
+
+pub async fn provider_receives(p: Provider<'_, Field, ()>, dto: Record, cmd: Command, ct: &Cancellation)
+    -> Result<Receipt<Field>, DeliveryError<()>>
+{
+    let pending = p.execute(dto.id, Version::Expected(dto.expected), ct, |m| record(m, cmd, dto.amount))?;
+    pending.receive().await
+}

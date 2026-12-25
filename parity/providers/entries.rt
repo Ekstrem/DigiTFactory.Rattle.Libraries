@@ -1,0 +1,120 @@
+use dtf_eventbus::{AggregateProvider as Provider, CommandQueue as Queue, Completion, DeliveryError};
+use dtf_seedworks::{AggregateResult, Cancellation, Command, Model, ModelRepository as Repository, ReadRepository, Version};
+use journal_contracts::Record;
+use journal_domain::{Field, record as apply};
+
+pub fn provider_expected(q: &Queue<Field, ()>, r: &mut dyn Repository<Field, ()>,
+    see: &mut dyn FnMut(&AggregateResult<Field>), dto: Record, cmd: Command, ct: &Cancellation)
+    -> Result<Completion<Field, ()>, DeliveryError<()>>
+{
+    let active = Provider::new(q, r, see);
+    active.execute(dto.id, Version::Expected(dto.expected), ct, |m| apply(m, cmd, dto.amount))
+}
+
+pub fn provider_latest<R: Repository<Field, ()>>(q: &Queue<Field, ()>, r: &mut R,
+    see: &mut impl FnMut(&AggregateResult<Field>), dto: Record, cmd: Command, ct: &Cancellation)
+    -> Result<Completion<Field, ()>, DeliveryError<()>>
+{
+    Provider::new(q, r, see).execute(dto.id, Version::Latest, ct, move |m| journal_domain::record(m, cmd, dto.amount))
+}
+
+pub fn provider_qualified<R, F>(q: &dtf_eventbus::CommandQueue<Field, ()>, r: &mut R,
+    see: &mut F, dto: Record, cmd: Command, ct: &Cancellation)
+    -> Result<Completion<Field, ()>, DeliveryError<()>>
+where R: dtf_seedworks::ModelRepository<Field, ()>, F: FnMut(&AggregateResult<Field>) {
+    Provider::execute(Provider::new(q, r, see), dto.id, Version::Expected(dto.expected), ct,
+        |m| apply(m, cmd, dto.amount))
+}
+
+pub fn provider_raw_queue(q: &Queue<Field, ()>, r: &mut dyn Repository<Field, ()>,
+    _see: &mut dyn FnMut(&AggregateResult<Field>), dto: Record, cmd: Command, ct: &Cancellation)
+    -> Result<Completion<Field, ()>, DeliveryError<()>>
+{
+    q.execute(r, dto.id, Version::Expected(dto.expected), ct, |m| apply(m, cmd, dto.amount))
+}
+
+pub fn provider_reset(q: &Queue<Field, ()>, r: &mut dyn Repository<Field, ()>,
+    see: &mut dyn FnMut(&AggregateResult<Field>), dto: Record, cmd: Command, ct: &Cancellation)
+    -> Result<Completion<Field, ()>, DeliveryError<()>>
+{
+    let active = Provider::new(q, r, see);
+    active.execute(dto.id, Version::Expected(dto.expected), ct, |_m| apply(&Model::empty(dto.id), cmd, dto.amount))
+}
+
+pub fn provider_early(q: &Queue<Field, ()>, r: &mut dyn Repository<Field, ()>,
+    see: &mut dyn FnMut(&AggregateResult<Field>), dto: Record, cmd: Command, ct: &Cancellation)
+    -> Result<Completion<Field, ()>, DeliveryError<()>>
+{
+    if dto.expected < 0 { return Err(DeliveryError::Closed); }
+    let active = Provider::new(q, r, see);
+    active.execute(dto.id, Version::Expected(dto.expected), ct, |m| apply(m, cmd, dto.amount))
+}
+
+pub fn provider_substitute_command(q: &Queue<Field, ()>, r: &mut dyn Repository<Field, ()>,
+    see: &mut dyn FnMut(&AggregateResult<Field>), dto: Record, cmd: Command, ct: &Cancellation)
+    -> Result<Completion<Field, ()>, DeliveryError<()>>
+{
+    let active = Provider::new(q, r, see);
+    active.execute(dto.id, Version::Expected(dto.expected), ct, |m| apply(m, Command { version: 99, ..cmd }, dto.amount))
+}
+
+pub fn provider_wrong_id(q: &Queue<Field, ()>, r: &mut dyn Repository<Field, ()>,
+    see: &mut dyn FnMut(&AggregateResult<Field>), dto: Record, cmd: Command, ct: &Cancellation)
+    -> Result<Completion<Field, ()>, DeliveryError<()>>
+{
+    let active = Provider::new(q, r, see);
+    active.execute(cmd.correlation_token, Version::Expected(dto.expected), ct, |m| apply(m, cmd, dto.amount))
+}
+
+pub fn provider_blind_latest(q: &Queue<Field, ()>, r: &mut dyn Repository<Field, ()>,
+    see: &mut dyn FnMut(&AggregateResult<Field>), dto: Record, cmd: Command, ct: &Cancellation)
+    -> Result<Completion<Field, ()>, DeliveryError<()>>
+{
+    Provider::new(q, r, see).execute(dto.id, Version::Latest, ct, |m| apply(m, cmd, dto.amount))
+}
+
+pub fn provider_blind_empty(q: &Queue<Field, ()>, r: &mut dyn Repository<Field, ()>,
+    see: &mut dyn FnMut(&AggregateResult<Field>), dto: Record, cmd: Command, ct: &Cancellation)
+    -> Result<Completion<Field, ()>, DeliveryError<()>>
+{
+    Provider::new(q, r, see).execute(dto.id, Version::Expected(0), ct, |m| apply(m, cmd, dto.amount))
+}
+
+pub fn provider_fresh_token(q: &Queue<Field, ()>, r: &mut dyn Repository<Field, ()>,
+    see: &mut dyn FnMut(&AggregateResult<Field>), dto: Record, cmd: Command, _ct: &Cancellation)
+    -> Result<Completion<Field, ()>, DeliveryError<()>>
+{
+    let active = Provider::new(q, r, see);
+    active.execute(dto.id, Version::Expected(dto.expected), &Cancellation::new(), |m| apply(m, cmd, dto.amount))
+}
+
+pub fn provider_silent(q: &Queue<Field, ()>, r: &mut dyn Repository<Field, ()>,
+    _see: &mut dyn FnMut(&AggregateResult<Field>), dto: Record, cmd: Command, ct: &Cancellation)
+    -> Result<Completion<Field, ()>, DeliveryError<()>>
+{
+    Provider::new(q, r, &mut |_| {}).execute(dto.id, Version::Expected(dto.expected), ct, |m| apply(m, cmd, dto.amount))
+}
+
+pub fn provider_success_only(q: &Queue<Field, ()>, r: &mut dyn Repository<Field, ()>,
+    see: &mut dyn FnMut(&AggregateResult<Field>), dto: Record, cmd: Command, ct: &Cancellation)
+    -> Result<Completion<Field, ()>, DeliveryError<()>>
+{
+    Provider::new(q, r, &mut |result| if result.event().is_some() { see(result); })
+        .execute(dto.id, Version::Expected(dto.expected), ct, |m| apply(m, cmd, dto.amount))
+}
+
+pub fn provider_extra_read(q: &Queue<Field, ()>, r: &mut dyn Repository<Field, ()>,
+    see: &mut dyn FnMut(&AggregateResult<Field>), dto: Record, cmd: Command, ct: &Cancellation,
+    _view: &mut dyn ReadRepository<i32, ()>) -> Result<Completion<Field, ()>, DeliveryError<()>>
+{
+    let active = Provider::new(q, r, see);
+    active.execute(dto.id, Version::Expected(dto.expected), ct, |m| apply(m, cmd, dto.amount))
+}
+
+pub fn provider_wrapped(q: &Queue<Field, ()>, pair: (&mut dyn Repository<Field, ()>, bool),
+    see: &mut dyn FnMut(&AggregateResult<Field>), dto: Record, cmd: Command, ct: &Cancellation)
+    -> Result<Completion<Field, ()>, DeliveryError<()>>
+{
+    let active = Provider::new(q, pair.0, see);
+    active.execute(dto.id, Version::Expected(dto.expected), ct, |m| apply(m, cmd, dto.amount))
+}

@@ -18,11 +18,12 @@ SLEEP = 'std::thread::sleep'
 POSTGRES = 'dtf_postgres::Client'
 COMPLETION = 'dtf_eventbus::Completion'
 QUEUE = 'dtf_eventbus::CommandQueue'
+PROVIDER = 'dtf_eventbus::AggregateProvider'
 WRITER = 'dtf_seedworks::EventWriter'
 ROUTES = 'dtf_crosscutting::routing::Routes'
 HEALTH = 'dtf_crosscutting::health::HealthChecks'
 GLOBS = {name.rpartition('::')[2]: name.rpartition('::')[0]
-         for name in (TRANSPORT, PIPELINE, RETRY, SLEEP, POSTGRES, COMPLETION, QUEUE, WRITER, ROUTES, HEALTH)}
+         for name in (TRANSPORT, PIPELINE, RETRY, SLEEP, POSTGRES, COMPLETION, QUEUE, PROVIDER, WRITER, ROUTES, HEALTH)}
 DECLARATIONS = {'function_item', 'type_item', 'struct_item', 'enum_item', 'trait_item', 'mod_item'}
 LOOPS = {'loop_expression', 'for_expression', 'while_expression'}
 
@@ -173,8 +174,8 @@ class FileTypes:
             fun = bare(field(node, 'function'))
             if fun.type == 'scoped_identifier' and path(field(fun, 'name')) == 'new':
                 constructor = self.nominal(field(fun, 'path'))
-                if constructor == HEALTH:
-                    return HEALTH
+                if constructor in (HEALTH, PROVIDER):
+                    return constructor
             return self.nominal(field(self.source.functions.get(self.source.resolve(fun)), 'return_type') or fun)
         if node.type == 'field_expression' and path(field(node, 'value')) == 'self':
             return self.member_type(node)
@@ -222,10 +223,11 @@ class FileTypes:
             fun = self.value(field(result, 'function'))
             if not fun:
                 return False
-            if text(field(fun, 'field') or field(fun, 'name')) in ('submit', 'execute'):
-                if fun.type == 'field_expression':
-                    return self.receiver_type(field(fun, 'value')) == QUEUE
-                return self.nominal(field(fun, 'path')) == QUEUE
+            method = text(field(fun, 'field') or field(fun, 'name'))
+            if method in ('submit', 'execute'):
+                owner = (self.receiver_type(field(fun, 'value')) if fun.type == 'field_expression'
+                         else self.nominal(field(fun, 'path')))
+                return owner == QUEUE or (owner == PROVIDER and method == 'execute')
             typ = field(self.source.functions.get(self.source.resolve(fun)), 'return_type')
         else:
             typ = field(local(result), 'type')

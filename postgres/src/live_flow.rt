@@ -1,11 +1,11 @@
 //! A small real composition root. Each worker opens its own local connection.
-use dtf_eventbus::{CommandQueue, DeliveryError, Projection};
+use dtf_eventbus::{AggregateProvider, CommandQueue, DeliveryError, Projection};
 use dtf_postgres::{Client, Error};
 use dtf_postgres::event::{Entry, EventLog, FullEventStore, Rehydrator};
 use dtf_postgres::read::{ReadCodec, ReadStore};
 use dtf_postgres::strategy::{SnapshotStore, StateStore};
 use dtf_seedworks::{AggregateResult, Cancellation, Check, Command, DomainEvent, EventWriter, Guid,
-    Model, ModelRepository, Page, ReadModelStore, ReadRepository, Row, Rules, StoreError, Values,
+    Model, ModelRepository, Outcome, Page, ReadModelStore, ReadRepository, Row, Rules, StoreError, Values,
     Version, commit, load};
 use dtf_serialization::{Scalar, ScalarCodec, Serializer, guid};
 use dtf_testing::ProjectionCheck;
@@ -260,10 +260,15 @@ pub fn durable_queue_rebuild_and_redelivery_match(dsn: &str) {
         move |e, error| report.send((e.command().version, error)).unwrap(),
     ).unwrap();
     let mut expected = Vec::new();
+    let mut decisions = Vec::new();
+    let mut observe = |r: &AggregateResult<Scalar>| {
+        decisions.push((r.before().key().id, r.before().key().version, r.candidate().key().version, r.outcome()));
+    };
     for id in [[1; 16], [2; 16]] {
         for (old, next) in [(0, 42), (42, 50)] {
             let token = id[0] + next as u8;
-            let receipt = queue.execute(&mut repo, id, Version::Expected(old), &ct,
+            let provider = AggregateProvider::new(&queue, &mut repo, &mut observe);
+            let receipt = provider.execute(id, Version::Expected(old), &ct,
                 |m| change(m, next, token, token as i32)).unwrap().wait().unwrap();
             assert_eq!(receipt.projection, Projection::Queued);
             let saved = receipt.result.candidate();
@@ -271,10 +276,21 @@ pub fn durable_queue_rebuild_and_redelivery_match(dsn: &str) {
             if next == 50 { expected.push(Row { id, version: next, data: saved.values().clone() }); }
         }
     }
-    let stale = queue.execute(&mut repo, [1; 16], Version::Expected(42), &ct,
+    let missing = AggregateProvider::new(&queue, &mut repo, &mut observe)
+        .execute([1; 16], Version::Expected(45), &ct, |_| panic!("a version gap is not a new stream"));
+    assert!(matches!(missing, Err(DeliveryError::Load(StoreError::Conflict))));
+    let stale = AggregateProvider::new(&queue, &mut repo, &mut observe).execute([1; 16], Version::Expected(42), &ct,
         |m| change(m, 79, 77, 99)).unwrap();
     assert!(matches!(stale.wait(), Err(DeliveryError::Durable(Error::Conflict))));
     queue.shutdown();
+    assert_eq!(decisions, vec![
+        ([1; 16], 0, 42, Outcome::Success), ([1; 16], 42, 50, Outcome::WithWarnings),
+        ([2; 16], 0, 42, Outcome::Success), ([2; 16], 42, 50, Outcome::WithWarnings),
+        ([1; 16], 42, 79, Outcome::Success),
+    ]);
+    assert_eq!(repo.by_correlation([77; 16], &ct), Ok(None));
+    assert_eq!(repo.log().count([1; 16]), Ok(2));
+    assert_eq!(repo.log().count([2; 16]), Ok(2));
     assert!(errors.recv().is_err());
     assert_eq!(rows(dsn, "Current"), Ok(expected.clone()));
     ProjectionCheck::Rebuild.verify(|| rows(dsn, "Current"), || {

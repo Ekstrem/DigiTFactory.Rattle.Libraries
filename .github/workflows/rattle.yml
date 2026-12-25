@@ -92,7 +92,8 @@ jobs:
         working-directory: dtf
         run: |
           ../bazel build --output_groups=code //parity/specifications:specification_clients //parity/shape:all //parity/compile:accepted //parity/identity/... //parity/suites:all //parity/decisions:decision_clients //parity/resilience:resilience_clients //parity/completion:completion_clients \
-            //parity/markers:marker_clients //parity/mutability:mutability_clients //parity/aggregates:dtf_aggregate_clients //parity/factories:factory_clients //parity/validators:validator_clients //parity/layout:layout_clients
+            //parity/markers:marker_clients //parity/mutability:mutability_clients //parity/aggregates:dtf_aggregate_clients //parity/factories:factory_clients //parity/validators:validator_clients //parity/layout:layout_clients \
+            //parity/providers:provider_clients //parity/infrastructure:infrastructure_clients
           /usr/bin/python3.12 -m venv "$RUNNER_TEMP/analysis"
           py="$RUNNER_TEMP/analysis/bin/python"
           "$py" -m pip install --only-binary=:all: --require-hashes -r analyzers/requirements.txt
@@ -105,6 +106,7 @@ jobs:
           "$py" -m analyzers.test_dependencies "$service" "$RUNNER_TEMP/journal.jsonl"
           "$py" -m analyzers --require-context --require-operations "$service/src/Journal.Domain"
           "$py" -m analyzers.layout "$service/src/Journal.Domain"
+          "$py" -m analyzers.provider "$service/src/Journal.DomainServices/provider.rt" --domain-crate journal_domain --contracts-crate journal_contracts --entry submit=Record:record:expected
           "$py" -m analyzers.layout parity/transitions/BC-Ledger/src/Ledger.Domain
           "$py" -m analyzers --require-context --require-operations parity/transitions/BC-Ledger/src/Ledger.Domain
           "$py" -m analyzers parity/transitions/BC-Ledger/src
@@ -113,7 +115,7 @@ jobs:
           "$py" -m analyzers "$service/src"
           "$py" -m analyzers.testing --require-owner "$service/src/Journal.IntegrationTests"
           "$py" -m unittest -v analyzers.test_domain analyzers.test_crosscutting analyzers.test_materialization analyzers.test_identity analyzers.test_structure analyzers.test_testing analyzers.test_suites analyzers.test_construction analyzers.test_publication analyzers.test_catalog analyzers.test_dependencies analyzers.test_naming analyzers.test_coverage analyzers.test_resilience analyzers.test_completion \
-            analyzers.test_domain_types analyzers.test_factories analyzers.test_validators analyzers.test_layout analyzers.test_transitions
+            analyzers.test_domain_types analyzers.test_factories analyzers.test_validators analyzers.test_layout analyzers.test_transitions analyzers.test_provider analyzers.test_infrastructure
       - name: Run native Rattle tests without proofs
         working-directory: dtf
         shell: bash

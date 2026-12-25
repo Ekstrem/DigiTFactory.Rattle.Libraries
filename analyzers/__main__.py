@@ -5,7 +5,7 @@ import json
 import sys
 from pathlib import Path
 
-from . import completion, construction, crosscutting, domain, domain_types, identity, naming, publication, resilience
+from . import completion, construction, crosscutting, domain, domain_types, identity, infrastructure, naming, publication, resilience
 from .syntax import Source
 
 
@@ -38,6 +38,7 @@ def _inspect(path, source, suite, project, info):
                 result['diagnostics'].extend(construction.notifier_diagnostics(source))
                 result['diagnostics'].extend(publication.diagnostics(source))
                 result['diagnostics'].extend(completion.diagnostics(source, path.resolve(), types))
+                result['diagnostics'].extend(infrastructure.diagnostics(source, path.resolve()))
             if suite in ('naming', 'all'):
                 result['diagnostics'].extend(naming.diagnostics(source))
             if suite in ('resilience', 'all'):

@@ -16,9 +16,11 @@ import decisions
 import descriptors
 import factories
 import identity
+import infrastructure
 import layout
 import markers
 import mutability
+import providers
 import resilience
 from live import live_tests
 from native import ROOT, native_tests
@@ -127,8 +129,9 @@ def report(cases, gates, diagnostics):
     types, members = markers.inventory(), mutability.inventory()
     models, results = factories.inventory(), aggregates.inventory()
     rules, modules = validators.inventory(), layout.inventory()
+    registration, ports = providers.inventory(), infrastructure.inventory()
     for group in (shape_probes(), identity.inventory(), suites.inventory(), decisions.inventory(),
-                  resilience.inventory(), delivery, types, members, models, results, rules, modules):
+                  resilience.inventory(), delivery, types, members, models, results, rules, modules, registration, ports):
         require(not (clients.keys() & group.keys()), 'Duplicate analyzer clients')
         clients.update(group)
     identity_gates = {}
@@ -190,6 +193,10 @@ def report(cases, gates, diagnostics):
             '//parity/factories:factory_clients', 'analyzers.test_factories',
             '//parity/validators:validator_clients', 'analyzers.test_validators',
             '//parity/layout:layout_clients', 'analyzers.test_layout', 'analyzers.test_transitions',
+            '//parity/providers:provider_clients', 'analyzers.test_provider',
+            '//parity/infrastructure:infrastructure_clients', 'analyzers.test_infrastructure',
+            '-m analyzers.provider "$service/src/Journal.DomainServices/provider.rt" --domain-crate journal_domain '
+            '--contracts-crate journal_contracts --entry submit=Record:record:expected',
             '-m analyzers.layout "$service/src/Journal.Domain"', '-m analyzers.layout parity/transitions/BC-Ledger/src/Ledger.Domain',
             '-m analyzers --require-context --require-operations parity/transitions/BC-Ledger/src/Ledger.Domain',
             '//parity/transitions/BC-Ledger/src/Ledger.Domain.Tests:domain_test',
@@ -201,7 +208,7 @@ def report(cases, gates, diagnostics):
             'parity/naming/verify.py "$RUNNER_TEMP/naming.log"')), 'Missing analyzer client or coverage controls')
     verifier = (ROOT / 'compat/analyzers/verify.py').read_text(encoding='utf-8')
     for mode, name in (('resilience', 'Resilience'), ('completion', 'Completion'), ('domain-types', 'DomainType'),
-                       ('factories', 'Factory'), ('specifications', 'Specification')):
+                       ('factories', 'Factory'), ('specifications', 'Specification'), ('services', 'Services')):
         require('--' + mode in verifier and (ROOT / f'compat/analyzers/{name}Controls.cs').is_file(),
                 f'Missing .NET {mode} controls')
     require({'005', '006', '007', '010', '011', '012', '013', '014', '015', '020'} <= partial.keys(),
@@ -229,6 +236,19 @@ def report(cases, gates, diagnostics):
             isolated | {lifecycle} <= set(partial.get('605', [])[1:]) and isolated <= set(partial.get('702', [])[1:]) and
             (HERE / 'transitions/BC-Ledger/src/Ledger.Domain.Tests/transitions.json').is_file(),
             'Missing or substituted transition witnesses')
+    require(Counter(kind for _, kind, _ in registration.values()) == {'допуск': 5, 'отказ': 13, 'предупреждение': 2}
+            and Counter(kind for _, kind, _ in ports.values()) == {'допуск': 10, 'отказ': 20},
+            'Missing compiled provider or infrastructure controls')
+    for key, (numbers, _, _) in {**registration, **ports}.items():
+        for number in numbers:
+            require(partial.get(number, [])[1:].count('analyze::' + key) == 1, f'Missing provider witness: {key}')
+    observed = {name for name in native if name.startswith('eventbus::provider_')}
+    evidence_keys = set().union(*(partial.get(n, [])[1:] for n in ('101', '102', '105', '109')))
+    require(len(observed) == 7 and observed <= evidence_keys
+            and {'compile::register_observer', 'compile::missing_observer'} <= set(partial.get('105', [])[1:])
+            and 'postgres::durable_queue_rebuild_and_redelivery_match' in partial.get('102', [])[1:]
+            and 'journal_integration_tests::http_record_and_find_enforce_grants_and_preserve_read_only_state'
+            in partial.get('105', [])[1:], 'Missing provider execution witnesses')
     for number, required in {
         '016': ['compile::typed_rules', 'joint::assertion_as_validator', 'joint::validator_as_assertion'],
         '018': ['compile::typed_rules', 'joint::success_for_typed_failure',
@@ -295,7 +315,12 @@ def report(cases, gates, diagnostics):
         '[20 контрольных компиляций Roslyn](../compat/analyzers/ResilienceControls.cs) проверяют исходные шесть анализаторов '
         'на BCL и синтаксических примерах EF, DI и регистрации health checks. Это не дополнительные xUnit. '
         'В Rattle проверяются конкретные порты платформы без эмуляции C#.', '',
-        f'[Подтверждение записи](completion/__init__.py): число клиентов QG-110/111/612 — {len(delivery)}. '
+        f'[Провайдер](providers/__init__.py): {len(registration)} клиентов, [инфраструктура](infrastructure/__init__.py): '
+        f'{len(ports)}. [64 контрольные компиляции Roslyn](../compat/analyzers/ServicesControls.cs) проверяют 72 диагностики '
+        'исходных QG-101–106/109, не исполнение шины или Autofac. В [Journal](identity/BC-Journal/src/Journal.DomainServices/provider.rt) '
+        '[декоратор](../eventbus/src/provider.rt) синхронно наблюдает решение до постановки в очередь. '
+        '[PostgreSQL](../postgres/src/live_flow.rt) различает пять решений, четыре сохранённых события и пропуск версии без решения.', '',
+        f'[Подтверждение записи](completion/__init__.py): основные клиенты QG-110/111/612 — {len(delivery)}. '
         '[18 компиляций Roslyn](../compat/analyzers/CompletionControls.cs) подтверждают: исходный QG110 '
         'ищет вызов GetAggregateAsync по имени и не замечает потери completion. Для QG-111 в исходнике нет '
         'дескриптора Roslyn; диагностика Rattle дополняет регрессионные тесты, не увеличивая число исходных ID.', '',
@@ -379,10 +404,10 @@ def report(cases, gates, diagnostics):
             require(len(set(names)) >= 2 and note, f'Need controls: QG-{number}')
             if number in ('002', '003', '004', '005', '006', '007', '010', '011', '012', '013', '014', '015',
                           '016', '017', '020', '023', '024', '025',
-                          '103', '110', '111', '112', '410', '602', '603',
+                          '101', '102', '103', '105', '106', '109', '110', '111', '112', '410', '602', '603',
                           '609', '610', '611', '612', '613', '614', '615', '616', '619', '706', '707'):
                 kinds = {clients[name.removeprefix('analyze::')][1] for name in names if name.startswith('analyze::')}
-                expected = {'допуск', 'отказ'}
+                expected = {'допуск', 'предупреждение' if number == '110' else 'отказ'}
                 if number in ('706', '707'):
                     expected.add('вне области')
                 require(kinds == expected, f'Need analyzer controls {expected}: QG-{number}')

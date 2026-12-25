@@ -1,6 +1,7 @@
-use crate::{CommandQueue, DeliveryError, InMemoryBus, Projection, Subscriber};
-use dtf_seedworks::{AggregateResult, Cancellation, Command, Context, DomainEvent, EventBusProducer,
-    Model, Rules, ValueObject, commit};
+use crate::{AggregateProvider, CommandQueue, DeliveryError, InMemoryBus, Projection, Subscriber};
+use dtf_seedworks::{AggregateResult, Cancellation, Check, Command, Context, DomainEvent, EventBusProducer,
+    Guid, Model, ModelRepository, Outcome, ResultNotifier, ResultObservers, Rules, StoreError, ValueObject,
+    Version, commit};
 use std::cell::Cell;
 use std::sync::mpsc::{self, TryRecvError};
 
@@ -305,4 +306,235 @@ fn worker_errors_keep_failed_writes_out_of_the_projection() {
     assert_eq!(last.wait().unwrap().projection, Projection::Queued);
     assert_eq!(events.iter().collect::<Vec<i64>>(), vec![43, 44, 45]);
     assert_eq!(errors.iter().collect::<Vec<(i64, i32)>>(), vec![(43, 8)]);
+}
+
+struct ProviderRepo {
+    reads: Vec<(Guid, i64)>,
+    snapshot: Option<Model<Field>>,
+    unavailable: bool,
+}
+
+impl ProviderRepo {
+    fn new(snapshot: Option<Model<Field>>) -> Self {
+        Self { reads: Vec::new(), snapshot, unavailable: false }
+    }
+}
+
+impl ModelRepository<Field, i32> for ProviderRepo {
+    fn through(&mut self, id: Guid, version: i64, _: &Cancellation) -> Result<Option<Model<Field>>, StoreError<i32>> {
+        self.reads.push((id, version));
+        if self.unavailable { return Err(StoreError::Backend(17)); }
+        Ok(self.snapshot.clone())
+    }
+
+    fn history(&mut self, _: Guid, _: &Cancellation) -> Result<Vec<Model<Field>>, StoreError<i32>> {
+        panic!("unexpected history")
+    }
+
+    fn by_correlation(&mut self, _: Guid, _: &Cancellation) -> Result<Option<Model<Field>>, StoreError<i32>> {
+        panic!("unexpected token lookup")
+    }
+}
+
+fn provider_decision(old: &Model<Field>, outcome: Outcome) -> AggregateResult<Field> {
+    let next = old.candidate(Command {
+        correlation_token: [9; 16], name: "Change".to_string(), subject: "tester".to_string(), version: 93,
+    }).with("New", Some(Field));
+    let check = |_: &Model<Field>, _: &Model<Field>| match outcome {
+        Outcome::Success => Check::Pass,
+        Outcome::WithWarnings => Check::Warn("review".to_string()),
+        Outcome::Exception => Check::Block("denied".to_string()),
+    };
+    commit(old, &next, Rules::one(&check), Rules::skip())
+}
+
+fn no_writes() -> CommandQueue<Field, i32> {
+    CommandQueue::start(1, |_| panic!("unexpected save"), |_| panic!("unexpected projection"),
+        |_, _| panic!("unexpected projection error")).unwrap()
+}
+
+#[test]
+fn provider_observes_new_stream_in_order_before_one_write() {
+    let id = [7; 16];
+    let mut repo = ProviderRepo::new(None);
+    let (tx, log) = mpsc::channel();
+    let saving = tx.clone();
+    let projecting = tx.clone();
+    let queue = CommandQueue::<Field, i32>::start(1, move |event| {
+        assert_eq!(event.id(), id);
+        assert_eq!(event.version(), 0);
+        assert_eq!(event.command().version, 93);
+        saving.send(3).unwrap();
+        Ok(())
+    }, move |_| { projecting.send(4).unwrap(); Ok(()) }, |_, _| panic!("projection")).unwrap();
+    let mut first = |result: &AggregateResult<Field>| {
+        assert_eq!(result.outcome(), Outcome::Success);
+        assert_eq!(result.event().unwrap().command().correlation_token, [9; 16]);
+        tx.send(1).unwrap();
+    };
+    let mut second = |result: &AggregateResult<Field>| {
+        assert_eq!(result.candidate().key().id, id);
+        tx.send(2).unwrap();
+    };
+    let mut provider = AggregateProvider::new(&queue, &mut repo, &mut first);
+    provider.observers().subscribe(&mut second);
+    let pending = provider.execute(id, Version::Latest, &Cancellation::new(), |old| {
+        assert!(old == &Model::empty(id));
+        provider_decision(old, Outcome::Success)
+    }).unwrap();
+    assert_eq!(repo.reads, vec![(id, i64::MAX)]);
+    assert_eq!(pending.wait().unwrap().projection, Projection::Queued);
+    drop(tx);
+    queue.shutdown();
+    assert_eq!(log.iter().collect::<Vec<i32>>(), vec![1, 2, 3, 4]);
+}
+
+#[test]
+fn provider_preserves_loaded_snapshot_and_warning_event() {
+    let old = accepted(42).candidate().clone().with("Previous", Some(Field));
+    let id = old.key().id;
+    let mut repo = ProviderRepo::new(Some(old.clone()));
+    let (save, writes) = mpsc::channel();
+    let queue = CommandQueue::<Field, i32>::start(1, move |event| {
+        save.send(event.clone()).unwrap();
+        Ok(())
+    }, |_| Ok(()), |_, _| panic!("projection")).unwrap();
+    let mut seen = Vec::new();
+    let mut listen = |result: &AggregateResult<Field>| {
+        assert!(result.before() == &old);
+        assert_eq!(result.outcome(), Outcome::WithWarnings);
+        assert_eq!(result.reasons(), &["review".to_string()]);
+        seen.push(result.event().unwrap().clone());
+    };
+    let pending = AggregateProvider::new(&queue, &mut repo, &mut listen)
+        .execute(id, Version::Expected(42), &Cancellation::new(), |loaded| {
+            assert!(loaded == &old);
+            provider_decision(loaded, Outcome::WithWarnings)
+        }).unwrap();
+    assert_eq!(repo.reads, vec![(id, 42)]);
+    assert_eq!(seen.len(), 1);
+    let receipt = pending.wait().unwrap();
+    assert_eq!(receipt.projection, Projection::Queued);
+    let event = receipt.result.event().unwrap();
+    assert_eq!(event.version(), 42);
+    assert_eq!(event.command().version, 93);
+    assert_eq!(event.reason(), "review");
+    assert_eq!(event.changes().len(), 1);
+    assert!(event.changes().contains_key("New"));
+    assert!(&seen[0] == event);
+    queue.shutdown();
+    assert!(writes.iter().collect::<Vec<DomainEvent<Field>>>() == seen);
+}
+
+#[test]
+fn provider_observes_rejection_without_writing_or_projecting() {
+    let queue = no_writes();
+    let mut repo = ProviderRepo::new(None);
+    let id = [7; 16];
+    let mut calls = 0;
+    let mut listen = |result: &AggregateResult<Field>| {
+        calls += 1;
+        assert_eq!(result.outcome(), Outcome::Exception);
+        assert_eq!(result.reasons(), &["denied".to_string()]);
+        assert!(result.event().is_none());
+    };
+    let mut provider = AggregateProvider::new(&queue, &mut repo, &mut listen);
+    *provider.observers() = ResultObservers::new();
+    let pending = provider.execute(id, Version::Expected(0), &Cancellation::new(), |old| {
+        assert!(old == &Model::empty(id));
+        provider_decision(old, Outcome::Exception)
+    }).unwrap();
+    assert_eq!(calls, 1);
+    assert_eq!(repo.reads, vec![(id, 0)]);
+    let receipt = pending.wait().unwrap();
+    assert_eq!(receipt.projection, Projection::NotPublished);
+    assert_eq!(receipt.result.reasons(), &["denied".to_string()]);
+    queue.shutdown();
+}
+
+#[test]
+fn provider_load_errors_never_decide_or_notify() {
+    let queue = no_writes();
+    let id = [1; 16];
+    let mut repo = ProviderRepo::new(None);
+    let mut listen = |_: &AggregateResult<Field>| panic!("unexpected notification");
+    let decide = |_: &Model<Field>| -> AggregateResult<Field> { panic!("unexpected decision") };
+    let stopped = Cancellation::new();
+    stopped.cancel();
+    let stopped_load = AggregateProvider::new(&queue, &mut repo, &mut listen)
+        .execute(id, Version::Latest, &stopped, decide);
+    assert!(matches!(stopped_load, Err(DeliveryError::Load(StoreError::Cancelled))));
+    assert!(repo.reads.is_empty());
+    let ct = Cancellation::new();
+    let missing = AggregateProvider::new(&queue, &mut repo, &mut listen)
+        .execute(id, Version::Expected(42), &ct, decide);
+    assert!(matches!(missing, Err(DeliveryError::Load(StoreError::Conflict))));
+    repo.snapshot = Some(accepted(42).candidate().clone());
+    let stale = AggregateProvider::new(&queue, &mut repo, &mut listen)
+        .execute(id, Version::Expected(43), &ct, decide);
+    assert!(matches!(stale, Err(DeliveryError::Load(StoreError::Conflict))));
+    let wrong = AggregateProvider::new(&queue, &mut repo, &mut listen)
+        .execute([2; 16], Version::Latest, &ct, decide);
+    assert!(matches!(wrong, Err(DeliveryError::Load(StoreError::WrongStream))));
+    repo.unavailable = true;
+    let failed = AggregateProvider::new(&queue, &mut repo, &mut listen)
+        .execute(id, Version::Latest, &ct, decide);
+    assert!(matches!(failed, Err(DeliveryError::Load(StoreError::Backend(17)))));
+    assert_eq!(repo.reads, vec![(id, 42), (id, 43), ([2; 16], i64::MAX), (id, i64::MAX)]);
+    queue.shutdown();
+}
+
+#[test]
+fn provider_skips_observation_of_substituted_base_or_identity() {
+    let queue = no_writes();
+    let ct = Cancellation::new();
+    let mut repo = ProviderRepo::new(None);
+    let mut listen = |_: &AggregateResult<Field>| panic!("wrong decision observed");
+    let id = [7; 16];
+    let changed = AggregateProvider::new(&queue, &mut repo, &mut listen)
+        .execute(id, Version::Latest, &ct, |old| {
+            let other = old.clone().with("Injected", Some(Field));
+            provider_decision(&other, Outcome::Exception)
+        });
+    assert!(matches!(changed, Err(DeliveryError::WrongBase)));
+    let foreign = AggregateProvider::new(&queue, &mut repo, &mut listen)
+        .execute(id, Version::Latest, &ct, |old| {
+            let other = Model::empty([2; 16]);
+            commit(old, &other, Rules::skip(), Rules::skip())
+        });
+    assert!(matches!(foreign, Err(DeliveryError::WrongBase)));
+    queue.shutdown();
+}
+
+#[test]
+fn provider_observation_is_not_a_durable_acknowledgement() {
+    let (tx, writes) = mpsc::channel();
+    let queue = CommandQueue::<Field, i32>::start(1, move |event| {
+        tx.send(event.command().version).unwrap();
+        Err(7)
+    }, |_| panic!("failed write projected"), |_, _| panic!("projection")).unwrap();
+    let mut repo = ProviderRepo::new(None);
+    let mut calls = 0;
+    let mut listen = |result: &AggregateResult<Field>| {
+        calls += 1;
+        assert_eq!(result.outcome(), Outcome::Success);
+    };
+    let pending = AggregateProvider::new(&queue, &mut repo, &mut listen)
+        .execute([1; 16], Version::Latest, &Cancellation::new(), |old| provider_decision(old, Outcome::Success)).unwrap();
+    assert_eq!(calls, 1);
+    assert!(matches!(pending.wait(), Err(DeliveryError::Durable(7))));
+    queue.shutdown();
+    assert_eq!(writes.iter().collect::<Vec<i64>>(), vec![93]);
+}
+
+#[test]
+fn provider_cancellation_during_observation_prevents_admission() {
+    let queue = no_writes();
+    let mut repo = ProviderRepo::new(None);
+    let ct = Cancellation::new();
+    let mut cancel = |_: &AggregateResult<Field>| ct.cancel();
+    let answer = AggregateProvider::new(&queue, &mut repo, &mut cancel)
+        .execute([1; 16], Version::Latest, &ct, |old| provider_decision(old, Outcome::Success));
+    assert!(matches!(answer, Err(DeliveryError::Cancelled)));
+    queue.shutdown();
 }

@@ -9,6 +9,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library")
         deps = [
             "@rattle//library/std",
             "//seedworks:dtf_seedworks",
+            "//eventbus:dtf_eventbus",
             "//serialization:dtf_serialization",
         ],
         tags = ["manual"],

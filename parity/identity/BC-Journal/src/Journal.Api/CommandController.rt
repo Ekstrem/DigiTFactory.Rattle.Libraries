@@ -1,7 +1,7 @@
 use dtf_crosscutting::http::Method;
 use dtf_crosscutting::routing::{ApiController, Operation, Profile, Route};
 use dtf_eventbus::{CommandQueue, DeliveryError, Receipt};
-use dtf_seedworks::{Cancellation, Command, ModelRepository};
+use dtf_seedworks::{AggregateResult, Cancellation, Command, ModelRepository};
 use journal_contracts::Record;
 use journal_domain::Field;
 use std::sync::Mutex;
@@ -18,8 +18,9 @@ impl CommandController {
     }
 
     pub fn post<E: Send + 'static, R: ModelRepository<Field, E>>(&self, queue: &CommandQueue<Field, E>,
-        store: &Mutex<R>, input: Record, metadata: Command, ct: &Cancellation) -> Result<Receipt<Field>, DeliveryError<E>>
+        store: &Mutex<R>, listener: &mut dyn FnMut(&AggregateResult<Field>),
+        input: Record, metadata: Command, ct: &Cancellation) -> Result<Receipt<Field>, DeliveryError<E>>
     {
-        journal_application::record(queue, store, input, metadata, ct)
+        journal_application::record(queue, store, listener, input, metadata, ct)
     }
 }

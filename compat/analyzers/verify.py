@@ -129,7 +129,7 @@ def verify_descriptors(source, directory, work):
                     '-o', output], check=True, timeout=120)
     raw = subprocess.check_output(['dotnet', output / 'Descriptors.dll', directory], timeout=60)
     compare_roslyn(json.loads(raw), diagnostics)
-    for mode in ('--testing', '--resilience', '--completion', '--domain-types', '--factories', '--specifications'):
+    for mode in ('--testing', '--resilience', '--completion', '--domain-types', '--factories', '--specifications', '--services'):
         subprocess.run(['dotnet', output / 'Descriptors.dll', directory, mode], check=True, timeout=60)
     print('Descriptors OK: 57 original + Api and Master = 59 Roslyn IDs; '
           'assembly, class, severity, HelpLinkUri and message suffix verified')

@@ -23,7 +23,7 @@ def inventory():
         raise ValueError('Missing or unregistered completion module')
     result = {}
     for module, group in CLIENTS.items():
-        kind = 'допуск' if module == 'accepted' else 'отказ'
+        kind = 'допуск' if module == 'accepted' else 'предупреждение' if module == 'lost' else 'отказ'
         lines = (SRC / f'{module}.rt').read_text(encoding='utf-8').splitlines()
         for line, item in enumerate(lines, 1):
             if match := re.match(r'^pub (?:async )?fn (\w+)[(<]', item):

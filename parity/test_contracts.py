@@ -31,9 +31,18 @@ class CompilerControls(unittest.TestCase):
 
     def test_each_gate_has_both_controls(self):
         controls = inventory()
-        for gate in ('011', '016', '017', '018', '023', '112', '311'):
+        for gate in ('011', '016', '017', '018', '023', '105', '112', '311'):
             self.assertEqual({kind for gates, kind, _ in controls.values() if gate in gates},
                              {'допуск', 'отказ'})
+
+    def test_missing_listener_requires_a_three_argument_constructor(self):
+        name = 'missing_observer'
+        log = (f'error: expected 3 arguments, found 2\n'
+               f' --> parity/compile/src/{name}.rt:{location(name)}:21\n')
+        self.assertTrue(correct_failure(name, 1, log))
+        for bad in (log.replace('3 arguments', '4 arguments'), log.replace('found 2', 'found 1'),
+                    log.replace('arguments', 'parameters'), log.replace('missing_observer', 'missing_command')):
+            self.assertFalse(correct_failure(name, 1, bad))
 
     def test_require_the_private_model_values_field_not_a_missing_method(self):
         name = 'mutate_model'
