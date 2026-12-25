@@ -36,9 +36,11 @@ class CompilerControls(unittest.TestCase):
                              {'допуск', 'отказ'})
 
     def test_request_refusals_do_not_substitute_the_type_role_or_response(self):
+        bound = 'a supertrait, or the bound of an associated type, needs an impl of `Request`'
+        impls = {'command_without_request': 'impl CommandRequest for SaveCommand {} // reject',
+                 'query_without_request': 'impl QueryRequest for FindQuery {} // reject'}
         reasons = {
-            'command_without_request': "`SaveCommand` doesn't implement `Request`",
-            'query_without_request': "`FindQuery` doesn't implement `Request`",
+            'command_without_request': bound, 'query_without_request': bound,
             'request_without_command_role': "`PlainCommand` doesn't implement `CommandRequest`",
             'request_without_query_role': "`PlainQuery` doesn't implement `QueryRequest`",
             'query_as_command': "`FindQuery` doesn't implement `CommandRequest`",
@@ -53,6 +55,13 @@ class CompilerControls(unittest.TestCase):
         for name, reason in reasons.items():
             with self.subTest(name=name):
                 at = f' --> parity/compile/src/{name}.rt:{location(name)}:12\n'
+                if name in impls:
+                    at = f' --> parity/compile/src/{name}.rt:5:1\n  |\n5 | {impls[name]}\n  | ^\n'
+                    good = f'error: {bound}\n{at}'
+                    self.assertTrue(correct_failure(name, 1, good * 2))
+                    for bad in (good.replace(':5:1', ':5:2'), good.split('5 |')[0], good.replace('`Request`', '`Other`'),
+                                good.replace(impls[name], 'impl QueryRequest for Other {} // reject'), good + good.split('5 |')[0]):
+                        self.assertFalse(correct_failure(name, 1, bad))
                 for other in reasons.values():
                     log = f'error: {other}\n{at}'
                     self.assertEqual(correct_failure(name, 1, log), reason == other, other)

@@ -14,6 +14,12 @@ ARITY = r'(?=.*\b4\b)(?=.*\b3\b).*argument'
 EVENT = r'expected .*DomainEvent.*, found .*Option'
 HIDDEN = r'^`AggregateResult<Scalar>` has no visible field `decision`$'
 MANUAL = r'^`DomainEvent<Scalar>` has no visible field `changes`$'
+REQUEST_BOUND = r'^a supertrait, or the bound of an associated type, needs an impl of `Request`$'
+IMPL_SPANS = {
+    'custom_result': ('6', 'impl AggregateResult<Scalar> for CustomAggregateResult {} // reject'),
+    'command_without_request': ('1', 'impl CommandRequest for SaveCommand {} // reject'),
+    'query_without_request': ('1', 'impl QueryRequest for FindQuery {} // reject'),
+}
 
 
 def unavailable(owner, method):
@@ -46,8 +52,8 @@ REJECT = {
     'unchecked_durable': ('112', EVENT),
     'rejected_publish': ('112', r'expected .*DomainEvent.*, found .*\[String\]'),
     'manual_event': ('112', MANUAL), 'manual_local': ('112', MANUAL),
-    'command_without_request': ('201', missing_trait('SaveCommand', 'Request')),
-    'query_without_request': ('201', missing_trait('FindQuery', 'Request')),
+    'command_without_request': ('201', REQUEST_BOUND),
+    'query_without_request': ('201', REQUEST_BOUND),
     'request_without_command_role': ('201', missing_trait('PlainCommand', 'CommandRequest')),
     'request_without_query_role': ('201', missing_trait('PlainQuery', 'QueryRequest')),
     'query_as_command': ('201', missing_trait('FindQuery', 'CommandRequest')),
@@ -101,13 +107,13 @@ def correct_failure(name, code, output):
     expected = f'parity/compile/src/{name}.rt'
     if name == 'mutate_model' and any(column != '11' for _, _, _, column in diagnostics):
         return False  # model.values, not the subsequent clear() call
-    if name == 'custom_result':
+    if name in IMPL_SPANS:
         # Rattle emits the type only in the source excerpt, not the reason.
-        # Require the exact implementation and its type span, once per error.
+        # Require the exact implementation and its diagnostic span, once per error.
         line = location(name)
-        excerpt = 'impl AggregateResult<Scalar> for CustomAggregateResult {} // reject'
-        if ((SRC / 'custom_result.rt').read_text(encoding='utf-8').splitlines()[line - 1] != excerpt
-                or any(column != '6' for _, _, _, column in diagnostics)
+        start, excerpt = IMPL_SPANS[name]
+        if ((SRC / f'{name}.rt').read_text(encoding='utf-8').splitlines()[line - 1] != excerpt
+                or any(column != start for _, _, _, column in diagnostics)
                 or output.splitlines().count(f'{line} | {excerpt}') != len(diagnostics)):
             return False
     return (code == 1 and bool(diagnostics)
