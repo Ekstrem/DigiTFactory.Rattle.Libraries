@@ -119,6 +119,7 @@ jobs:
           "$py" -m analyzers.stores postgres/src/liveprogram.rt --event deliver --read open_view
           "$py" -m analyzers.writeback postgres/src/liveprogram.rt --handler CountsEventHandler
           "$py" -m analyzers.writeback postgres/src/live_flow.rt --entry persist_delta
+          "$py" -m analyzers.writeback postgres/src/live_columns.rt --entry apply_totals
           "$py" -m analyzers.rebuild postgres/src/live_flow.rt --entry rebuild_view --projector SnapshotProjector --value dtf_serialization::Scalar --deny-warnings
           "$py" -m analyzers.vo_serialization parity/vo_serialization/src/clean
           service=parity/identity/BC-Journal

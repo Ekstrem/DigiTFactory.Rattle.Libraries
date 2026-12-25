@@ -8,9 +8,9 @@ SRC = Path(__file__).parent / 'src' / 'lib.rt'
 NEGATIVE = 'foreign discard replace conditional wrong_port injected shadow'
 CASES = (
     ('event', '301', 'допуск', 'open dispatch full snapshot state once fold fold_write'),
-    ('read', '302', 'допуск', 'open get direct retained'),
+    ('read', '302', 'допуск', 'open get direct retained columns_open columns_direct'),
     ('event', '301', 'отказ', NEGATIVE + ' fold_discard fold_substitute'),
-    ('read', '302', 'отказ', NEGATIVE),
+    ('read', '302', 'отказ', NEGATIVE + ' columns_foreign columns_substitute'),
 )
 
 

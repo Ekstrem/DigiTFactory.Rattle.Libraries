@@ -20,10 +20,16 @@ if (args is ["bus"])
 
 // Test-only reader/writer. No application configuration, credentials or migrations.
 var socket = Environment.GetEnvironmentVariable("DTF_TEST_PG_SOCKET") ?? "";
-if (!Regex.IsMatch(socket, @"\A/tmp/dtf-pg\.[A-Za-z0-9]{8}\z") || args is not ["seed" or "verify" or "composition" or "fold-seed" or "fold-verify"])
+if (!Regex.IsMatch(socket, @"\A/tmp/dtf-pg\.[A-Za-z0-9]{8}\z")
+    || args is not ["seed" or "verify" or "composition" or "fold-seed" or "fold-verify" or "columns-seed" or "columns-verify"])
     throw new ArgumentException("Use postgres/live.sh with the reference checkout");
 var custom = args[0] is "fold-seed" or "fold-verify";
 var connection = $"Host={socket};Port=5432;Database=postgres;Username=dtf_ci;Pooling=false;Timeout=5";
+if (args[0] is "columns-seed" or "columns-verify")
+{
+    await ColumnsExchange.Run(connection, args[0] == "columns-seed");
+    return;
+}
 await using var log = new EventStoreDbContext(
     new DbContextOptionsBuilder<EventStoreDbContext>().UseNpgsql(connection).Options,
     new EventStoreOptions { SchemaName = custom ? "FoldCommands" : "Commands" });

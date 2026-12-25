@@ -20,7 +20,14 @@ pub struct ReadStore<C: ReadCodec> {
     retained: bool,
 }
 
-// Only the two validated identifiers and fixed operators enter the SQL. Each
+pub(crate) fn payload_name(field: &str) -> Result<String, Error> {
+    if matches!(field, "Id" | "Version" | "ctid" | "xmin" | "xmax" | "cmin" | "cmax" | "tableoid") {
+        return Err(Error::InvalidIdentifier);
+    }
+    identifier(field)
+}
+
+// Only validated identifiers and fixed operators enter the SQL. Each
 // value, including cursor components and paging bounds, is a libpq parameter.
 struct Statement {
     sql: String,
@@ -68,12 +75,9 @@ impl Statement {
 impl<C: ReadCodec> ReadStore<C> {
     pub fn new(db: Client, schema: &str, table: &str, field: &str, codec: C) -> Result<Self, Error> {
         db.ensure_idle()?;
-        if matches!(field, "Id" | "Version" | "ctid" | "xmin" | "xmax" | "cmin" | "cmax" | "tableoid") {
-            return Err(Error::InvalidIdentifier);
-        }
         let schema = identifier(schema)?;
         let table = identifier(table)?;
-        let field = identifier(field)?;
+        let field = payload_name(field)?;
         let table = format!("{}.{}", schema, table);
         Ok(Self { db, schema, table, field, codec, retained: false })
     }
@@ -105,12 +109,15 @@ impl<C: ReadCodec> ReadStore<C> {
         let data = self.codec.decode(&rows.required(index, 2)?)?;
         Ok(Row { id, version, data })
     }
+}
 
-    fn matching(&self, filter: &RowFilter, count: bool) -> Statement {
-        let columns = if count { "count(*)".to_string() } else { format!(r#""Id", "Version", {}"#, self.field) };
-        let sql = format!("SELECT {} FROM {} WHERE TRUE", columns, self.table);
+impl Statement {
+    fn matching(table: &str, columns: &str, field: Option<&str>, retained: bool, filter: &RowFilter)
+        -> Result<Self, Error>
+    {
+        let sql = format!("SELECT {} FROM {} WHERE TRUE", columns, table);
         let mut stmt = Statement { sql, values: Vec::new() };
-        if self.retained { stmt.sql.push_str(r#" AND "DeletedAt" IS NULL"#); }
+        if retained { stmt.sql.push_str(r#" AND "DeletedAt" IS NULL"#); }
         if let Some(id) = filter.id {
             let param = stmt.bind(guid::format(id));
             stmt.sql.push_str(&format!(r#" AND "Id" = {}::uuid"#, param));
@@ -123,7 +130,7 @@ impl<C: ReadCodec> ReadStore<C> {
         }
         if let Some(test) = &filter.text {
             // No LIKE patterns, regexes, case folding or normalization.
-            let field = format!(r#"{} COLLATE "C""#, self.field);
+            let field = format!(r#"{} COLLATE "C""#, field.ok_or(Error::InvalidData)?);
             let condition = match test {
                 TextMatch::Exact(s) => format!("{} = {}::text", field, stmt.bind(s.clone())),
                 TextMatch::StartsWith(s) => format!("pg_catalog.strpos({}, {}::text) = 1", field, stmt.bind(s.clone())),
@@ -132,9 +139,32 @@ impl<C: ReadCodec> ReadStore<C> {
             stmt.sql.push_str(" AND ");
             stmt.sql.push_str(&condition);
         }
-        stmt
+        Ok(stmt)
     }
+}
 
+// Both typed and single-column stores pass only prevalidated, quoted column names.
+pub(crate) fn select_rows(db: &mut Client, table: &str, columns: &str, field: Option<&str>,
+    retained: bool, query: &RowQuery, ct: &Cancellation) -> Result<Rows, StoreError<Error>>
+{
+    ct.check()?;
+    let mut stmt = Statement::matching(table, columns, field, retained, &query.filter).map_err(StoreError::Backend)?;
+    stmt.window(query).map_err(StoreError::Backend)?;
+    stmt.run(db, ct)
+}
+
+pub(crate) fn filtered_count(db: &mut Client, table: &str, field: Option<&str>, retained: bool,
+    filter: &RowFilter, ct: &Cancellation) -> Result<u64, StoreError<Error>>
+{
+    ct.check()?;
+    let stmt = Statement::matching(table, "count(*)", field, retained, filter).map_err(StoreError::Backend)?;
+    let rows = stmt.run(db, ct)?;
+    ct.check()?;
+    rows.required(0, 0).map_err(StoreError::Backend)?.parse::<u64>()
+        .map_err(|_| StoreError::Backend(Error::InvalidData))
+}
+
+impl<C: ReadCodec> ReadStore<C> {
     fn write(&mut self, row: Row<C::Value>, only_newer: bool, ct: &Cancellation)
         -> Result<bool, StoreError<Error>>
     {
@@ -194,10 +224,8 @@ impl<C: ReadCodec> ReadRepository<C::Value, Error> for ReadStore<C> {
 
 impl<C: ReadCodec> QueryableReadRepository<C::Value, Error> for ReadStore<C> {
     fn select(&mut self, query: &RowQuery, ct: &Cancellation) -> Result<Vec<Row<C::Value>>, StoreError<Error>> {
-        ct.check()?;
-        let mut stmt = self.matching(&query.filter, false);
-        stmt.window(query).map_err(StoreError::Backend)?;
-        let rows = stmt.run(&mut self.db, ct)?;
+        let columns = format!(r#""Id", "Version", {}"#, self.field);
+        let rows = select_rows(&mut self.db, &self.table, &columns, Some(&self.field), self.retained, query, ct)?;
         let mut page_rows = Vec::new();
         for i in 0..rows.len() {
             ct.check()?;
@@ -208,11 +236,7 @@ impl<C: ReadCodec> QueryableReadRepository<C::Value, Error> for ReadStore<C> {
     }
 
     fn count_matching(&mut self, filter: &RowFilter, ct: &Cancellation) -> Result<u64, StoreError<Error>> {
-        ct.check()?;
-        let rows = self.matching(filter, true).run(&mut self.db, ct)?;
-        ct.check()?;
-        rows.required(0, 0).map_err(StoreError::Backend)?.parse::<u64>()
-            .map_err(|_| StoreError::Backend(Error::InvalidData))
+        filtered_count(&mut self.db, &self.table, Some(&self.field), self.retained, filter, ct)
     }
 }
 

@@ -335,10 +335,13 @@ def report(cases, gates, diagnostics):
             'Missing Journal trace contract, analyzer or native results')
     for analyzer, controls in [('trace', ['journal_links', 'routes_and_responses', 'delta_and_view', 'native_evidence']),
                                ('stores', ['compiled_clients', 'live_program', 'cli', 'custom_reader_needs_platform_factory_and_actual_writer',
-                                           'queryable_operations_require_the_opened_store_and_extended_port']),
+                                           'queryable_operations_require_the_opened_store_and_extended_port',
+                                           'column_operations_use_one_library_store', 'column_factories_reject_substitutions',
+                                           'generic_column_codec_must_not_shadow_the_library_or_be_replaced']),
                                ('query_ports', ['queryable_capabilities_belong_to_the_actual_receiver',
-                                                'live_query_preserves_the_port_and_both_tokens']),
-                               ('writeback', ['compiled_clients', 'live_projectors', 'scoped_mutations', 'delegation_is_not_a_name_test']),
+                                                'live_query_preserves_the_port_and_both_tokens', 'concrete_postgres_views_are_not_query_ports']),
+                               ('writeback', ['compiled_clients', 'live_projectors', 'scoped_mutations', 'delegation_is_not_a_name_test',
+                                              'columns_use_the_same_two_writeback_ports']),
                                ('vo_serialization', ['compiled_clients', 'warning_free_cli', 'untrusted_call_is_not_an_envelope']),
                                ('invariants', ['compiled_clients', 'only_direct_domain_is_exempt', 'missing_command_is_not_a_pass']),
                                ('interfaces', ['compiled_clients', 'platform_copies_still_match_real_traits', 'warning_cli']),
@@ -352,6 +355,36 @@ def report(cases, gates, diagnostics):
         require((ROOT / f'analyzers/{analyzer}.py').is_file() and all(f'def test_{case}(' in tests for case in controls),
                 f'Missing {analyzer} analyzer controls')
     verify_pg = (ROOT / 'compat/postgres/verify.py').read_text(encoding='utf-8')
+    column_replay = 'postgres::columns_incremental_matches_full_rebuild_with_empty_delta'
+    column_cases = {
+        'postgres::columns_preserve_values_nulls_and_version_guards': ('302', '305'),
+        'postgres::columns_reject_untrusted_layout_and_bad_width': ('302',),
+        'postgres::columns_migration_rejects_schema_drift_without_altering_rows': ('302',),
+        'postgres::columns_reject_bad_cells_and_cancel_before_submission': ('302', '306'),
+        'postgres::columns_filter_nullable_text_before_decoding': ('302',),
+        'postgres::columns_concurrent_writers_commit_only_one_equal_version': ('305',),
+        column_replay: ('305', '306', '312'),
+    }
+    require({k for k, path in postgres.items() if '/live_columns.rt#' in path} == column_cases.keys()
+            and all(partial.get(n, [])[1:].count(key) == 1 for key, gates in column_cases.items() for n in gates),
+            'Missing PostgreSQL typed column checks')
+    column_steps = ["['dotnet', dll, 'columns-seed']", "['bazel-bin/compat/postgres/exchange']", "['dotnet', dll, 'columns-verify']"]
+    require(all(verify_pg.count(step) == 1 for step in column_steps)
+            and [verify_pg.index(step) for step in column_steps] == sorted(verify_pg.index(step) for step in column_steps),
+            'Missing or reordered column exchange')
+    for path, column_markers in [
+            ('Program.cs', ['await ColumnsExchange.Run(connection, args[0] == "columns-seed");']),
+            ('ColumnsExchange.cs', ['new PostgresReadModelStore<TestContext, Item>', 'new PostgresReadRepository<TestContext, Item>',
+                                    'await CheckColumns(db);', 'await writer.UpsertAsync(first);', 'await store.UpsertIfNewerAsync(final)',
+                                    'await reader.GetByIdAsync(expected.Id)', 'EF columns seed OK: 2 rows at 42',
+                                    'EF columns verify OK: 3 rows, 93 -> 120']),
+            ('src/main.rt', ['impl ColumnCodec for DetailsCodec', 'verify_columns(&dsn);', 'columns 42/93',
+                             'policy.column_store(dsn, "ReadModel", "ColumnRows", DetailsCodec, &ct)',
+                             'view.upsert_if_newer(updated.clone(), &ct)', 'view.select(&query, &ct)']),
+            ('verify.py', ['EF columns seed OK: 2 rows at 42', 'columns 42/93', 'EF columns verify OK: 3 rows, 93 -> 120',
+                           'PostgreSQL columns OK: EF 42 -> Rattle 93 -> EF 120; 8 columns, NULL and empty, literal text, stale and equal rejected'])]:
+        content = (ROOT / 'compat/postgres' / path).read_text(encoding='utf-8')
+        require(all(marker in content for marker in column_markers), f'Missing typed column exchange in {path}')
     folded = {
         'postgres::fold_online_history_matches_rebuild_and_repeat': ('312', '606'),
         'postgres::fold_rollback_keeps_stream_and_session_usable': ('301',),
@@ -454,6 +487,7 @@ def report(cases, gates, diagnostics):
             '-m analyzers.stores postgres/src/liveprogram.rt --event deliver --read open_view',
             '-m analyzers.writeback postgres/src/liveprogram.rt --handler CountsEventHandler',
             '-m analyzers.writeback postgres/src/live_flow.rt --entry persist_delta',
+            '-m analyzers.writeback postgres/src/live_columns.rt --entry apply_totals',
             '-m analyzers.vo_serialization parity/vo_serialization/src/clean',
             '//parity/notifiers:notifier_clients', 'analyzers.test_notifiers',
             '//parity/adapters:adapter_clients', 'analyzers.test_adapters',
@@ -538,7 +572,7 @@ def report(cases, gates, diagnostics):
             ('dto', contracts, {'допуск': 4, 'отказ': 9, 'предупреждение': 12}),
             ('actors', principals, {'допуск': 4, 'отказ': 12}),
             ('read_models', views, {'допуск': 5, 'отказ': 9}), ('projections', observers, {'допуск': 3, 'отказ': 9}),
-            ('stores', bindings, {'допуск': 12, 'отказ': 16}), ('writeback', writes, {'допуск': 5, 'отказ': 15}),
+            ('stores', bindings, {'допуск': 14, 'отказ': 18}), ('writeback', writes, {'допуск': 5, 'отказ': 15}),
             ('vo_serialization', vo_json, {'допуск': 9, 'отказ': 11}),
             ('handler_logic', logic, {'допуск': 10, 'отказ': 25}), ('query_ports', readers, {'допуск': 21, 'отказ': 28}),
             ('reachability', paths, {'допуск': 5, 'предупреждение': 7, 'не определено': 2})):
@@ -660,6 +694,11 @@ def report(cases, gates, diagnostics):
         'фильтр 50…93 и буквальное вхождение, сортировка Version DESC / Id ASC, ID 2,4,6,3; '
         'вторая страница и продолжение после (93,4) дают 6,3. Вне окна версий проверяются также `%` и `_`. '
         'Не произвольный LINQ, не общий снимок двух запросов и не дополнительные исходные xUnit.', '',
+        f'QG-302/305/306: {len(column_cases)} проверок [многоколоночных MV](../postgres/src/live_columns.rt). '
+        '[EF](../compat/postgres/ColumnsExchange.cs) создаёт таблицу с восемью столбцами, '
+        '[Rattle](../compat/postgres/src/main.rt) использует иной порядок полей. Сверяются значения и записи '
+        '42 → 93 → 120, NULL и пустая строка, отказ при меньшей и равной версии. '
+        'Атомарная проверка версии при конкуренции подтверждается для [ColumnStore](../postgres/src/columns.rt), не EF.', '',
         'QG-207: [Full ES в .NET](../compat/postgres/Program.cs) и [Rattle](../compat/postgres/src/main.rt) '
         'читают по токенам версии 42 и 93 и не находят токен StateOnly. .NET допускает повтор токена для другого ID '
         '(контроль в откатываемой транзакции). [OnceStore](../postgres/src/once.rt) — усиление, а не поведение '
@@ -880,7 +919,7 @@ def report(cases, gates, diagnostics):
                 note = 'Full ES → одна версия MV на ID, подключение проектора, пошаговое применение = чистый Rebuild, повтор и отказ'
                 checks = ['postgres::durable_queue_rebuild_and_redelivery_match', 'testing::rebuild_when_different_should_report_mismatch',
                           'postgres::backlog_leaves_a_durable_tail', fold, failed, cancel,
-                          'postgres::fold_online_history_matches_rebuild_and_repeat']
+                          'postgres::fold_online_history_matches_rebuild_and_repeat', column_replay]
             else:
                 note = 'путь Entry.json → Serializer → project_from_entry для версионной MV, включая смешанный JSONB и отказ до открытия сессии'
                 checks = [mixed, invalid, 'postgres::failed_projection_recovers_without_resending_command']

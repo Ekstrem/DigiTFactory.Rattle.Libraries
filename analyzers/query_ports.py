@@ -16,12 +16,16 @@ from .syntax import (SCOPES, Source, bare, children, constraints, field, join, l
 READ = 'dtf_seedworks::ReadRepository'
 QUERYABLE = 'dtf_seedworks::QueryableReadRepository'
 READ_PORTS = {READ, QUERYABLE}
+# All three concrete views expose writes. Application handlers must depend on
+# a read-only port in queries and must not inject the projection in commands.
+POSTGRES_VIEWS = {'dtf_postgres::read::ReadStore', 'dtf_postgres::read::RetainedStore',
+                  'dtf_postgres::columns::ColumnStore'}
 TOKEN = 'dtf_seedworks::Cancellation'
 FORBIDDEN = {
     'dtf_seedworks::' + name for name in ('ModelRepository', 'EventWriter', 'ReadModelStore', 'EventBusProducer',
                                          'Aggregate', 'AggregateOperation', 'AggregateResult', 'AnemicModel',
                                          'Model', 'DomainEvent')
-} | {'dtf_eventbus::AggregateProvider', 'dtf_eventbus::CommandQueue', 'dtf_eventbus::InMemoryBus',
+} | POSTGRES_VIEWS | {'dtf_eventbus::AggregateProvider', 'dtf_eventbus::CommandQueue', 'dtf_eventbus::InMemoryBus',
      'dtf_eventbus::registry::Registry'}
 SEED_NAMES = {s.split('::')[-1] for s in FORBIDDEN | READ_PORTS | {TOKEN} if s.startswith('dtf_seedworks::')}
 EXTENDED = {'select', 'count_matching'}
@@ -34,7 +38,7 @@ class PortTypes:
 
     def __init__(self, source, external=()):
         self.source = source
-        self.external = {'dtf_seedworks', 'dtf_eventbus', 'std', 'core', *external}
+        self.external = {'dtf_seedworks', 'dtf_eventbus', 'dtf_postgres', 'std', 'core', *external}
         self.items = {qualified(n): n for n in children(source.tree.root_node) if n.type in ('type_item', 'trait_item')}
 
     def resolve(self, node):
@@ -186,7 +190,8 @@ def diagnostics(source: Source, fn: Node, is_query: bool):
     nested = set().union(*(types.names(t, nested=True) for t in params.values()))
     site = dict(operation=qualified(fn), **position(field(fn, 'name')))
     if not is_query:
-        forbidden = sorted(n for n in nested if n in READ_PORTS or n.rpartition('::')[2] == 'IQueryRepository')
+        forbidden = sorted(n for n in nested if n in READ_PORTS or n in POSTGRES_VIEWS
+                           or n.rpartition('::')[2] == 'IQueryRepository')
         if forbidden:
             yield diagnostic('QG212', 'Inject the projection read port only into a declared query handler: '
                              + ', '.join(forbidden), rule='query-scope', reasons=forbidden, **site)

@@ -16,6 +16,8 @@ LIVE = Path(__file__).resolve().parents[1] / 'postgres/src/liveprogram.rt'
 POLICY = 'dtf_postgres::connect::ConnectPolicy'
 EVENT = 'p.event_store(url, "Events", codec, token)'
 READ = 'p.read_store(url, "MV", "Rows", "Data", Shape, token)'
+COLUMNS = 'p.column_store(url, "MV", "Rows", Shape, token)'
+DIRECT = 'Table::new(client, "MV", "Rows", Shape)'
 IMPORTS = '''use dtf_postgres::connect::ConnectPolicy as Session;
 use dtf_seedworks::{Cancellation, ReadRepository, EventWriter};
 '''
@@ -44,7 +46,7 @@ class Stores(unittest.TestCase):
     def test_compiled_clients(self):
         cases = clients.inventory()
         self.assertEqual(Counter((gate, kind) for (gate,), kind, _ in cases.values()), {
-            ('301', 'допуск'): 8, ('301', 'отказ'): 9, ('302', 'допуск'): 4, ('302', 'отказ'): 7})
+            ('301', 'допуск'): 8, ('301', 'отказ'): 9, ('302', 'допуск'): 6, ('302', 'отказ'): 9})
         groups = [[n for n, (g, _, _) in cases.items() if g == (gate,)] for gate in ('301', '302')]
         source = clients.SRC.read_bytes()
         report = stores.analyze(source, *groups)
@@ -59,6 +61,8 @@ class Stores(unittest.TestCase):
             'store_read_open': POLICY + '::read_store', 'store_read_get': POLICY + '::read_store',
             'store_read_direct': 'dtf_postgres::read::ReadStore::new',
             'store_read_retained': 'dtf_postgres::read::RetainedStore::new',
+            'store_read_columns_open': POLICY + '::column_store',
+            'store_read_columns_direct': 'dtf_postgres::columns::ColumnStore::new',
         })
         self.assertEqual(set(report['bindings']), {n for n, (_, kind, _) in cases.items() if kind == 'допуск'})
         self.assertEqual([(h['function'], h['id']) for h in report['diagnostics']],
@@ -126,6 +130,74 @@ class Stores(unittest.TestCase):
                                 (f'mv.{method}({arg}, extra, token)', imports), (f'let _ = {call}; other', imports)):
                 with self.subTest(expr=expr, scope=scope):
                     self.assertEqual(issues(module(read=opening + expr, imports=scope)), [('QG302', 'query')])
+
+    def test_column_operations_use_one_library_store(self):
+        imports = (IMPORTS + 'use dtf_postgres::columns::ColumnStore as Table;\n'
+                   'use dtf_seedworks::{ReadModelStore, QueryableReadRepository};\n')
+        constructors = [(COLUMNS, POLICY + '::column_store'),
+                        (COLUMNS.replace('p.column_store(', 'Session::column_store(p, '), POLICY + '::column_store'),
+                        (DIRECT, 'dtf_postgres::columns::ColumnStore::new')]
+        for opening, expected in constructors:
+            bodies = [opening, 'let view = ' + opening + '?; Ok(view)']
+            prefix = f'let mut mv = {opening}?; '
+            for port, method, args in [('ReadRepository', 'get', 'id, token'), ('ReadRepository', 'page', 'page, token'),
+                                       ('ReadRepository', 'count', 'token'), ('QueryableReadRepository', 'select', 'q, token'),
+                                       ('QueryableReadRepository', 'count_matching', 'f, token'),
+                                       ('ReadModelStore', 'upsert', 'row, token'),
+                                       ('ReadModelStore', 'upsert_if_newer', 'row, token'), ('ReadModelStore', 'delete', 'id, token')]:
+                bodies.extend([prefix + f'mv.{method}({args})', prefix + f'{port}::{method}(&mut mv, {args})'])
+                for bad in [prefix + f'other.{method}({args})', prefix + f'{port}::{method}(&mut other, {args})',
+                            prefix + f'mv.{method}({args}, extra)']:
+                    with self.subTest(bad=bad):
+                        self.assertEqual(issues(module(read=bad, imports=imports)), [('QG302', 'query')])
+            for body in bodies:
+                with self.subTest(body=body):
+                    result = stores.analyze(module(read=body, imports=imports), ['write'], ['query'])
+                    self.assertEqual(result['diagnostics'], [])
+                    self.assertEqual(result['bindings']['query'], expected)
+
+    def test_column_factories_reject_substitutions(self):
+        imports = IMPORTS + 'use dtf_postgres::columns::ColumnStore as Table;\nuse dtf_seedworks::ReadModelStore;\n'
+        for body in [COLUMNS.replace('p.', 'other.'), COLUMNS.replace('url', '"url"'),
+                     COLUMNS.replace('token', 'replacement'), COLUMNS.replace('Shape, ', ''),
+                     COLUMNS.replace('Shape', '"Field", Shape'), COLUMNS.replace('p.', 'other::'),
+                     COLUMNS.replace('p.column_store(', 'Session::column_store(other, '),
+                     COLUMNS.replace('column_store', 'read_store'), DIRECT.replace('"Rows", ', ''),
+                     DIRECT.replace('Shape', '"Field", Shape'), DIRECT.replace('Table', 'dtf_postgres::columns::ReadStore'),
+                     DIRECT.replace('Table', 'dtf_postgres::read::ColumnStore'),
+                     f'let unused = {DIRECT}?; {COLUMNS}', f'let unused = {COLUMNS}?; {READ}',
+                     f'let unused = {COLUMNS}?; Ok(other)', f'let mv = {COLUMNS}; mv.delete(id, token)',
+                     f'let mut mv = {DIRECT}?; ReadRepository::delete(&mut mv, id, token)',
+                     'let mut mv = dtf_postgres::read::RetainedStore::new(db, s, t, f, codec)?; mv.delete(id, token)']:
+            with self.subTest(body=body):
+                self.assertEqual(issues(module(read=body, imports=imports)), [('QG302', 'query')])
+        for wrong in ('other::columns::ColumnStore', 'dtf_postgres::columns::ReadStore', 'dtf_postgres::read::ColumnStore'):
+            self.assertEqual(issues(module(read=DIRECT, imports=imports.replace('dtf_postgres::columns::ColumnStore', wrong))),
+                             [('QG302', 'query')])
+        for body in (COLUMNS, DIRECT):
+            self.assertEqual(issues(module(event=body, imports=imports)), [('QG301', 'write')])
+
+    def test_generic_column_codec_must_not_shadow_the_library_or_be_replaced(self):
+        source = clients.SRC.read_bytes()
+        names = ['store_read_columns_open', 'store_read_columns_direct']
+        for data in [source, source.replace(b'C: ColumnCodec', b'C: ::dtf_postgres::columns::ColumnCodec'),
+                     source.replace(b'ColumnCodec, ColumnStore', b'ColumnCodec as Layout, ColumnStore')
+                     .replace(b'C: ColumnCodec', b'C: Layout')]:
+            self.assertEqual(stores.analyze(data, ['store_event_open'], names)['diagnostics'], [])
+        for before, after in [(b'C: ColumnCodec', b'C: other::ColumnCodec'), (b'C: ColumnCodec', b'C'),
+                              (b'C: ColumnCodec', b'C: ColumnCodec, T'), (b'codec: C,', b'codec: &C,'),
+                              (b'"Details", codec', b'"Details", substitute(codec)')]:
+            with self.subTest(change=after):
+                hits = stores.analyze(source.replace(before, after), ['store_event_open'], names)['diagnostics']
+                self.assertEqual([(h['id'], h['function']) for h in hits], [('QG302', name) for name in names])
+        for shadow in (b'Columns', b'Policy', b'dtf_postgres'):
+            altered = source.replace(b'C: ColumnCodec', shadow + b': ColumnCodec').replace(b'codec: C,', b'codec: ' + shadow + b',')
+            self.assertEqual(len(stores.analyze(altered, ['store_event_open'], names)['diagnostics']), 2)
+        # Fix only the policy owner and the delete receiver in the two negative clients.
+        fixed = source.replace(b'policy: &Other', b'policy: &Policy').replace(b'delete(&mut other', b'delete(&mut _unused')
+        fixed = fixed.replace(b'let _unused = Columns::new', b'let mut _unused = Columns::new')
+        self.assertEqual(stores.analyze(fixed, ['store_event_open'],
+                         ['store_read_columns_foreign', 'store_read_columns_substitute'])['diagnostics'], [])
 
     def test_wrong_owner_or_method_is_not_a_factory(self):
         for data in (module(imports=IMPORTS.replace('dtf_postgres', 'other')),

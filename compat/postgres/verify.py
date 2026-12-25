@@ -56,7 +56,9 @@ def main(source, bindir, work):
     print(controls, flush=True)
     for command, marker in [(['dotnet', dll, 'seed'], 'EF seed OK: 7 query rows'),
                             (['dotnet', dll, 'fold-seed'], 'EF fold seed OK: Add 10 + 5'),
-                            (['bazel-bin/compat/postgres/exchange'], 'Rattle exchange OK: Full ES rebuild writes 2 then 0; filtered query OK; custom fold 10/15/23'),
+                            (['dotnet', dll, 'columns-seed'], 'EF columns seed OK: 2 rows at 42'),
+                            (['bazel-bin/compat/postgres/exchange'], 'Rattle exchange OK: Full ES rebuild writes 2 then 0; filtered query OK; custom fold 10/15/23; columns 42/93'),
+                            (['dotnet', dll, 'columns-verify'], 'EF columns verify OK: 3 rows, 93 -> 120'),
                             (['dotnet', dll, 'fold-verify'], 'EF fold verify OK: Set 23, added 15'),
                             (['dotnet', dll, 'verify'], 'EF verify OK: Full ES correlation 42/93/miss, duplicate accepted and rolled back; IQueryable OK'),
                             (['dotnet', dll, 'composition'], 'EF composition OK: cancelled at 42, resumed to 93; both rebuilds match incremental')]:
@@ -68,6 +70,7 @@ def main(source, bindir, work):
     print('PostgreSQL rebuild OK: missing projector rejected; EF cancelled at 42, resumed to 93; Rattle writes 2 then 0; both match incremental')
     print('PostgreSQL queries OK: EF and Rattle on 7 rows; ordered IDs 2,4,6,3; second page 6,3; literal text and count')
     print('PostgreSQL custom fold OK: EF Add 10+5 -> Rattle Set 23 -> EF; added 15; 42/50/93; repeat and fork rejected')
+    print('PostgreSQL columns OK: EF 42 -> Rattle 93 -> EF 120; 8 columns, NULL and empty, literal text, stale and equal rejected')
 
 
 if __name__ == '__main__':

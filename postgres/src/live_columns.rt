@@ -1,0 +1,328 @@
+//! Physical typed columns, not a document produced by a single-field codec.
+use crate::live_flow::change;
+use dtf_postgres::{Client, Error};
+use dtf_postgres::columns::{Cell, Column, ColumnCodec, ColumnStore, Kind};
+use dtf_postgres::connect::{ConnectError, ConnectPolicy, OpenError};
+use dtf_postgres::event::{Entry, EventLog, FullEventStore};
+use dtf_postgres::rebuild::{EventProjector, RebuildStats, rebuild_full};
+use dtf_seedworks::{Cancellation, DomainEvent, EventWriter, Model, Page, QueryableReadRepository,
+    ReadModelStore, ReadRepository, Row, RowCursor, RowFilter, RowOrder, RowQuery, StoreError, TextMatch};
+use dtf_serialization::{Scalar, ScalarCodec, Serializer};
+use std::time::Duration;
+
+fn field(name: &'static str, kind: Kind, nullable: bool) -> Column { Column { name, kind, nullable } }
+
+// Test-only codec to exercise malformed buffers and cancellation at the codec boundary.
+struct Layout {
+    fields: Vec<Column>,
+    search: Option<&'static str>,
+    stop: Option<Cancellation>,
+}
+
+impl ColumnCodec for Layout {
+    type Value = Vec<Cell>;
+    fn columns(&self) -> Vec<Column> { self.fields.clone() }
+    fn text_column(&self) -> Option<&'static str> { self.search }
+    fn encode(&self, value: &Vec<Cell>) -> Result<Vec<Cell>, Error> {
+        if let Some(ct) = &self.stop { ct.cancel(); }
+        Ok(value.clone())
+    }
+    fn decode(&self, cells: &[Cell]) -> Result<Vec<Cell>, Error> {
+        if let Some(ct) = &self.stop { ct.cancel(); }
+        if matches!(cells.first(), Some(Cell::Text(s)) if s == "!invalid") { return Err(Error::InvalidData); }
+        Ok(cells.to_vec())
+    }
+}
+
+fn layout() -> Layout {
+    Layout { fields: vec![field("select", Kind::Text, false), field("Optional", Kind::Text, true),
+        field("Amount", Kind::I32, false), field("Total", Kind::I64, false), field("Flag", Kind::Bool, false),
+        field("Owner", Kind::Uuid, true)], search: Some("Optional"), stop: None }
+}
+
+fn open(dsn: &str, table: &str, codec: Layout) -> Result<ColumnStore<Layout>, Error> {
+    ColumnStore::new(Client::connect(dsn)?, "ReadModel", table, codec)
+}
+
+fn record(key: u8, version: i64, note: Option<&str>) -> Row<Vec<Cell>> {
+    let optional = match note { Some(s) => Cell::Text(s.to_string()), None => Cell::Null };
+    Row { id: [key; 16], version, data: vec![Cell::Text("Тест%_ ' ; $2 --\n🦀".to_string()), optional,
+        Cell::I32(i32::MIN), Cell::I64(i64::MAX), Cell::Bool(true), Cell::Uuid([key; 16])] }
+}
+
+pub fn columns_preserve_values_nulls_and_version_guards(dsn: &str) {
+    let ct = Cancellation::new();
+    let policy = ConnectPolicy::new(2, Duration::from_millis(1)).unwrap();
+    let table = "TypedRows";
+    let mut store = policy.column_store(dsn, "ReadModel", table, layout(), &ct).unwrap();
+    store.migrate().unwrap();
+    let mut other = open(dsn, table, layout()).unwrap();
+    other.migrate().unwrap();
+    let first = record(1, 42, Some(""));
+    let id = first.id;
+    assert_eq!(other.get(id, &ct), Ok(None));
+    assert_eq!(store.upsert_if_newer(first.clone(), &ct), Ok(true));
+    assert_eq!(other.get(id, &ct), Ok(Some(first.clone())));
+    let next = Row { id, version: 93, data: vec![Cell::Text(String::new()), Cell::Null,
+        Cell::I32(i32::MAX), Cell::I64(i64::MIN), Cell::Bool(false), Cell::Null] };
+    assert_eq!(store.upsert_if_newer(next.clone(), &ct), Ok(true));
+    assert_eq!(other.upsert_if_newer(record(1, 93, Some("repeat")), &ct), Ok(false));
+    assert_eq!(other.upsert_if_newer(first.clone(), &ct), Ok(false));
+    assert_eq!(store.get(id, &ct), Ok(Some(next)));
+    assert_eq!(store.count(&ct), Ok(1));
+    other.upsert(first.clone(), &ct).unwrap();
+    assert_eq!(store.get(id, &ct), Ok(Some(first)));
+    store.delete(id, &ct).unwrap();
+    other.delete(id, &ct).unwrap();
+    assert_eq!(other.count(&ct), Ok(0));
+    ct.cancel();
+    assert!(matches!(policy.column_store(dsn, "ReadModel", table, layout(), &ct),
+        Err(OpenError::Connection(ConnectError::Cancelled { attempts: 0 }))));
+}
+
+pub fn columns_reject_untrusted_layout_and_bad_width(dsn: &str) {
+    let mut busy = Client::connect(dsn).unwrap();
+    busy.query("BEGIN", &[]).unwrap();
+    assert_eq!(ColumnStore::new(busy, "ReadModel", "Bad", layout()).err(), Some(Error::Transaction));
+    for (schema, table) in [("a.b", "Tab"), ("Valid", "1Table"), ("Valid", "bad\"; --")] {
+        assert_eq!(ColumnStore::new(Client::connect(dsn).unwrap(), schema, table, layout()).err(), Some(Error::InvalidIdentifier));
+    }
+    for name in ["Id", "Version", "ctid", "xmin", "select", "Name\"; --", "Bad.Name", ""] {
+        let mut bad = layout();
+        bad.fields.push(field(name, Kind::Bool, false));
+        assert_eq!(open(dsn, "Bad", bad).err(), Some(Error::InvalidIdentifier));
+    }
+    for name in ["Missing", "Amount", "Id", "Optional\"; --"] {
+        let mut bad = layout();
+        bad.search = Some(name);
+        assert_eq!(open(dsn, "Bad", bad).err(), Some(Error::InvalidData));
+    }
+    for size in [0, 127] {
+        let bad = Layout { fields: vec![field("X", Kind::Bool, false); size], search: None, stop: None };
+        let expected = if size == 0 { Error::InvalidData } else { Error::TooManyParameters };
+        assert_eq!(open(dsn, "Bad", bad).err(), Some(expected));
+    }
+}
+
+pub fn columns_migration_rejects_schema_drift_without_altering_rows(dsn: &str) {
+    let mut db = Client::connect(dsn).unwrap();
+    db.query(r#"CREATE SCHEMA "LayoutChecks""#, &[]).unwrap();
+    for (name, key, payload) in [
+        ("WrongType", "PRIMARY KEY", "text NOT NULL"), ("Nullable", "PRIMARY KEY", "integer"),
+        ("Extra", "PRIMARY KEY", "integer NOT NULL, extra integer"), ("NoKey", "NOT NULL", "integer NOT NULL"),
+        ("Deferred", "PRIMARY KEY DEFERRABLE", "integer NOT NULL"),
+        ("Generated", "PRIMARY KEY", "integer NOT NULL GENERATED ALWAYS AS (7) STORED"),
+    ] {
+        let table = format!(r#""LayoutChecks"."{}""#, name);
+        let create = format!(r#"CREATE TABLE {} ("Amount" {}, "Version" bigint NOT NULL, "Id" uuid {})"#, table, payload, key);
+        db.query(&create, &[]).unwrap();
+        let input = if name == "Generated" { "DEFAULT" } else { "'7'" };
+        db.query(&format!("INSERT INTO {} VALUES ({},42,gen_random_uuid())", table, input), &[]).unwrap();
+        let spec = Layout { fields: vec![field("Amount", Kind::I32, false)], search: None, stop: None };
+        let mut store = ColumnStore::new(Client::connect(dsn).unwrap(), "LayoutChecks", name, spec).unwrap();
+        assert_eq!(store.migrate(), Err(Error::Migration));
+        let kept = db.query(&format!(r#"SELECT "Amount" FROM {} WHERE "Version"=42"#, table), &[]).unwrap();
+        assert_eq!(kept.required(0, 0).unwrap(), "7");
+    }
+}
+
+pub fn columns_reject_bad_cells_and_cancel_before_submission(dsn: &str) {
+    let ct = Cancellation::new();
+    let table = "CheckedCells";
+    let mut store = open(dsn, table, layout()).unwrap();
+    store.migrate().unwrap();
+    let original = record(1, 42, None);
+    store.upsert(original.clone(), &ct).unwrap();
+    for (index, bad) in [(0, Cell::Null), (1, Cell::Bool(false)), (2, Cell::I64(1)),
+                        (3, Cell::I32(1)), (4, Cell::Text("t".to_string())), (5, Cell::Text(String::new()))] {
+        let mut row = record(1, 93, Some("new"));
+        row.data[index] = bad;
+        assert_eq!(store.upsert_if_newer(row, &ct), Err(StoreError::Backend(Error::InvalidData)));
+    }
+    for width in [5, 7] {
+        let mut row = record(1, 93, None);
+        row.data.resize(width, Cell::Null);
+        assert_eq!(store.upsert(row, &ct), Err(StoreError::Backend(Error::InvalidData)));
+    }
+    assert_eq!(store.upsert(record(1, 93, Some("a\0b")), &ct), Err(StoreError::Backend(Error::Nul)));
+    let mut db = Client::connect(dsn).unwrap();
+    db.query(r#"ALTER TABLE "ReadModel"."CheckedCells" ADD CHECK ("Amount" < 0)"#, &[]).unwrap();
+    let mut row = record(1, 93, Some("changed"));
+    row.data[2] = Cell::I32(17);
+    assert_eq!(store.upsert_if_newer(row, &ct), Err(StoreError::Backend(Error::Server(*b"23514"))));
+    let stop = Cancellation::new();
+    let mut spec = layout();
+    spec.stop = Some(stop.clone());
+    let mut slow = open(dsn, table, spec).unwrap();
+    assert_eq!(slow.upsert_if_newer(record(1, 93, None), &stop), Err(StoreError::Cancelled));
+    assert_eq!(store.delete(original.id, &stop), Err(StoreError::Cancelled));
+    assert_eq!(store.count(&stop), Err(StoreError::Cancelled));
+    let read = Cancellation::new();
+    let mut spec = layout();
+    spec.stop = Some(read.clone());
+    assert_eq!(open(dsn, table, spec).unwrap().get(original.id, &read), Err(StoreError::Cancelled));
+    assert_eq!(store.get(original.id, &ct), Ok(Some(original)));
+    assert_eq!(store.upsert_if_newer(record(1, 93, Some("valid")), &ct), Ok(true));
+}
+
+pub fn columns_filter_nullable_text_before_decoding(dsn: &str) {
+    let ct = Cancellation::new();
+    let mut store = open(dsn, "TypedQuery", layout()).unwrap();
+    store.migrate().unwrap();
+    let first = record(1, 50, Some("x%_"));
+    let second = record(2, 50, Some("%_"));
+    let empty = record(3, 42, Some(""));
+    let mut bad = record(4, 93, None);
+    bad.data[0] = Cell::Text("!invalid".to_string());
+    for row in [&second, &bad, &first, &empty] { store.upsert(row.clone(), &ct).unwrap(); }
+    assert_eq!(store.count(&ct), Ok(4));
+    assert_eq!(store.get(bad.id, &ct), Err(StoreError::Backend(Error::InvalidData)));
+    assert_eq!(store.page(Page::new(1, 1).unwrap(), &ct), Ok(vec![first.clone()]));
+    let mut query = RowQuery { filter: RowFilter::default(), order: RowOrder::VersionDesc,
+        after: None, page: Page::new(1, 1).unwrap() };
+    query.filter.text = Some(TextMatch::Contains("%_".to_string()));
+    assert_eq!(store.count_matching(&query.filter, &ct), Ok(2));
+    assert_eq!(store.select(&query, &ct), Ok(vec![first.clone()]));
+    query.after = Some(RowCursor { id: first.id, version: first.version });
+    assert_eq!(store.select(&query, &ct), Ok(vec![second]));
+    query.filter.text = Some(TextMatch::Exact(String::new()));
+    assert_eq!(store.select(&query, &ct), Ok(vec![empty]));
+    query.filter.text = Some(TextMatch::Contains(String::new()));
+    assert_eq!(store.count_matching(&query.filter, &ct), Ok(3));
+    let mut spec = layout();
+    spec.search = None;
+    let mut other = open(dsn, "TypedQuery", spec).unwrap();
+    assert_eq!(other.count_matching(&query.filter, &ct), Err(StoreError::Backend(Error::InvalidData)));
+    assert_eq!(other.select(&query, &ct), Err(StoreError::Backend(Error::InvalidData)));
+}
+
+fn compete(dsn: String, row: Row<Vec<Cell>>) -> bool {
+    let mut view = open(&dsn, "ColumnRace", layout()).unwrap();
+    view.upsert_if_newer(row, &Cancellation::new()).unwrap()
+}
+
+pub fn columns_concurrent_writers_commit_only_one_equal_version(dsn: &str) {
+    let ct = Cancellation::new();
+    let mut view = open(dsn, "ColumnRace", layout()).unwrap();
+    view.migrate().unwrap();
+    view.upsert(record(1, 42, None), &ct).unwrap();
+    let a = record(1, 93, Some("winner A"));
+    let b = Row { id: a.id, version: 93, data: vec![Cell::Text("B".to_string()), Cell::Null,
+        Cell::I32(2), Cell::I64(-1), Cell::Bool(false), Cell::Null] };
+    // Both independent INSERTs must actually be waiting on the same table.
+    let mut gate = Client::connect(dsn).unwrap();
+    gate.query("BEGIN", &[]).unwrap();
+    gate.query(r#"LOCK TABLE "ReadModel"."ColumnRace" IN ACCESS EXCLUSIVE MODE"#, &[]).unwrap();
+    let x = a.clone();
+    let y = b.clone();
+    let s = dsn.to_string();
+    let t = dsn.to_string();
+    let left = std::thread::spawn(move || compete(s, x));
+    let right = std::thread::spawn(move || compete(t, y));
+    let mut waiting = false;
+    for _ in 0..300 {
+        let locks = gate.query(r#"SELECT count(DISTINCT pid) FROM pg_locks
+            WHERE relation = '"ReadModel"."ColumnRace"'::regclass AND mode = 'RowExclusiveLock' AND NOT granted"#, &[]).unwrap();
+        if locks.required(0, 0).unwrap() == "2" { waiting = true; break; }
+        gate.query("SELECT pg_sleep(0.01)", &[]).unwrap();
+    }
+    gate.query("COMMIT", &[]).unwrap();
+    let replies = (left.join().unwrap(), right.join().unwrap());
+    assert!(waiting);
+    let winner = match replies {
+        (true, false) => a, (false, true) => b, _ => panic!("expected one winning version"),
+    };
+    assert_eq!(view.get(winner.id, &ct), Ok(Some(winner)));
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Totals { name: String, count: i32 }
+
+struct TotalsCodec;
+
+impl ColumnCodec for TotalsCodec {
+    type Value = Totals;
+    fn columns(&self) -> Vec<Column> {
+        vec![Column { name: "Name", kind: Kind::Text, nullable: false },
+             Column { name: "Count", kind: Kind::I32, nullable: false }]
+    }
+    fn text_column(&self) -> Option<&'static str> { Some("Name") }
+    fn encode(&self, value: &Totals) -> Result<Vec<Cell>, Error> {
+        Ok(vec![Cell::Text(value.name.clone()), Cell::I32(value.count)])
+    }
+    fn decode(&self, cells: &[Cell]) -> Result<Totals, Error> {
+        match cells {
+            [Cell::Text(name), Cell::I32(count)] => Ok(Totals { name: name.clone(), count: *count }),
+            _ => Err(Error::InvalidData),
+        }
+    }
+}
+
+fn totals(dsn: &str, table: &str) -> Result<ColumnStore<TotalsCodec>, Error> {
+    ColumnStore::new(Client::connect(dsn)?, "ReadModel", table, TotalsCodec)
+}
+
+fn merge_totals(previous: Option<Totals>, event: &DomainEvent<Scalar>) -> Result<Totals, Error> {
+    let name = match event.changes().get("name") {
+        Some(Some(Scalar::Text(s))) => s.clone(),
+        None => previous.as_ref().ok_or(Error::InvalidData)?.name.clone(),
+        _ => return Err(Error::InvalidData),
+    };
+    let count = match event.changes().get("count") {
+        Some(Some(Scalar::Int(n))) => *n,
+        None => previous.ok_or(Error::InvalidData)?.count,
+        _ => return Err(Error::InvalidData),
+    };
+    Ok(Totals { name, count })
+}
+
+fn apply_totals(target: &mut ColumnStore<TotalsCodec>, event: &DomainEvent<Scalar>, ct: &Cancellation)
+    -> Result<bool, StoreError<Error>>
+{
+    ::dtf_seedworks::project_delta(target, event, ct, merge_totals)
+}
+
+struct TotalsProjector(ColumnStore<TotalsCodec>);
+
+impl EventProjector<Scalar> for TotalsProjector {
+    fn project_from_entry(&mut self, entry: &Entry, _before: &Model<Scalar>, after: &Model<Scalar>, ct: &Cancellation)
+        -> Result<bool, StoreError<Error>>
+    {
+        let data = match (after.values().get("name"), after.values().get("count")) {
+            (Some(Some(Scalar::Text(name))), Some(Some(Scalar::Int(count)))) => Totals { name: name.clone(), count: *count },
+            _ => return Err(StoreError::Backend(Error::InvalidData)),
+        };
+        self.0.upsert_if_newer(Row { id: entry.id, version: entry.command.version, data }, ct)
+    }
+}
+
+pub fn columns_incremental_matches_full_rebuild_with_empty_delta(dsn: &str) {
+    let ct = Cancellation::new();
+    let log = EventLog::new(Client::connect(dsn).unwrap(), "ColumnEvents").unwrap();
+    let mut source = FullEventStore::new(log, Serializer::create_default(ScalarCodec, ScalarCodec::registry().unwrap()));
+    source.log().migrate().unwrap();
+    let mut online = totals(dsn, "OnlineTotals").unwrap();
+    online.migrate().unwrap();
+    let mut rebuilt = totals(dsn, "RebuiltTotals").unwrap();
+    rebuilt.migrate().unwrap();
+    let id = [41; 16];
+    let first = change(&Model::empty(id), 42, 1, 17);
+    let empty = change(first.candidate(), 50, 2, 17);
+    let last = change(empty.candidate(), 93, 3, 23);
+    assert!(empty.changes().is_empty());
+    assert_eq!(apply_totals(&mut online, last.event().unwrap(), &ct), Err(StoreError::Conflict));
+    for (decision, version, count) in [(&first, 42, 17), (&empty, 50, 17), (&last, 93, 23)] {
+        let event = decision.event().unwrap();
+        source.save(event).unwrap();
+        assert_eq!(apply_totals(&mut online, event, &ct), Ok(true));
+        assert_eq!(apply_totals(&mut online, event, &ct), Ok(false));
+        let data = Totals { name: "Тест".to_string(), count };
+        assert_eq!(online.get(id, &ct), Ok(Some(Row { id, version, data })));
+    }
+    assert_eq!(apply_totals(&mut online, first.event().unwrap(), &ct), Ok(false));
+    for updated in [3, 0] {
+        let result = rebuild_full(&mut source, &ct, || totals(dsn, "RebuiltTotals").map(TotalsProjector));
+        assert_eq!(result, Ok(RebuildStats { processed: 3, updated }));
+        assert_eq!(rebuilt.get(id, &ct).unwrap(), online.get(id, &ct).unwrap());
+    }
+}

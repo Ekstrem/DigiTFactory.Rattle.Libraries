@@ -1,0 +1,241 @@
+//! A typed, versioned projection per UUID. No serialized payload or client SQL fragments.
+//! The layout is trusted application metadata, captured once when opening the store.
+use crate::{Client, Error, Rows, identifier};
+use crate::read::{filtered_count, payload_name, select_rows};
+use dtf_seedworks::{Cancellation, Guid, Page, QueryableReadRepository, ReadModelStore, ReadRepository,
+    Row, RowFilter, RowOrder, RowQuery, StoreError};
+use dtf_serialization::guid;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind { Text, I32, I64, Bool, Uuid }
+
+impl Kind {
+    fn sql(self) -> &'static str {
+        match self {
+            Self::Text => "text", Self::I32 => "integer", Self::I64 => "bigint",
+            Self::Bool => "boolean", Self::Uuid => "uuid",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Column {
+    pub name: &'static str,
+    pub kind: Kind,
+    pub nullable: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Cell { Null, Text(String), I32(i32), I64(i64), Bool(bool), Uuid(Guid) }
+
+impl Column {
+    fn parameter(&self, cell: Cell) -> Result<Option<String>, Error> {
+        let value = match (self.kind, cell) {
+            (_, Cell::Null) if self.nullable => return Ok(None),
+            (Kind::Text, Cell::Text(text)) => text,
+            (Kind::I32, Cell::I32(n)) => n.to_string(),
+            (Kind::I64, Cell::I64(n)) => n.to_string(),
+            (Kind::Bool, Cell::Bool(value)) => if value { "true".to_string() } else { "false".to_string() },
+            (Kind::Uuid, Cell::Uuid(id)) => guid::format(id),
+            _ => return Err(Error::InvalidData),
+        };
+        Ok(Some(value))
+    }
+
+    fn parse(&self, raw: Option<String>) -> Result<Cell, Error> {
+        let text = match raw {
+            Some(value) => value,
+            None if self.nullable => return Ok(Cell::Null),
+            None => return Err(Error::InvalidData),
+        };
+        Ok(match self.kind {
+            Kind::Text => Cell::Text(text),
+            Kind::I32 => Cell::I32(text.parse::<i32>().map_err(|_| Error::InvalidData)?),
+            Kind::I64 => Cell::I64(text.parse::<i64>().map_err(|_| Error::InvalidData)?),
+            Kind::Bool => Cell::Bool(match text.as_str() {
+                "t" => true, "f" => false, _ => return Err(Error::InvalidData),
+            }),
+            Kind::Uuid => Cell::Uuid(guid::parse(&text).ok_or(Error::InvalidData)?),
+        })
+    }
+}
+
+/// Codec order, not physical column order. Neither Id nor Version belongs in the codec.
+pub trait ColumnCodec {
+    type Value;
+    fn columns(&self) -> Vec<Column>;
+    /// Optional target for RowFilter.text. No target means a text predicate is an error.
+    fn text_column(&self) -> Option<&'static str> { None }
+    fn encode(&self, value: &Self::Value) -> Result<Vec<Cell>, Error>;
+    fn decode(&self, cells: &[Cell]) -> Result<Self::Value, Error>;
+}
+
+pub struct ColumnStore<C: ColumnCodec> {
+    db: Client,
+    codec: C,
+    columns: Vec<Column>,
+    schema: String,
+    table: String,
+    search: Option<String>,
+    names: String,
+    ddl: String,
+    upsert: String,
+}
+
+impl<C: ColumnCodec> ColumnStore<C> {
+    /// 1..=126 payload fields: the first two libpq parameters are reserved for the key and version.
+    pub fn new(db: Client, schema: &str, table: &str, codec: C) -> Result<Self, Error> {
+        db.ensure_idle()?;
+        let schema = identifier(schema)?;
+        let table = format!("{}.{}", schema, identifier(table)?);
+        let columns = codec.columns();
+        if columns.is_empty() { return Err(Error::InvalidData); }
+        if columns.len() > 126 { return Err(Error::TooManyParameters); }
+        let mut names = r#""Id", "Version""#.to_string();
+        let mut ddl = format!(r#"CREATE TABLE IF NOT EXISTS {} ("Id" uuid PRIMARY KEY, "Version" bigint NOT NULL"#, table);
+        let mut params = "$1::uuid, $2::bigint".to_string();
+        let mut updates = r#""Version" = EXCLUDED."Version""#.to_string();
+        for (i, col) in columns.iter().enumerate() {
+            let name = payload_name(col.name)?;
+            if columns[..i].iter().any(|other| other.name == col.name) { return Err(Error::InvalidIdentifier); }
+            let required = if col.nullable { "" } else { " NOT NULL" };
+            names.push_str(&format!(", {}", name));
+            ddl.push_str(&format!(", {} {}{}", name, col.kind.sql(), required));
+            params.push_str(&format!(", ${}::{}", i + 3, col.kind.sql()));
+            updates.push_str(&format!(", {} = EXCLUDED.{}", name, name));
+        }
+        ddl.push(')');
+        let search = match codec.text_column() {
+            None => None,
+            Some(name) if columns.iter().any(|col| col.name == name && col.kind == Kind::Text) => Some(identifier(name)?),
+            Some(_) => return Err(Error::InvalidData),
+        };
+        let upsert = format!(r#"INSERT INTO {} AS stored ({}) VALUES ({}) ON CONFLICT ("Id") DO UPDATE SET {}"#,
+            table, names, params, updates);
+        Ok(Self { db, codec, columns, schema, table, search, names, ddl, upsert })
+    }
+
+    /// Create missing objects and check the actual schema, including tables created by EF.
+    /// Never change an existing column, key or constraint to make a mismatch disappear.
+    pub fn migrate(&mut self) -> Result<(), Error> {
+        let schema = format!("CREATE SCHEMA IF NOT EXISTS {}", self.schema);
+        let ddl = &self.ddl;
+        let table = &self.table;
+        let columns = &self.columns;
+        self.db.transaction(|db| {
+            db.query(&schema, &[])?;
+            db.query(ddl, &[])?;
+            check_layout(db, table, columns)
+        })
+    }
+
+    fn unpack(&self, rows: &Rows, index: usize) -> Result<Row<C::Value>, Error> {
+        let id = guid::parse(&rows.required(index, 0)?).ok_or(Error::InvalidData)?;
+        let version = rows.required(index, 1)?.parse::<i64>().map_err(|_| Error::InvalidData)?;
+        let mut cells = Vec::new();
+        for (i, col) in self.columns.iter().enumerate() {
+            cells.push(col.parse(rows.get(index, i + 2)?)?);
+        }
+        Ok(Row { id, version, data: self.codec.decode(&cells)? })
+    }
+
+    fn write(&mut self, row: Row<C::Value>, only_newer: bool, ct: &Cancellation) -> Result<bool, StoreError<Error>> {
+        ct.check()?;
+        let cells = self.codec.encode(&row.data).map_err(StoreError::Backend)?;
+        if cells.len() != self.columns.len() { return Err(StoreError::Backend(Error::InvalidData)); }
+        let mut values = vec![Some(guid::format(row.id)), Some(row.version.to_string())];
+        for (col, cell) in self.columns.iter().zip(cells) {
+            values.push(col.parameter(cell).map_err(StoreError::Backend)?);
+        }
+        let params: Vec<Option<&str>> = values.iter().map(|value| value.as_deref()).collect();
+        let guard = if only_newer { r#" WHERE stored."Version" < EXCLUDED."Version""# } else { "" };
+        let sql = format!(r#"{}{} RETURNING "Id""#, self.upsert, guard);
+        ct.check()?;
+        let rows = self.db.query(&sql, &params).map_err(StoreError::Backend)?;
+        match rows.len() {
+            1 => Ok(true),
+            0 if only_newer => Ok(false),
+            _ => Err(StoreError::Backend(Error::InvalidData)),
+        }
+    }
+}
+
+fn check_layout(db: &mut Client, table: &str, columns: &[Column]) -> Result<(), Error> {
+    let rows = db.query(r#"SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), a.attnotnull,
+            a.attgenerated = '' AND a.attidentity = '', EXISTS (
+                SELECT 1 FROM pg_catalog.pg_index i WHERE i.indrelid = a.attrelid AND i.indisprimary
+                AND i.indisvalid AND i.indimmediate AND i.indnkeyatts = 1 AND i.indkey[0] = a.attnum)
+        FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+        WHERE a.attrelid = $1::regclass AND c.relkind = 'r' AND a.attnum > 0 AND NOT a.attisdropped"#, &[Some(table)])?;
+    if rows.len() != columns.len() + 2 { return Err(Error::Migration); }
+    for i in 0..rows.len() {
+        let name = rows.required(i, 0)?;
+        let (kind, nullable) = match name.as_str() {
+            "Id" => (Kind::Uuid, false),
+            "Version" => (Kind::I64, false),
+            other => {
+                let col = columns.iter().find(|c| c.name == other).ok_or(Error::Migration)?;
+                (col.kind, col.nullable)
+            }
+        };
+        if rows.required(i, 1)? != kind.sql() || (rows.required(i, 2)? == "t") == nullable
+            || rows.required(i, 3)? != "t" || (rows.required(i, 4)? == "t") != (name == "Id") {
+            return Err(Error::Migration);
+        }
+    }
+    Ok(())
+}
+
+impl<C: ColumnCodec> ReadRepository<C::Value, Error> for ColumnStore<C> {
+    fn get(&mut self, id: Guid, ct: &Cancellation) -> Result<Option<Row<C::Value>>, StoreError<Error>> {
+        let filter = RowFilter { id: Some(id), ..RowFilter::default() };
+        let query = RowQuery { filter, order: RowOrder::Id, after: None, page: Page::new(1, 2).unwrap() };
+        let mut matches = self.select(&query, ct)?;
+        if matches.len() > 1 { return Err(StoreError::Backend(Error::InvalidData)); }
+        Ok(matches.pop())
+    }
+
+    fn page(&mut self, page: Page, ct: &Cancellation) -> Result<Vec<Row<C::Value>>, StoreError<Error>> {
+        self.select(&RowQuery { filter: RowFilter::default(), order: RowOrder::Id, after: None, page }, ct)
+    }
+
+    fn count(&mut self, ct: &Cancellation) -> Result<u64, StoreError<Error>> {
+        self.count_matching(&RowFilter::default(), ct)
+    }
+}
+
+impl<C: ColumnCodec> QueryableReadRepository<C::Value, Error> for ColumnStore<C> {
+    fn select(&mut self, query: &RowQuery, ct: &Cancellation) -> Result<Vec<Row<C::Value>>, StoreError<Error>> {
+        let rows = select_rows(&mut self.db, &self.table, &self.names, self.search.as_deref(), false, query, ct)?;
+        let mut result = Vec::new();
+        for i in 0..rows.len() {
+            ct.check()?;
+            result.push(self.unpack(&rows, i).map_err(StoreError::Backend)?);
+        }
+        ct.check()?;
+        Ok(result)
+    }
+
+    fn count_matching(&mut self, filter: &RowFilter, ct: &Cancellation) -> Result<u64, StoreError<Error>> {
+        filtered_count(&mut self.db, &self.table, self.search.as_deref(), false, filter, ct)
+    }
+}
+
+impl<C: ColumnCodec> ReadModelStore<C::Value, Error> for ColumnStore<C> {
+    fn upsert(&mut self, row: Row<C::Value>, ct: &Cancellation) -> Result<(), StoreError<Error>> {
+        self.write(row, false, ct)?;
+        Ok(())
+    }
+
+    fn upsert_if_newer(&mut self, row: Row<C::Value>, ct: &Cancellation) -> Result<bool, StoreError<Error>> {
+        self.write(row, true, ct)
+    }
+
+    fn delete(&mut self, id: Guid, ct: &Cancellation) -> Result<(), StoreError<Error>> {
+        ct.check()?;
+        let sql = format!(r#"DELETE FROM {} WHERE "Id" = $1::uuid"#, self.table);
+        let id = guid::format(id);
+        self.db.query(&sql, &[Some(&id)]).map_err(StoreError::Backend)?;
+        Ok(())
+    }
+}

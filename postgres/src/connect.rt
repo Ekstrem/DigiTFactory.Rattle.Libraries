@@ -1,6 +1,7 @@
 //! Bounded opening of a fresh libpq session on a trusted Unix socket. Never takes
 //! an operation or an existing Client. No SQL or uncertain outcome is replayable.
 use crate::{Client, Error, dtf_pg_open_socket};
+use crate::columns::{ColumnCodec, ColumnStore};
 use crate::event::{EventLog, FullEventStore};
 use crate::read::{ReadCodec, ReadStore};
 use dtf_crosscutting::resilience::{Failure, Fault, Pipeline, Retry};
@@ -55,7 +56,7 @@ impl ConnectPolicy {
     }
 
     /// Full Event Sourcing with the default migration provider. Only opening the
-    /// client is retryable. Neither factory performs migrations, reads or writes.
+    /// client is retryable. No factory performs migrations, reads or writes.
     pub fn event_store<C: Codec>(&self, dsn: &str, schema: &str, codec: Serializer<C>, ct: &Cancellation)
         -> Result<FullEventStore<Serializer<C>>, OpenError>
     {
@@ -71,6 +72,14 @@ impl ConnectPolicy {
     {
         let client = self.connect(dsn, ct).map_err(OpenError::Connection)?;
         ReadStore::new(client, schema, table, column, codec).map_err(OpenError::Store)
+    }
+
+    /// Typed projection with its own session. The codec supplies the column layout.
+    pub fn column_store<C: ColumnCodec>(&self, dsn: &str, schema: &str, table: &str, codec: C,
+        ct: &Cancellation) -> Result<ColumnStore<C>, OpenError>
+    {
+        let client = self.connect(dsn, ct).map_err(OpenError::Connection)?;
+        ColumnStore::new(client, schema, table, codec).map_err(OpenError::Store)
     }
 
     /// Validate both trusted endpoints first. Only the first attempt uses primary;

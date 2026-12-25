@@ -19,6 +19,7 @@ from .syntax import Source, children, constraints, external_item, field, mutable
 
 
 READ = 'dtf_postgres::read::ReadStore'
+VERSIONED_STORES = {READ, 'dtf_postgres::columns::ColumnStore'}
 PORTS = {'dtf_seedworks::ReadRepository', 'dtf_seedworks::ReadModelStore'}
 GUARD, PORT = 'QG305', 'QG306'
 ERRORS = {GUARD: 'Expected the current version, stale and predecessor checks, then atomic upsert of command.version',
@@ -57,7 +58,7 @@ def _clean(node):
 
 
 def _ports(source, fn, ty):
-    if source.resolve(ty) == READ:
+    if source.resolve(ty) in VERSIONED_STORES:
         return True
     if ty.type != 'type_identifier':
         return False
@@ -197,7 +198,7 @@ def _observer(source, name):
     factory = source.functions.get(path(field(opened, 'function')))
     payload = field(field(factory, 'return_type'), 'type_arguments')
     params = children(field(args[1], 'parameters'))
-    if (not payload or len(children(payload)) != 2 or mod.resolve(children(payload)[0]) != READ
+    if (not payload or len(children(payload)) != 2 or mod.resolve(children(payload)[0]) not in VERSIONED_STORES
             or not _clean(args[0]) or len(params) != 1 or params[0].type != 'identifier'
             or field(args[1], 'body').type != 'block'):
         return bad

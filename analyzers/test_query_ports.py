@@ -170,6 +170,24 @@ class QueryRead(unittest.TestCase):
                 d, = query(args='v: &mut dyn View<i32,E>, ct: &Token, other: &' + typ)
                 self.assertEqual([x.rpartition('::')[2] for x in d['reasons']], [name])
 
+    def test_concrete_postgres_views_are_not_query_ports(self):
+        for real in ('dtf_postgres::columns::ColumnStore', 'dtf_postgres::read::ReadStore', 'dtf_postgres::read::RetainedStore'):
+            imports = PREAMBLE + f'use {real} as Table; type Wrapped = Option<Box<Table<C>>>;\n'
+            for typ in (real + '<C>', 'Box<Table<C>>', 'Wrapped'):
+                with self.subTest(real=real, typ=typ):
+                    # A second, valid reader does not legitimize a writable dependency.
+                    hit, = query(args='v: &mut dyn View<i32,E>, ct: &Token, extra: &' + typ, prefix=imports)
+                    self.assertEqual((hit['id'], hit['reasons']), ('QG204', [real]))
+                    hit, = command(typ, imports)
+                    self.assertEqual((hit['id'], hit['reasons']), ('QG212', [real]))
+            hit, = query(args='v: &mut Table<C>, ct: &Token', prefix=imports)
+            self.assertIn('read-port', hit['reasons'])
+            self.assertIn(real, hit['reasons'])
+        for wrong in ('dtf_postgres::columns::ReadStore', 'dtf_postgres::read::ColumnStore',
+                      'other::columns::ColumnStore', 'crate::dtf_postgres::columns::ColumnStore'):
+            self.assertEqual(command(wrong + '<C>'), [])
+            self.assertEqual(query(args=f'v: &mut dyn View<i32,E>, ct: &Token, other: &{wrong}<C>'), [])
+
     def test_fakes_do_not_become_real_ports_by_spelling_or_import(self):
         args = 'v: &mut dyn ReadRepository<i32,E>, ct: &dtf_seedworks::Cancellation'
         for prefix in ('trait ReadRepository {}', 'use dtf_seedworks::*; trait ReadRepository {}',

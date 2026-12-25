@@ -35,6 +35,20 @@ class Writeback(unittest.TestCase):
                     .replace('view.upsert', 'target.upsert'), PROGRAM.replace('version >=', 'version /*comment*/ >=')):
             self.assertEqual(writeback.analyze(src.encode(), handlers=['CountsEventHandler']), [])
 
+    def test_columns_use_the_same_two_writeback_ports(self):
+        # Syntax substitutions, not extra compiled examples. Preserve the two
+        # actual control flows and vary only the declared store of the projection.
+        for store, expected in [('dtf_postgres::columns::ColumnStore', []),
+                                ('dtf_postgres::columns::ReadStore', ['QG305', 'QG306']),
+                                ('dtf_postgres::read::ColumnStore', ['QG305', 'QG306']),
+                                ('other::columns::ColumnStore', ['QG305', 'QG306'])]:
+            with self.subTest(store=store):
+                imported = f'use {store} as Rows;\n'
+                direct = imported + FLOW.replace('target: &mut ReadStore<Snapshot>', 'target: &mut Rows<Snapshot>')
+                scoped = imported + PROGRAM.replace('Result<ReadStore<Number>', 'Result<Rows<Number>')
+                self.assertEqual([h['id'] for h in writeback.analyze(direct.encode(), ['persist_delta'])], expected)
+                self.assertEqual([h['id'] for h in writeback.analyze(scoped.encode(), handlers=['CountsEventHandler'])], expected)
+
     def test_scoped_mutations(self):
         for before, after, required in [
                 ('version >=', 'version >', '305'), ('version >=', 'version ==', '305'),

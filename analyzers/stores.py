@@ -22,6 +22,8 @@ from .syntax import Source, binding, children, field, mutable, path, position, t
 POLICY = 'dtf_postgres::connect::ConnectPolicy'
 PUBLISH = 'dtf_eventbus::publish_projected'
 FULL = 'dtf_postgres::event::FullEventStore::new'
+COLUMN = 'dtf_postgres::columns::ColumnStore::new'
+POLICY_METHODS = {'event_store': ('event', 4), 'read_store': ('read', 6), 'column_store': ('read', 5)}
 CONSTRUCTORS = {
     FULL: ('event', 2),
     'dtf_postgres::event::FullEventStore::with_rehydrator': ('event', 3),
@@ -30,13 +32,15 @@ CONSTRUCTORS = {
     'dtf_postgres::once::OnceStore::new': ('event', 2),
     'dtf_postgres::read::ReadStore::new': ('read', 5),
     'dtf_postgres::read::RetainedStore::new': ('read', 5),
+    COLUMN: ('read', 4),
 }
 # (trait, explicit arguments after &mut self)
 OPERATIONS = {
     'event': {'save': ('EventWriter', 1)},
     'read': {'get': ('ReadRepository', 2), 'page': ('ReadRepository', 2), 'count': ('ReadRepository', 1),
              'select': ('QueryableReadRepository', 2), 'count_matching': ('QueryableReadRepository', 2),
-             'upsert': ('ReadModelStore', 2), 'upsert_if_newer': ('ReadModelStore', 2)},
+             'upsert': ('ReadModelStore', 2), 'upsert_if_newer': ('ReadModelStore', 2),
+             'delete': ('ReadModelStore', 2)},
 }
 BRANCHES = {'if_expression', 'match_expression', 'loop_expression', 'while_expression', 'for_expression',
             'async_block', 'unsafe_block', 'try_block', 'assignment_expression', 'compound_assignment_expr',
@@ -131,12 +135,12 @@ def _factory(module, expr, role, occurrences):
     # EventLog and codec argument types; no particular connection policy is implied.
     if name in CONSTRUCTORS and CONSTRUCTORS[name] == (role, len(args)):
         return name
-    method = role + '_store'
+    method = name.rpartition('::')[2]
     if name == POLICY + '::' + method and args:
         receiver, *args = args
     elif name != method or not receiver:
         return None
-    if (len(args) == (4 if role == 'event' else 6)
+    if (POLICY_METHODS.get(method) == (role, len(args))
             and _parameter(module, receiver, occurrences, POLICY)
             and _parameter(module, args[0], occurrences, 'str')
             and _parameter(module, args[-1], occurrences, 'dtf_seedworks::Cancellation')):
@@ -144,10 +148,29 @@ def _factory(module, expr, role, occurrences):
     return None
 
 
+def _column_generic(module, fn, factory, expr, uses):
+    """The only supported generic opener takes a single C: ColumnCodec by value."""
+    params = children(field(fn, 'type_parameters'))
+    if (factory not in (COLUMN, POLICY + '::column_store') or len(params) != 1 or params[0].type != 'type_parameter'
+            or any(item.type == 'where_clause' for item in children(fn))):
+        return False
+    name = path(field(params[0], 'name'))
+    bounds = field(params[0], 'bounds')
+    # A generic named after a library alias can redirect an apparent UFCS call.
+    if (name in module.names or name in module.types or name in ('dtf_postgres', 'dtf_seedworks', 'dtf_eventbus', 'Ok')
+            or not bounds or [module.resolve(b) for b in children(bounds)] != ['dtf_postgres::columns::ColumnCodec']):
+        return False
+    args = _call(module, expr)[2]
+    codec = _origin(module, args[-1 if factory == COLUMN else -2], uses, parameter=True)
+    arg = binding(codec) if codec and codec.type == 'identifier' else None
+    ty = field(arg, 'type')
+    return bool(ty and arg.type == 'parameter' and ty.type == 'type_identifier' and path(ty) == name)
+
+
 def _entry(module, fn, role):
     body = field(fn, 'body')
     statements = children(body)
-    if not statements or field(fn, 'type_parameters') or any(n.type == 'function_modifiers' for n in children(fn)):
+    if not statements or any(n.type == 'function_modifiers' for n in children(fn)):
         return None
     params = children(field(fn, 'parameters'))
     if any(n.type != 'let_declaration' or not field(n, 'value') or field(n, 'alternative') for n in statements[:-1]):
@@ -181,17 +204,23 @@ def _entry(module, fn, role):
             uses[path(node)] += 1
         if node.type == 'call_expression':
             name = _call(module, node)[0]
-            if name in CONSTRUCTORS or name.rpartition('::')[2] in ('event_store', 'read_store'):
+            if name in CONSTRUCTORS or name.rpartition('::')[2] in POLICY_METHODS:
                 openings.append(node)
     if len(openings) != 1:
         return None
     expr = _origin(module, tail, uses)
+    operation = _call(module, expr)[0].rpartition('::')[2]
     target = _writer_or_reader(module, expr, role)
     if target:
         expr = _origin(module, target, uses, consumed=True)
     if expr != openings[0]:
         return None
-    return _factory(module, expr, role, uses)
+    factory = _factory(module, expr, role, uses)
+    if factory == 'dtf_postgres::read::RetainedStore::new' and operation in ('upsert', 'delete'):
+        return None  # The retained view deliberately does not implement these operations.
+    if field(fn, 'type_parameters') and not _column_generic(module, fn, factory, expr, uses):
+        return None
+    return factory
 
 
 def analyze(data, events, reads):

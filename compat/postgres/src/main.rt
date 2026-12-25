@@ -1,11 +1,13 @@
 #![dialect(Rust)]
 
 use dtf_postgres::{Client, Error};
+use dtf_postgres::columns::{Cell, Column, ColumnCodec, Kind};
+use dtf_postgres::connect::ConnectPolicy;
 use dtf_postgres::event::{Entry, EventLog, FullEventStore, Rehydrator};
 use dtf_postgres::read::{ReadCodec, ReadStore};
 use dtf_postgres::rebuild::{EventProjector, RebuildStats, rebuild_full};
 use dtf_postgres::strategy::{SnapshotStore, StateStore};
-use dtf_seedworks::{Cancellation, Check, Command, EventWriter, Model, ModelRepository, Page, QueryableReadRepository,
+use dtf_seedworks::{Cancellation, Check, Command, EventWriter, Guid, Model, ModelRepository, Page, QueryableReadRepository,
     ReadModelStore, ReadRepository, Row, RowCursor, RowFilter, RowOrder, RowQuery, Rules, StoreError, TextMatch, Values, commit};
 use dtf_serialization::{Scalar, ScalarCodec, Serializer, guid};
 
@@ -100,6 +102,95 @@ fn verify_queries(dsn: &str) {
     assert_eq!(view.count_matching(&q.filter, &ct), Ok(0));
     ct.cancel();
     assert_eq!(view.select(&q, &ct), Err(StoreError::Cancelled));
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Details {
+    payload: String,
+    note: Option<String>,
+    amount: i32,
+    total: i64,
+    active: bool,
+    linked: Option<Guid>,
+}
+
+struct DetailsCodec;
+
+impl ColumnCodec for DetailsCodec {
+    type Value = Details;
+
+    // Deliberately different from EF's ordinal positions. Payload is not the first text field.
+    fn columns(&self) -> Vec<Column> {
+        vec![
+            Column { name: "Linked", kind: Kind::Uuid, nullable: true },
+            Column { name: "Note", kind: Kind::Text, nullable: true },
+            Column { name: "Active", kind: Kind::Bool, nullable: false },
+            Column { name: "Total", kind: Kind::I64, nullable: false },
+            Column { name: "Payload", kind: Kind::Text, nullable: false },
+            Column { name: "Amount", kind: Kind::I32, nullable: false },
+        ]
+    }
+
+    fn text_column(&self) -> Option<&'static str> { Some("Payload") }
+
+    fn encode(&self, value: &Details) -> Result<Vec<Cell>, Error> {
+        Ok(vec![value.linked.map(Cell::Uuid).unwrap_or(Cell::Null),
+            value.note.clone().map(Cell::Text).unwrap_or(Cell::Null), Cell::Bool(value.active),
+            Cell::I64(value.total), Cell::Text(value.payload.clone()), Cell::I32(value.amount)])
+    }
+
+    fn decode(&self, cells: &[Cell]) -> Result<Details, Error> {
+        if cells.len() != 6 { return Err(Error::InvalidData); }
+        let linked = match &cells[0] {
+            Cell::Uuid(id) => Some(*id), Cell::Null => None, _ => return Err(Error::InvalidData),
+        };
+        let note = match &cells[1] {
+            Cell::Text(s) => Some(s.clone()), Cell::Null => None, _ => return Err(Error::InvalidData),
+        };
+        let active = match &cells[2] { Cell::Bool(b) => *b, _ => return Err(Error::InvalidData) };
+        let total = match &cells[3] { Cell::I64(n) => *n, _ => return Err(Error::InvalidData) };
+        let payload = match &cells[4] { Cell::Text(s) => s.clone(), _ => return Err(Error::InvalidData) };
+        let amount = match &cells[5] { Cell::I32(n) => *n, _ => return Err(Error::InvalidData) };
+        Ok(Details { payload, note, amount, total, active, linked })
+    }
+}
+
+fn verify_columns(dsn: &str) {
+    let ct = Cancellation::new();
+    let policy = ConnectPolicy::new(2, std::time::Duration::from_millis(5)).unwrap();
+    let mut view = policy.column_store(dsn, "ReadModel", "ColumnRows", DetailsCodec, &ct).unwrap();
+    view.migrate().unwrap();
+    let id = guid::parse("10234567-89ab-4cde-8123-456789abcdef").unwrap();
+    let peer = guid::parse("a1b2c3d4-e5f6-4789-abcd-0123456789ab").unwrap();
+    let first = Row { id, version: 42, data: Details { payload: "EF Тест%_O'Reilly\\終".to_string(),
+        note: None, amount: i32::MIN, total: i64::MAX, active: true, linked: Some(peer) } };
+    let second = Row { id: peer, version: 42, data: Details { payload: "ТестXY".to_string(),
+        note: Some(String::new()), amount: i32::MAX, total: i64::MIN, active: false, linked: None } };
+    assert_eq!(view.count(&ct), Ok(2));
+    assert_eq!(view.get(id, &ct), Ok(Some(first.clone())));
+    assert_eq!(view.get(peer, &ct), Ok(Some(second)));
+    let updated = Row { id, version: 93, data: Details { payload: "Rattle Тест%_O'Reilly\\終".to_string(),
+        note: Some(String::new()), amount: i32::MAX, total: i64::MIN, active: false, linked: None } };
+    let other = Row { id: peer, version: 93, data: Details { payload: "other ТестXY".to_string(),
+        note: None, amount: -17, total: 5_000_000_000, active: true, linked: Some(id) } };
+    let control = Row { id: guid::parse("f1e2d3c4-b5a6-4789-bcde-0123456789ab").unwrap(), version: 50,
+        data: Details { payload: "control ТестXY".to_string(), note: Some("Тест%_".to_string()),
+            amount: 0, total: 0, active: false, linked: None } };
+    for version in [41, 42] {
+        let stale = Row { id, version, data: updated.data.clone() };
+        assert_eq!(view.upsert_if_newer(stale, &ct), Ok(false));
+        assert_eq!(view.get(id, &ct), Ok(Some(first.clone())));
+    }
+    assert_eq!(view.upsert_if_newer(updated.clone(), &ct), Ok(true));
+    assert_eq!(view.upsert_if_newer(other.clone(), &ct), Ok(true));
+    assert_eq!(view.upsert_if_newer(control.clone(), &ct), Ok(true));
+    assert_eq!(view.count(&ct), Ok(3));
+    assert_eq!(view.page(Page::new(1, 3).unwrap(), &ct), Ok(vec![updated.clone(), other, control]));
+    // Both decoys would match unescaped LIKE, and one contains the literal in Note only.
+    let filter = RowFilter { text: Some(TextMatch::Contains("Тест%_".to_string())), ..RowFilter::default() };
+    let query = RowQuery { filter, order: RowOrder::Id, after: None, page: Page::new(1, 3).unwrap() };
+    assert_eq!(view.count_matching(&query.filter, &ct), Ok(1));
+    assert_eq!(view.select(&query, &ct), Ok(vec![updated]));
 }
 
 struct CountChanges(Serializer<ScalarCodec>);
@@ -249,5 +340,6 @@ fn main() {
     }
     verify_queries(&dsn);
     verify_fold(&dsn);
-    println!("Rattle exchange OK: Full ES rebuild writes 2 then 0; filtered query OK; custom fold 10/15/23");
+    verify_columns(&dsn);
+    println!("Rattle exchange OK: Full ES rebuild writes 2 then 0; filtered query OK; custom fold 10/15/23; columns 42/93");
 }

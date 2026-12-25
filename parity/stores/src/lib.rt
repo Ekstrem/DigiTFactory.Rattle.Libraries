@@ -2,12 +2,14 @@
 
 //! Compile-only clients. A valid Result<Store, _> type is not proof of its origin.
 use dtf_postgres::{Client, Error};
+use dtf_postgres::columns::{ColumnCodec, ColumnStore as Columns};
 use dtf_postgres::connect::{ConnectPolicy as Policy, OpenError};
 use dtf_postgres::event::{EventLog, FullEventStore as Full, WritableFold};
 use dtf_postgres::once::OnceStore;
 use dtf_postgres::strategy::{SnapshotStore, StateStore};
 use dtf_postgres::read::{ReadCodec, ReadStore as Rows, RetainedStore};
-use dtf_seedworks::{Cancellation, DomainEvent, EventWriter, Guid, ReadRepository, Row, StoreError};
+use dtf_seedworks::{Cancellation, DomainEvent, EventWriter, Guid, QueryableReadRepository, ReadModelStore,
+    ReadRepository, Row, RowFilter, StoreError};
 use dtf_serialization::{Scalar, ScalarCodec, Serializer};
 
 pub struct Number;
@@ -82,6 +84,21 @@ pub fn store_read_retained(db: Client) -> Result<RetainedStore<Number>, Error> {
     RetainedStore::new(db, "ReadModel", "RetainedAmounts", "Amount", Number)
 }
 
+pub fn store_read_columns_open<C: ColumnCodec>(policy: &Policy, dsn: &str, codec: C, filter: &RowFilter,
+    ct: &Cancellation) -> Result<u64, StoreError<Error>>
+{
+    let mut rows = policy.column_store(dsn, "ReadModel", "Details", codec, ct)
+        .map_err(|_| StoreError::Backend(Error::Connect))?;
+    rows.count_matching(filter, ct)
+}
+
+pub fn store_read_columns_direct<C: ColumnCodec>(db: Client, codec: C, id: Guid, ct: &Cancellation)
+    -> Result<(), StoreError<Error>>
+{
+    let mut rows = Columns::new(db, "ReadModel", "Details", codec).map_err(StoreError::Backend)?;
+    ReadModelStore::delete(&mut rows, id, ct)
+}
+
 // Foreign receivers deliberately expose the same names, arities and return types.
 pub struct Other(pub Policy);
 impl Other {
@@ -92,6 +109,11 @@ impl Other {
     }
     fn read_store(&self, _: &str, _: &str, _: &str, _: &str, _: Number, _: &Cancellation)
         -> Result<Rows<Number>, OpenError>
+    {
+        Err(OpenError::Store(Error::InvalidData))
+    }
+    fn column_store<C: ColumnCodec>(&self, _: &str, _: &str, _: &str, _: C, _: &Cancellation)
+        -> Result<Columns<C>, OpenError>
     {
         Err(OpenError::Store(Error::InvalidData))
     }
@@ -191,4 +213,19 @@ pub fn store_read_injected(store: &mut dyn ReadRepository<i32, Error>, id: Guid,
 pub fn store_read_shadow(policy: &Policy, dsn: &str, ct: &Cancellation) -> Result<Rows<Number>, OpenError> {
     let policy = Other(*policy);
     policy.read_store(dsn, "ReadModel", "Amounts", "Amount", Number, ct)
+}
+
+pub fn store_read_columns_foreign<C: ColumnCodec>(policy: &Other, dsn: &str, codec: C, filter: &RowFilter,
+    ct: &Cancellation) -> Result<u64, StoreError<Error>>
+{
+    let mut rows = policy.column_store(dsn, "ReadModel", "Details", codec, ct)
+        .map_err(|_| StoreError::Backend(Error::Connect))?;
+    rows.count_matching(filter, ct)
+}
+
+pub fn store_read_columns_substitute<C: ColumnCodec>(db: Client, codec: C, id: Guid, ct: &Cancellation,
+    mut other: Columns<C>) -> Result<(), StoreError<Error>>
+{
+    let _unused = Columns::new(db, "ReadModel", "Details", codec).map_err(StoreError::Backend)?;
+    ReadModelStore::delete(&mut other, id, ct)
 }
