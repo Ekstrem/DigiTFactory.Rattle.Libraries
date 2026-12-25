@@ -21,7 +21,7 @@ def unavailable(owner, method):
 
 
 REJECT = {
-    'mutate_model': ('011', r'^`Model<Scalar>` has no visible field `values`$'),
+    'mutate_model': ('011', r'^`&mut Model<Scalar>` has no visible field `values`$'),
     'missing_command': ('017', ARITY),
     'missing_state': ('017', ARITY),
     'success_for_rejection': ('018', r'expected `Check`, found `Outcome`'),
@@ -79,6 +79,8 @@ def correct_failure(name, code, output):
     # do not count. A diagnostic may repeat across compiler actions.
     diagnostics = re.findall(r'^error: (.+)\n[ \t]*--> (\S+\.rt):(\d+):(\d+)$', output, re.M)
     expected = f'parity/compile/src/{name}.rt'
+    if name == 'mutate_model' and any(column != '11' for _, _, _, column in diagnostics):
+        return False  # model.values, not the subsequent clear() call
     if name == 'custom_result':
         # Rattle emits the type only in the source excerpt, not the reason.
         # Require the exact implementation and its type span, once per error.

@@ -37,11 +37,12 @@ class CompilerControls(unittest.TestCase):
 
     def test_require_the_private_model_values_field_not_a_missing_method(self):
         name = 'mutate_model'
-        log = ('error: `Model<Scalar>` has no visible field `values`\n'
+        log = ('error: `&mut Model<Scalar>` has no visible field `values`\n'
                f' --> parity/compile/src/{name}.rt:{location(name)}:11\n')
         self.assertTrue(correct_failure(name, 1, log))
+        self.assertTrue(correct_failure(name, 1, log + log))
         for change in (log.replace('Model<', 'Other<'), log.replace('values', 'clear'),
-                       log.replace('field', 'method')):
+                       log.replace('field', 'method'), log.replace('&mut ', ''), log.replace(':11', ':18')):
             self.assertFalse(correct_failure(name, 1, change))
 
     def test_custom_result_requires_the_actual_trait_position_and_source(self):
