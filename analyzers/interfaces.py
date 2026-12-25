@@ -22,7 +22,7 @@ ROLES = {
     'provider': ('AggregateProvider', 'AggregateProviderWithCompletion'),
     'repository': ('Repository', 'AggregateRepository', 'AnemicModelRepository', 'ModelRepository',
                    'CommandRepository', 'WriteRepository', 'EventStoreRepository'),
-    'read-repository': ('ReadRepository', 'ReadModelRepository', 'QueryRepository'),
+    'read-repository': ('ReadRepository', 'QueryableReadRepository', 'ReadModelRepository', 'QueryRepository'),
     'event-writer': ('EventWriter', 'EventStoreWriter'),
     'read-model-store': ('ReadModelStore', 'ProjectionStore'),
     'event-bus': ('EventBusProducer', 'EventBus'),

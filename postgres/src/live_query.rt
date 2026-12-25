@@ -1,0 +1,180 @@
+use dtf_postgres::{Client, Error};
+use dtf_postgres::read::{ReadCodec, ReadStore, RetainedStore};
+use dtf_seedworks::{Cancellation, Page, QueryableReadRepository, ReadModelStore, ReadRepository,
+    Row, RowCursor, RowFilter, RowOrder, RowQuery, StoreError, TextMatch};
+
+struct Label(Option<Cancellation>);
+
+impl ReadCodec for Label {
+    type Value = String;
+
+    fn encode(&self, value: &String) -> Result<String, Error> { Ok(value.clone()) }
+
+    fn decode(&self, value: &str) -> Result<String, Error> {
+        if value == "!invalid" { return Err(Error::InvalidData); }
+        if let Some(ct) = &self.0 { ct.cancel(); }
+        Ok(value.to_string())
+    }
+}
+
+fn open(dsn: &str, table: &str, token: Option<Cancellation>) -> ReadStore<Label> {
+    ReadStore::new(Client::connect(dsn).unwrap(), "ReadModel", table, "select", Label(token)).unwrap()
+}
+
+fn item(id: u8, version: i64, data: &str) -> Row<String> {
+    Row { id: [id; 16], version, data: data.to_string() }
+}
+
+fn window(order: RowOrder, size: usize) -> RowQuery {
+    RowQuery { filter: RowFilter::default(), order, after: None, page: Page::new(1, size).unwrap() }
+}
+
+// Test-only adapter: the two SELECT statements have no concurrent writers here.
+fn search(view: &mut dyn QueryableReadRepository<String, Error>, query: &RowQuery, ct: &Cancellation)
+    -> Result<(Vec<Row<String>>, u64), StoreError<Error>>
+{
+    let rows = view.select(query, ct)?;
+    Ok((rows, view.count_matching(&query.filter, ct)?))
+}
+
+pub fn query_orders_pages_and_exclusive_cursors(dsn: &str) {
+    let ct = Cancellation::new();
+    let mut store = open(dsn, "Ordered", None);
+    store.migrate().unwrap();
+    let a = item(1, i64::MAX, "first");
+    let b = item(2, 42, "second");
+    let c = item(3, i64::MIN, "third");
+    let d = item(4, 42, "fourth");
+    let e = item(5, 42, "fifth");
+    for r in [&d, &e, &c, &a, &b] { store.upsert(r.clone(), &ct).unwrap(); }
+    let mut reader = open(dsn, "Ordered", None);
+    for (order, expected) in [(RowOrder::Id, [&a, &b, &c, &d, &e]),
+                              (RowOrder::VersionAsc, [&c, &b, &d, &e, &a]),
+                              (RowOrder::VersionDesc, [&a, &b, &d, &e, &c])] {
+        let mut query = window(order, 2);
+        for i in [0, 2, 4] {
+            let (rows, total) = search(&mut reader, &query, &ct).unwrap();
+            assert_eq!(total, 5);
+            assert_eq!(rows.len(), if i == 4 { 1 } else { 2 });
+            for j in 0..rows.len() { assert_eq!(&rows[j], expected[i + j]); }
+            let last = rows.last().unwrap();
+            query.after = Some(RowCursor { id: last.id, version: last.version });
+        }
+        assert_eq!(search(&mut reader, &query, &ct), Ok((Vec::new(), 5)));
+        query.after = None;
+        query.page = Page::new(2, 2).unwrap();
+        assert_eq!(reader.select(&query, &ct), Ok(vec![expected[2].clone(), expected[3].clone()]));
+        query.after = Some(RowCursor { id: expected[0].id, version: expected[0].version });
+        assert_eq!(reader.select(&query, &ct), Ok(vec![expected[3].clone(), expected[4].clone()]));
+    }
+    let mut query = window(RowOrder::VersionDesc, 3);
+    query.after = Some(RowCursor { id: [3; 16], version: 42 }); // cursor need not be a current row
+    assert_eq!(reader.select(&query, &ct), Ok(vec![d, e, c]));
+}
+
+pub fn query_matches_literal_text_and_inclusive_bounds(dsn: &str) {
+    let ct = Cancellation::new();
+    let mut store = open(dsn, "Literals", None);
+    store.migrate().unwrap();
+    let text = "Тест%_\\🦀 O'Brien; $1 --";
+    let a = item(1, 42, text);
+    let b = item(2, 42, "xТест%_\\🦀 O'Brien; $1 --");
+    let c = item(3, 43, "ТестXY\\🦀 O'Brien; $1 --");
+    let d = item(4, 44, "");
+    for r in [&d, &c, &b, &a] { store.upsert(r.clone(), &ct).unwrap(); }
+    let mut query = window(RowOrder::Id, 8);
+    for (pattern, expected) in [
+        (TextMatch::Exact(text.to_string()), vec![a.clone()]),
+        (TextMatch::Contains(text.to_string()), vec![a.clone(), b.clone()]),
+        (TextMatch::StartsWith("Тест%_".to_string()), vec![a.clone()]),
+        (TextMatch::Contains("тест".to_string()), Vec::new()),
+        (TextMatch::Exact(String::new()), vec![d.clone()]),
+        (TextMatch::Contains(String::new()), vec![a.clone(), b.clone(), c.clone(), d.clone()]),
+        (TextMatch::StartsWith(String::new()), vec![a.clone(), b.clone(), c.clone(), d.clone()]),
+    ] {
+        query.filter.text = Some(pattern);
+        let n = expected.len() as u64;
+        assert_eq!(search(&mut store, &query, &ct), Ok((expected, n)));
+    }
+    query.filter = RowFilter { id: Some(b.id), min_version: Some(42), max_version: Some(42),
+        text: Some(TextMatch::Contains(text.to_string())) };
+    assert_eq!(search(&mut store, &query, &ct), Ok((vec![b], 1)));
+    query.filter.id = Some(c.id);
+    assert_eq!(search(&mut store, &query, &ct), Ok((Vec::new(), 0)));
+    query.filter = RowFilter { id: None, min_version: Some(44), max_version: Some(42), text: None };
+    assert_eq!(search(&mut store, &query, &ct), Ok((Vec::new(), 0)));
+    query.filter.max_version = None;
+    assert_eq!(search(&mut store, &query, &ct), Ok((vec![d], 1)));
+    query.filter.min_version = None;
+    query.filter.max_version = Some(42);
+    assert_eq!(store.count_matching(&query.filter, &ct), Ok(2));
+}
+
+pub fn query_filters_and_counts_before_decoding(dsn: &str) {
+    let ct = Cancellation::new();
+    let mut store = open(dsn, "DecodeLimit", None);
+    store.migrate().unwrap();
+    let good = item(2, 50, "ok");
+    for row in [item(1, 42, "!invalid"), good.clone(), item(3, 93, "!invalid")] { store.upsert(row, &ct).unwrap(); }
+    let mut query = window(RowOrder::VersionAsc, 1);
+    assert_eq!(store.select(&query, &ct), Err(StoreError::Backend(Error::InvalidData)));
+    assert_eq!(store.count_matching(&query.filter, &ct), Ok(3));
+    query.page = Page::new(2, 1).unwrap();
+    assert_eq!(search(&mut store, &query, &ct), Ok((vec![good.clone()], 3)));
+    query.page = Page::new(1, 1).unwrap();
+    query.filter.min_version = Some(50);
+    assert_eq!(search(&mut store, &query, &ct), Ok((vec![good.clone()], 2)));
+    query.filter.text = Some(TextMatch::Exact("ok".to_string()));
+    assert_eq!(search(&mut store, &query, &ct), Ok((vec![good], 1)));
+    query.page = Page::new(2, 1).unwrap();
+    assert_eq!(search(&mut store, &query, &ct), Ok((Vec::new(), 1)));
+}
+
+pub fn query_rejects_bad_windows_and_propagates_cancellation(dsn: &str) {
+    let ct = Cancellation::new();
+    let mut store = open(dsn, "QueryCancel", Some(ct.clone()));
+    let mut query = window(RowOrder::Id, 1);
+    let stop = Cancellation::new();
+    stop.cancel();
+    assert_eq!(store.select(&query, &stop), Err(StoreError::Cancelled));
+    assert_eq!(store.count_matching(&query.filter, &stop), Err(StoreError::Cancelled));
+    let missing = Error::Server(*b"42P01");
+    assert_eq!(store.select(&query, &ct), Err(StoreError::Backend(missing)));
+    assert_eq!(store.count_matching(&query.filter, &ct), Err(StoreError::Backend(missing)));
+    if usize::MAX > i64::MAX as usize {
+        for page in [Page::new(1, usize::MAX).unwrap(), Page::new(usize::MAX, 1).unwrap()] {
+            query.page = page;
+            assert_eq!(store.select(&query, &ct), Err(StoreError::Backend(Error::Bounds)));
+        }
+    }
+    query = window(RowOrder::Id, 1);
+    query.filter.text = Some(TextMatch::Contains("a\0b".to_string()));
+    assert_eq!(store.select(&query, &ct), Err(StoreError::Backend(Error::Nul)));
+    assert_eq!(store.count_matching(&query.filter, &ct), Err(StoreError::Backend(Error::Nul)));
+    store.migrate().unwrap();
+    store.upsert(item(1, 10, "cancel"), &ct).unwrap();
+    query.filter.text = None;
+    assert_eq!(store.count_matching(&query.filter, &ct), Ok(1));
+    assert_eq!(store.select(&query, &ct), Err(StoreError::Cancelled));
+    assert!(ct.is_cancelled());
+}
+
+pub fn query_excludes_tombstones_from_pages_and_counts(dsn: &str) {
+    let ct = Cancellation::new();
+    let mut store = RetainedStore::new(Client::connect(dsn).unwrap(), "ReadModel", "QueryRetained", "Name", Label(None)).unwrap();
+    store.migrate().unwrap();
+    let hidden = item(1, 42, "!invalid");
+    let visible = item(2, 93, "!visible");
+    assert_eq!(store.upsert_if_newer(hidden.clone(), &ct), Ok(true));
+    assert_eq!(store.upsert_if_newer(visible.clone(), &ct), Ok(true));
+    assert_eq!(store.mark_deleted(hidden.id, 42, 93, 100, &ct), Ok(true));
+    let mut query = window(RowOrder::VersionDesc, 1);
+    query.filter.text = Some(TextMatch::StartsWith("!".to_string()));
+    assert_eq!(search(&mut store, &query, &ct), Ok((vec![visible.clone()], 1)));
+    query.after = Some(RowCursor { version: 93, id: [0; 16] });
+    assert_eq!(search(&mut store, &query, &ct), Ok((vec![visible], 1)));
+    query.filter.id = Some(hidden.id);
+    assert_eq!(search(&mut store, &query, &ct), Ok((Vec::new(), 0)));
+    assert_eq!(store.get(hidden.id, &ct), Ok(None));
+    assert_eq!(store.count(&ct), Ok(1));
+}

@@ -63,6 +63,25 @@ class Analysis(unittest.TestCase):
                 fn run() {{ save(x, y, R::one(&rule), R::skip()); }}''')
             self.assertEqual([d['id'] for d in report['diagnostics']], ['QG024'])
 
+    def test_queryable_repository_is_infrastructure_in_rules(self):
+        for owner in ('dtf_seedworks', 'foreign'):
+            with self.subTest(owner=owner):
+                result = scan(f'''use {owner}::QueryableReadRepository as Search;
+                    fn rule() {{ let _ = Search::select(view, query, ct); }}
+                    fn run() {{ save(a, b, R::one(&rule), R::skip()); }}''')
+                self.assertFalse(result['gaps'])
+                expected = [('QG024', 'infrastructure dtf_seedworks::QueryableReadRepository')]
+                self.assertEqual([(d['id'], d['message']) for d in result['diagnostics']],
+                                 expected if owner == 'dtf_seedworks' else [])
+        result = scan('''fn run(reader: &mut dyn dtf_seedworks::QueryableReadRepository<Row, E>) {
+            let rule = |a,b| reader.count_matching(a, b);
+            save(a, b, R::skip(), R::one(&rule));
+        }''')
+        self.assertFalse(result['gaps'])
+        issue, = result['diagnostics']
+        self.assertEqual((issue['id'], issue['message']), ('QG024',
+            'infrastructure dtf_seedworks::QueryableReadRepository; state captures reader'))
+
     def test_report_second_occurrence_per_declaration_and_stage(self):
         report = scan('''impl Aggregate {
           fn handle() { let alias = one;

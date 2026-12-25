@@ -5,6 +5,7 @@ mod model;
 pub mod monads;
 mod notifier;
 mod operation;
+mod query;
 mod repository;
 mod request;
 mod stages;
@@ -15,6 +16,7 @@ pub use model::{BoundedContext, Command, ComplexKey, Context, Guid, Model, Value
 pub use notifier::{ResultNotifier, ResultObservers};
 pub use operation::{AggregateResult, BusinessOperationAssertion, BusinessOperationSpecification,
     BusinessOperationValidator, Check, DecisionRef, DomainEvent, Outcome, Rules, SpecificationFailure, commit};
+pub use query::{QueryableReadRepository, RowCursor, RowFilter, RowOrder, RowQuery, TextMatch};
 pub use repository::{Cancellation, EventWriter, ModelRepository, Page, ReadModelStore,
     ReadRepository, Row, StoreError, Version, load, project_delta};
 pub use request::{CommandRequest, QueryRequest, Request, handle_command, handle_query};

@@ -96,6 +96,25 @@ class Stores(unittest.TestCase):
                                                 '::dtf_postgres::connect as pg')).replace(b'&Session', b'&pg::ConnectPolicy')
         self.assertEqual(issues(aliased), [])
 
+    def test_queryable_operations_require_the_opened_store_and_extended_port(self):
+        imports = IMPORTS + 'use dtf_seedworks::QueryableReadRepository as Search;\n'
+        opening = f'let mut mv = {READ}?; '
+        for method, arg in [('select', '&query'), ('count_matching', '&filter')]:
+            call = f'mv.{method}({arg}, token)'
+            for expr in (call, f'Search::{method}(&mut mv, {arg}, token)',
+                         f'::dtf_seedworks::QueryableReadRepository::{method}(&mut mv, {arg}, token).map_err(error)'):
+                with self.subTest(expr=expr):
+                    result = stores.analyze(module(read=opening + expr, imports=imports), ['write'], ['query'])
+                    self.assertEqual(result['diagnostics'], [])
+                    self.assertEqual(result['bindings']['query'], POLICY + '::read_store')
+            for expr, scope in ((call, IMPORTS), (call, imports.replace('dtf_seedworks::Queryable', 'other::Queryable')),
+                                (f'ReadRepository::{method}(&mut mv, {arg}, token)', imports),
+                                (f'Search::{method}(&mut other, {arg}, token)', imports),
+                                (f'other.{method}({arg}, token)', imports), (f'mv.{method}(token)', imports),
+                                (f'mv.{method}({arg}, extra, token)', imports), (f'let _ = {call}; other', imports)):
+                with self.subTest(expr=expr, scope=scope):
+                    self.assertEqual(issues(module(read=opening + expr, imports=scope)), [('QG302', 'query')])
+
     def test_wrong_owner_or_method_is_not_a_factory(self):
         for data in (module(imports=IMPORTS.replace('dtf_postgres', 'other')),
                      module(imports=IMPORTS.replace('dtf_postgres', 'crate::dtf_postgres')),

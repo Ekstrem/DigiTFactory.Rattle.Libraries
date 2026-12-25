@@ -1,7 +1,7 @@
 """QG-204/212 for a declared Application function, not for arbitrary call sites.
 
 A projection read is not a query against the historical anemic model. The
-Rattle port corresponding to IReadRepository is dtf_seedworks::ReadRepository.
+Rattle read ports are ReadRepository and the optional QueryableReadRepository.
 Check a closed, straight-line query profile after the caller has selected the
 product module and assigned roles. No cross-file inference or macro expansion.
 """
@@ -14,14 +14,17 @@ from .syntax import (SCOPES, Source, bare, children, constraints, field, join, l
 
 
 READ = 'dtf_seedworks::ReadRepository'
+QUERYABLE = 'dtf_seedworks::QueryableReadRepository'
+READ_PORTS = {READ, QUERYABLE}
 TOKEN = 'dtf_seedworks::Cancellation'
 FORBIDDEN = {
     'dtf_seedworks::' + name for name in ('ModelRepository', 'EventWriter', 'ReadModelStore', 'EventBusProducer',
                                          'Aggregate', 'AggregateOperation', 'AggregateResult', 'AnemicModel',
                                          'Model', 'DomainEvent')
 } | {'dtf_eventbus::AggregateProvider', 'dtf_eventbus::CommandQueue', 'dtf_eventbus::InMemoryBus'}
-SEED_NAMES = {s.split('::')[-1] for s in FORBIDDEN | {READ, TOKEN} if s.startswith('dtf_seedworks::')}
-ARITY = {'get': 2, 'page': 2, 'count': 1}
+SEED_NAMES = {s.split('::')[-1] for s in FORBIDDEN | READ_PORTS | {TOKEN} if s.startswith('dtf_seedworks::')}
+EXTENDED = {'select', 'count_matching'}
+ARITY = {'get': 2, 'page': 2, 'count': 1, 'select': 2, 'count_matching': 2}
 ADAPT = {'filter', 'map', 'map_err', 'and_then', 'or_else'}
 
 
@@ -155,14 +158,20 @@ def _flow(types, expr, readers, tokens, used, reasons, depth=0):
                 or (method in ('as_ref', 'copied', 'cloned', 'transpose', 'len', 'is_empty') and not args)):
             used.add(node)
             return carries(receiver)
-    elif fn.type == 'scoped_identifier' and args and READ in types.names(field(fn, 'path')):
+    elif fn.type == 'scoped_identifier' and args:
+        scope = types.names(field(fn, 'path'))
+        if not READ_PORTS & scope or (method in EXTENDED and QUERYABLE not in scope):
+            return False
         receiver, *args = args
     else:
         return False
     if ARITY.get(method) != len(args):
         return False
     used.add(node)
-    if _origin(receiver) not in readers:
+    # Do not let an unused queryable parameter authorize an unrelated extension
+    # method on a basic reader. Check both the UFCS path and the actual receiver.
+    origin = _origin(receiver)
+    if origin not in readers or (method in EXTENDED and QUERYABLE not in readers[origin]):
         reasons.add('receiver')
     if _origin(args[-1]) not in tokens:
         reasons.add('cancellation')
@@ -176,7 +185,7 @@ def diagnostics(source: Source, fn: Node, is_query: bool):
     nested = set().union(*(types.names(t, nested=True) for t in params.values()))
     site = dict(operation=qualified(fn), **position(field(fn, 'name')))
     if not is_query:
-        forbidden = sorted(n for n in nested if n == READ or n.rpartition('::')[2] == 'IQueryRepository')
+        forbidden = sorted(n for n in nested if n in READ_PORTS or n.rpartition('::')[2] == 'IQueryRepository')
         if forbidden:
             yield diagnostic('QG212', 'Inject the projection read port only into a declared query handler: '
                              + ', '.join(forbidden), rule='query-scope', reasons=forbidden, **site)
@@ -185,7 +194,7 @@ def diagnostics(source: Source, fn: Node, is_query: bool):
     reasons = {name for name in nested if name in FORBIDDEN or name.endswith(('QueryRepository', 'Aggregate'))
                or name.rpartition('::')[2] in ('IAnemicModelRepository', 'IEventStoreRepository')}
     direct = {p: types.names(t) for p, t in params.items()}
-    readers = {p for p, names in direct.items() if READ in names}
+    readers = {p: names & READ_PORTS for p, names in direct.items() if names & READ_PORTS}
     tokens = {p for p, names in direct.items() if TOKEN in names}
     if not readers:
         reasons.add('read-port')
@@ -210,6 +219,6 @@ def diagnostics(source: Source, fn: Node, is_query: bool):
                            'for_expression', 'attribute_item'):
             reasons.add('control-flow')
     if reasons:
-        yield diagnostic('QG204', 'Return get/page/count from the injected dtf_seedworks::ReadRepository '
+        yield diagnostic('QG204', 'Return get/page/count from a read port or select/count_matching from QueryableReadRepository '
                          'with the original Cancellation only: ' + ', '.join(sorted(reasons)),
                          rule='query-read', reasons=sorted(reasons), **site)

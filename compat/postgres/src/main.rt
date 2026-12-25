@@ -5,8 +5,8 @@ use dtf_postgres::event::{Entry, EventLog, FullEventStore};
 use dtf_postgres::read::{ReadCodec, ReadStore};
 use dtf_postgres::rebuild::{EventProjector, RebuildStats, rebuild_full};
 use dtf_postgres::strategy::{SnapshotStore, StateStore};
-use dtf_seedworks::{Cancellation, Check, Command, EventWriter, Model, ModelRepository,
-    ReadModelStore, ReadRepository, Row, Rules, StoreError, Values, commit};
+use dtf_seedworks::{Cancellation, Check, Command, EventWriter, Model, ModelRepository, Page, QueryableReadRepository,
+    ReadModelStore, ReadRepository, Row, RowCursor, RowFilter, RowOrder, RowQuery, Rules, StoreError, TextMatch, Values, commit};
 use dtf_serialization::{Scalar, ScalarCodec, Serializer, guid};
 
 struct Snapshot(Serializer<ScalarCodec>);
@@ -38,6 +38,68 @@ impl EventProjector<Scalar> for Rebuilt {
         let row = Row { id: e.id, version: e.command.version, data: after.values().clone() };
         self.0.upsert_if_newer(row, ct)
     }
+}
+
+struct Literal;
+
+impl ReadCodec for Literal {
+    type Value = String;
+    fn encode(&self, value: &String) -> Result<String, Error> { Ok(value.clone()) }
+    fn decode(&self, text: &str) -> Result<String, Error> { Ok(text.to_string()) }
+}
+
+fn verify_queries(dsn: &str) {
+    let ct = Cancellation::new();
+    let mut view = ReadStore::new(Client::connect(dsn).unwrap(), "ReadModel", "QueryRows", "Snapshot", Literal).unwrap();
+    let row = |n: u8, version: i64, data: &str| Row { id: [n; 16], version, data: data.to_string() };
+    let a = row(2, 93, "Тест%_A");
+    let b = row(4, 93, "Тест%_C");
+    let c = row(6, 93, "xТест%_B");
+    let d = row(3, 50, "Тест%_B");
+    let mut q = RowQuery { filter: RowFilter { id: None, min_version: Some(50), max_version: Some(93),
+        text: Some(TextMatch::Contains("Тест%_".to_string())) }, order: RowOrder::VersionDesc,
+        after: None, page: Page::new(1, 10).unwrap() };
+    assert_eq!(view.count(&ct), Ok(7));
+    assert_eq!(view.count_matching(&q.filter, &ct), Ok(4));
+    let all = vec![a.clone(), b.clone(), c.clone(), d.clone()];
+    assert_eq!(view.select(&q, &ct), Ok(all.clone()));
+    q.page = Page::new(2, 2).unwrap();
+    assert_eq!(view.select(&q, &ct), Ok(vec![c.clone(), d.clone()]));
+    q.page = Page::new(1, 10).unwrap();
+    q.after = Some(RowCursor { id: b.id, version: b.version });
+    assert_eq!(view.select(&q, &ct), Ok(vec![c, d.clone()]));
+    q.after = None;
+    q.filter.text = None;
+    assert_eq!(view.select(&q, &ct), Ok(all.clone()));
+    let prefix = vec![a, b.clone(), d];
+    q.filter.text = Some(TextMatch::StartsWith("Тест%_".to_string()));
+    assert_eq!(view.select(&q, &ct), Ok(prefix.clone()));
+    q.filter.min_version = None;
+    q.filter.max_version = None;
+    // Include version 120, which would match an unescaped LIKE pattern.
+    for needle in ["Тест%_", "%", "_"] {
+        q.filter.text = Some(TextMatch::Contains(needle.to_string()));
+        assert_eq!(view.select(&q, &ct), Ok(all.clone()));
+    }
+    for needle in ["Тест%_", "Тест%"] {
+        q.filter.text = Some(TextMatch::StartsWith(needle.to_string()));
+        assert_eq!(view.select(&q, &ct), Ok(prefix.clone()));
+    }
+    q.filter.text = Some(TextMatch::StartsWith("Тест_".to_string()));
+    assert_eq!(view.select(&q, &ct), Ok(Vec::new()));
+    for test in [TextMatch::StartsWith("O'Reilly\\".to_string()), TextMatch::Contains("'Reilly\\кон".to_string()),
+                 TextMatch::Exact("O'Reilly\\конец".to_string())] {
+        q.filter.text = Some(test);
+        assert_eq!(view.select(&q, &ct), Ok(vec![row(7, 150, "O'Reilly\\конец")]));
+    }
+    q.filter = RowFilter { id: Some(b.id), min_version: Some(93), max_version: Some(93), text: None };
+    assert_eq!(view.select(&q, &ct), Ok(vec![b]));
+    q.filter.min_version = Some(50);
+    q.filter.max_version = Some(50);
+    assert_eq!(view.select(&q, &ct), Ok(Vec::new()));
+    assert_eq!(view.count_matching(&q.filter, &ct), Ok(0));
+    ct.cancel();
+    assert_eq!(view.select(&q, &ct), Err(StoreError::Cancelled));
 }
 
 fn main() {
@@ -112,5 +174,6 @@ fn main() {
         assert_eq!(rebuilt.count(&ct), Ok(1));
         assert_eq!(rebuilt.get(id, &ct), view.get(id, &ct));
     }
-    println!("Rattle exchange OK: Full ES rebuild writes 2 then 0");
+    verify_queries(&dsn);
+    println!("Rattle exchange OK: Full ES rebuild writes 2 then 0; filtered query OK");
 }

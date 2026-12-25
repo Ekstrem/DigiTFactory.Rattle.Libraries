@@ -50,9 +50,9 @@ def main(source, bindir, work):
     check_trx(work / 'bus.trx', suites[suite])
     print('InMemory source OK: 3 original xUnit cases, none skipped', flush=True)
     dll = Path(__file__).parent / 'bin/Release/net10.0/Reference.dll'
-    for command, marker in [(['dotnet', dll, 'seed'], 'EF seed OK'),
-                            (['bazel-bin/compat/postgres/exchange'], 'Rattle exchange OK: Full ES rebuild writes 2 then 0'),
-                            (['dotnet', dll, 'verify'], 'EF verify OK: Full ES correlation 42/93/miss, duplicate accepted and rolled back'),
+    for command, marker in [(['dotnet', dll, 'seed'], 'EF seed OK: 7 query rows'),
+                            (['bazel-bin/compat/postgres/exchange'], 'Rattle exchange OK: Full ES rebuild writes 2 then 0; filtered query OK'),
+                            (['dotnet', dll, 'verify'], 'EF verify OK: Full ES correlation 42/93/miss, duplicate accepted and rolled back; IQueryable OK'),
                             (['dotnet', dll, 'composition'], 'EF composition OK: cancelled at 42, resumed to 93; both rebuilds match incremental')]:
         if subprocess.check_output(command, env=env, text=True, timeout=30).splitlines() != [marker]:
             raise ValueError(f'Expected {marker}')
@@ -60,6 +60,7 @@ def main(source, bindir, work):
     print('PostgreSQL source Full ES OK: GetByCorrelationToken 42/93/miss; same token on another ID accepted and rolled back')
     print('PostgreSQL composition OK: missing rehydrator rejected; scoped stores 42/93; one shared bus, subscriber removed')
     print('PostgreSQL rebuild OK: missing projector rejected; EF cancelled at 42, resumed to 93; Rattle writes 2 then 0; both match incremental')
+    print('PostgreSQL queries OK: EF and Rattle on 7 rows; ordered IDs 2,4,6,3; second page 6,3; literal text and count')
 
 
 if __name__ == '__main__':

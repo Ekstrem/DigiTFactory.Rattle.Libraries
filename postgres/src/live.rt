@@ -5,6 +5,7 @@ use dtf_postgres::{Client, Error};
 
 mod live_event;
 mod live_read;
+mod live_query;
 mod live_flow;
 mod live_strategy;
 mod live_connect;
@@ -79,6 +80,16 @@ fn main() {
     println!("ok postgres::persistent_versioned_upsert");
     live_read::paging_deletion_and_cancellation(&dsn);
     println!("ok postgres::paging_deletion_and_cancellation");
+    live_query::query_orders_pages_and_exclusive_cursors(&dsn);
+    println!("ok postgres::query_orders_pages_and_exclusive_cursors");
+    live_query::query_matches_literal_text_and_inclusive_bounds(&dsn);
+    println!("ok postgres::query_matches_literal_text_and_inclusive_bounds");
+    live_query::query_filters_and_counts_before_decoding(&dsn);
+    println!("ok postgres::query_filters_and_counts_before_decoding");
+    live_query::query_rejects_bad_windows_and_propagates_cancellation(&dsn);
+    println!("ok postgres::query_rejects_bad_windows_and_propagates_cancellation");
+    live_query::query_excludes_tombstones_from_pages_and_counts(&dsn);
+    println!("ok postgres::query_excludes_tombstones_from_pages_and_counts");
     live_flow::typed_deltas_preserve_keys_and_rollback_invalid_data(&dsn);
     println!("ok postgres::typed_deltas_preserve_keys_and_rollback_invalid_data");
     live_flow::simultaneous_writers_cannot_branch_from_one_head(&dsn);

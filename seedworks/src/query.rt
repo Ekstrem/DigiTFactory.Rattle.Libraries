@@ -1,0 +1,46 @@
+//! Optional server-side projection queries. A bounded vocabulary, not a LINQ provider.
+use crate::{Cancellation, Guid, Page, ReadRepository, Row, StoreError};
+
+/// Literal, case-sensitive match against stored text, not the decoded application value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TextMatch {
+    Exact(String),
+    StartsWith(String),
+    Contains(String),
+}
+
+/// All supplied criteria must hold. Version bounds are inclusive. No criteria = all visible rows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RowFilter {
+    pub id: Option<Guid>,
+    pub min_version: Option<i64>,
+    pub max_version: Option<i64>,
+    pub text: Option<TextMatch>,
+}
+
+/// Id is always ascending, including as the tie-breaker for both version orders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowOrder { Id, VersionAsc, VersionDesc }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowCursor {
+    pub id: Guid,
+    pub version: i64,
+}
+
+/// The cursor is exclusive. Offset is relative to the remaining rows. For keyset
+/// pagination keep the filter and order, use page one and advance only the cursor.
+#[derive(Clone)]
+pub struct RowQuery {
+    pub filter: RowFilter,
+    pub order: RowOrder,
+    pub after: Option<RowCursor>,
+    pub page: Page,
+}
+
+/// Each method is a separate read, not a shared snapshot across calls. The count
+/// applies to the whole filtered set, before any cursor, offset or limit.
+pub trait QueryableReadRepository<R, E>: ReadRepository<R, E> {
+    fn select(&mut self, query: &RowQuery, ct: &Cancellation) -> Result<Vec<Row<R>>, StoreError<E>>;
+    fn count_matching(&mut self, filter: &RowFilter, ct: &Cancellation) -> Result<u64, StoreError<E>>;
+}

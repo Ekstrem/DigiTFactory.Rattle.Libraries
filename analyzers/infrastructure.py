@@ -11,7 +11,7 @@ from .syntax import SCOPES, children, field, join, parents, path, position, text
 
 ORIGINAL = {'IRepository', 'IReadRepository', 'IQueryRepository', 'ICommandRepository', 'IEventBus',
             'IAnemicModelRepository', 'ICommandDbContext', 'IBusAdapter', 'INotifier', 'IReadModelStore'}
-PORTS = {'ModelRepository', 'ReadRepository', 'ReadModelStore', 'EventWriter', 'EventBusProducer'}
+PORTS = {'ModelRepository', 'ReadRepository', 'QueryableReadRepository', 'ReadModelStore', 'EventWriter', 'EventBusProducer'}
 RESERVED = ORIGINAL | PORTS
 
 

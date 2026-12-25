@@ -34,6 +34,7 @@ CONSTRUCTORS = {
 OPERATIONS = {
     'event': {'save': ('EventWriter', 1)},
     'read': {'get': ('ReadRepository', 2), 'page': ('ReadRepository', 2), 'count': ('ReadRepository', 1),
+             'select': ('QueryableReadRepository', 2), 'count_matching': ('QueryableReadRepository', 2),
              'upsert': ('ReadModelStore', 2), 'upsert_if_newer': ('ReadModelStore', 2)},
 }
 BRANCHES = {'if_expression', 'match_expression', 'loop_expression', 'while_expression', 'for_expression',

@@ -2,13 +2,20 @@
 
 //! Compile-only clients. The independent catalogue assigns the role of each function.
 use dtf_seedworks::{Cancellation, EventWriter, Guid, Model, ModelRepository, Page, ReadModelStore,
-    ReadRepository as Reader, Row, StoreError};
+    ReadRepository as Reader, QueryableReadRepository as Search, Row, RowFilter, RowQuery, StoreError};
 use dtf_seedworks as platform;
 use std::sync::Mutex;
 
 pub type Count = Result<u64, StoreError<()>>;
 pub type View<'a> = dyn Reader<i32, ()> + 'a;
 pub type Token = Cancellation;
+pub type Extended<'a> = dyn Search<i32, ()> + 'a;
+
+pub trait CustomFilter {
+    fn count_matching(&mut self, filter: &RowFilter, ct: &Token) -> Count;
+}
+
+pub trait Indirect: Search<i32, ()> {}
 
 pub struct Replica;
 impl Replica {
@@ -72,6 +79,29 @@ pub fn rows_with_total(view: &mut dyn Reader<i32, ()>, p: Page, ct: &Cancellatio
 
 pub fn crate_alias(view: &mut dyn platform::ReadRepository<i32, ()>, ct: &platform::Cancellation) -> Count {
     platform::ReadRepository::count(view, ct)
+}
+
+pub fn selected(view: &mut dyn Search<i32, ()>, query: &RowQuery, ct: &Token) -> Result<Vec<Row<i32>>, StoreError<()>> {
+    view.select(query, ct)
+}
+
+pub fn matching(view: &mut impl Search<i32, ()>, filter: &RowFilter, ct: &Token) -> Count {
+    Search::count_matching(view, filter, ct)
+}
+
+pub fn search_page<R>(view: &mut R, query: &RowQuery, ct: &Token) -> Result<(Vec<Row<i32>>, u64), StoreError<()>>
+where R: Search<i32, ()>
+{
+    let rows = view.select(query, ct)?;
+    Ok((rows, view.count_matching(&query.filter, ct)?))
+}
+
+pub fn queryable_get(view: &mut Extended<'_>, id: Guid, ct: &Token) -> Result<Option<Row<i32>>, StoreError<()>> {
+    view.get(id, ct)
+}
+
+pub fn qualified_match<R: Search<i32, ()>>(view: &mut R, filter: &RowFilter, ct: &Token) -> Count {
+    <R as platform::QueryableReadRepository<i32, ()>>::count_matching(view, filter, ct)
 }
 
 pub fn only_history<V>(store: &mut dyn ModelRepository<V, ()>, id: Guid, ct: &Cancellation)
@@ -139,6 +169,29 @@ pub fn legacy_model(view: &mut View<'_>, _: &Old, ct: &Token) -> Count {
     view.count(ct)
 }
 
+pub fn select_token(view: &mut Extended<'_>, query: &RowQuery, _: &Token) -> Result<Vec<Row<i32>>, StoreError<()>> {
+    view.select(query, &Token::new())
+}
+
+pub fn count_discarded(view: &mut Extended<'_>, filter: &RowFilter, ct: &Token) -> Count {
+    let _ = view.count_matching(filter, ct)?;
+    Ok(0)
+}
+
+pub fn queryable_writer<R>(view: &mut R, filter: &RowFilter, ct: &Token) -> Count
+where R: Search<i32, ()> + ReadModelStore<i32, ()>
+{
+    view.count_matching(filter, ct)
+}
+
+pub fn basic_extension<R: Reader<i32, ()> + CustomFilter>(view: &mut R, _: &mut Extended<'_>, filter: &RowFilter, ct: &Token) -> Count {
+    view.count_matching(filter, ct)
+}
+
+pub fn wrong_filtered(_: &mut dyn Search<i32, ()>, other: &mut impl CustomFilter, filter: &RowFilter, ct: &Token) -> Count {
+    other.count_matching(filter, ct)
+}
+
 pub fn command_history<V>(model: &mut dyn ModelRepository<V, ()>, id: Guid, ct: &Cancellation)
     -> Result<Vec<Model<V>>, StoreError<()>>
 {
@@ -151,6 +204,8 @@ pub fn command_unrelated(_: &mut Replica) {}
 
 pub fn command_named_only(_: &legacy::IReadRepository) {}
 
+pub fn command_filter(_: &RowQuery) {}
+
 pub fn command_read(_: &mut dyn Reader<i32, ()>) {}
 
 pub fn command_opaque(_: &mut impl Reader<i32, ()>) {}
@@ -162,3 +217,9 @@ pub fn command_wrapped<R: Reader<i32, ()>>(_: &Mutex<R>) {}
 pub fn command_alias(_: Option<&mut View<'_>>) {}
 
 pub fn command_old(_: &Old) {}
+
+pub fn command_search(_: &mut dyn Search<i32, ()>) {}
+
+pub fn command_boxed(_: Option<Box<dyn Search<i32, ()>>>) {}
+
+pub fn command_indirect(_: &dyn Indirect) {}

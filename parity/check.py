@@ -322,7 +322,10 @@ def report(cases, gates, diagnostics):
             '--contract "$service/trace.json" --log "$RUNNER_TEMP/native.log"' in workflow,
             'Missing Journal trace contract, analyzer or native results')
     for analyzer, controls in [('trace', ['journal_links', 'routes_and_responses', 'delta_and_view', 'native_evidence']),
-                               ('stores', ['compiled_clients', 'live_program', 'cli']),
+                               ('stores', ['compiled_clients', 'live_program', 'cli',
+                                           'queryable_operations_require_the_opened_store_and_extended_port']),
+                               ('query_ports', ['queryable_capabilities_belong_to_the_actual_receiver',
+                                                'live_query_preserves_the_port_and_both_tokens']),
                                ('writeback', ['compiled_clients', 'live_projectors', 'scoped_mutations', 'delegation_is_not_a_name_test']),
                                ('vo_serialization', ['compiled_clients', 'warning_free_cli', 'untrusted_call_is_not_an_envelope']),
                                ('invariants', ['compiled_clients', 'only_direct_domain_is_exempt', 'missing_command_is_not_a_pass']),
@@ -337,6 +340,25 @@ def report(cases, gates, diagnostics):
         require((ROOT / f'analyzers/{analyzer}.py').is_file() and all(f'def test_{case}(' in tests for case in controls),
                 f'Missing {analyzer} analyzer controls')
     verify_pg = (ROOT / 'compat/postgres/verify.py').read_text(encoding='utf-8')
+    queries = {'postgres::query_' + suffix for suffix in (
+        'orders_pages_and_exclusive_cursors', 'matches_literal_text_and_inclusive_bounds',
+        'filters_and_counts_before_decoding', 'rejects_bad_windows_and_propagates_cancellation',
+        'excludes_tombstones_from_pages_and_counts')}
+    require({k for k, path in postgres.items() if '/live_query.rt#' in path} == queries
+            and all(partial.get('302', [])[1:].count(k) == 1 for k in queries)
+            and 'postgres::query_orders_pages_and_exclusive_cursors' in partial.get('204', [])[1:]
+            and (ROOT / 'seedworks/src/query.rt').is_file(), 'Missing PostgreSQL query controls')
+    for path, query_checks in [
+            ('Program.cs', ['await Queries.Seed(connection);', 'await Queries.Check(connection);']),
+            ('Queries.cs', ['IQueryableReadRepository<TestContext, Projection>', 'repository.GetQueryable()',
+                            'matches.LongCountAsync()', 'Ordered(matches).Skip(', '"keyset page"',
+                            '"literal contains"', '"literal prefix"', '"wrong version for ID"']),
+            ('src/main.rt', ['verify_queries(&dsn);', '"QueryRows"', 'view.count_matching(&q.filter',
+                             'view.select(&q, &ct)', 'Some(RowCursor', 'TextMatch::StartsWith', 'TextMatch::Contains']),
+            ('verify.py', ['EF seed OK: 7 query rows', '2 then 0; filtered query OK',
+                           'rolled back; IQueryable OK', 'PostgreSQL queries OK:'])]:
+        text = (ROOT / 'compat/postgres' / path).read_text(encoding='utf-8')
+        require(all(marker in text for marker in query_checks), f'Missing shared EF query check in {path}')
     originals = [k for k, (p, _) in cases.items() if p == 'EventBus.InMemory.Tests']
     require((ROOT / 'postgres/src/liveprogram.rt').is_file() and (ROOT / 'compat/postgres/Composition.cs').is_file()
             and len(originals) == 3 and all(mapped[k].startswith('eventbus::') for k in originals)
@@ -471,7 +493,7 @@ def report(cases, gates, diagnostics):
             ('read_models', views, {'допуск': 5, 'отказ': 9}), ('projections', observers, {'допуск': 3, 'отказ': 9}),
             ('stores', bindings, {'допуск': 10, 'отказ': 14}), ('writeback', writes, {'допуск': 5, 'отказ': 15}),
             ('vo_serialization', vo_json, {'допуск': 9, 'отказ': 11}),
-            ('handler_logic', logic, {'допуск': 10, 'отказ': 25}), ('query_ports', readers, {'допуск': 15, 'отказ': 20}),
+            ('handler_logic', logic, {'допуск': 10, 'отказ': 25}), ('query_ports', readers, {'допуск': 21, 'отказ': 28}),
             ('reachability', paths, {'допуск': 5, 'предупреждение': 7, 'не определено': 2})):
         suite = 'actor' if package == 'actors' else package
         require(Counter(kind for _, kind, _ in cases_for_gate.values()) == expected
@@ -576,6 +598,11 @@ def report(cases, gates, diagnostics):
         'В CI требуются [отдельный сервер](../postgres/live.sh), успешный выход и каждый маркер ровно один раз. '
         'Вместо выбора сборки миграций EF проверяется однократная настройка функции миграции по умолчанию '
         'или от потребителя и фактическое создание объектов БД. [Отрицательные контроли](test_live.py).', '',
+        '[Дополнительный порт запросов](../seedworks/src/query.rt): пять [проверок на БД](../postgres/src/live_query.rt). '
+        '[EF](../compat/postgres/Queries.cs) и [Rattle](../compat/postgres/src/main.rt) читают одни семь строк: '
+        'фильтр 50…93 и буквальное вхождение, сортировка Version DESC / Id ASC, ID 2,4,6,3; '
+        'вторая страница и продолжение после (93,4) дают 6,3. Вне окна версий проверяются также `%` и `_`. '
+        'Не произвольный LINQ, не общий снимок двух запросов и не дополнительные исходные xUnit.', '',
         'QG-207: [Full ES в .NET](../compat/postgres/Program.cs) и [Rattle](../compat/postgres/src/main.rt) '
         'читают по токенам версии 42 и 93 и не находят токен StateOnly. .NET допускает повтор токена для другого ID '
         '(контроль в откатываемой транзакции). [OnceStore](../postgres/src/once.rt) — усиление, а не поведение '

@@ -76,10 +76,15 @@ class Clients(unittest.TestCase):
             return {path(field(node, 'name')): text(node).replace('\r\n', '\n')
                     for node in children(source.tree.root_node) if node.type == 'trait_item'}
 
-        original = declarations(root / 'lib.rt') | declarations(root / 'repository.rt')
+        original = declarations(root / 'lib.rt') | declarations(root / 'repository.rt') | declarations(root / 'query.rt')
         copies = declarations(clients.SRC / 'duplicates.rt')
-        self.assertEqual(interfaces.PORTS, {'ModelRepository', 'EventWriter', 'ReadRepository', 'ReadModelStore',
-                                          'EventBusProducer'})
+        # A syntax-only control, not an additional compiled client.
+        copies['QueryableReadRepository'] = '''pub trait QueryableReadRepository<R, E>: ReadRepository<R, E> {
+    fn select(&mut self, query: &RowQuery, ct: &Cancellation) -> Result<Vec<Row<R>>, StoreError<E>>;
+    fn count_matching(&mut self, filter: &RowFilter, ct: &Cancellation) -> Result<u64, StoreError<E>>;
+}'''
+        self.assertEqual(interfaces.PORTS, {'ModelRepository', 'EventWriter', 'ReadRepository', 'QueryableReadRepository',
+                                           'ReadModelStore', 'EventBusProducer'})
         for name in sorted(interfaces.PORTS):
             self.assertEqual(copies[name], original[name])
             issue, = scan({'clone.rt': copies[name]})['diagnostics']
@@ -115,6 +120,8 @@ class Interfaces(unittest.TestCase):
                    ('repository', 'CountsAnemicModelRepository', 'ICommandRepository'),
                    ('repository', 'CountsEventStoreRepository', 'CountsWriteRepository'),
                    ('read-repository', 'IReadRepository', 'CountsQueryRepository'),
+                   ('read-repository', 'ICountsQueryableReadRepository', 'IReadRepository'),
+                   ('read-repository', 'CountsReadRepository', 'IQueryableReadRepository'),
                    ('read-repository', 'ICountsReadModelRepository', 'IQueryRepository'),
                    ('event-writer', 'ICountsEventWriter', 'CountsEventStoreWriter'),
                    ('read-model-store', 'CountsReadModelStore', 'CountsProjectionStore'),
@@ -140,6 +147,8 @@ class Interfaces(unittest.TestCase):
 
     def test_impl_bounds_aliases_and_test_or_generated_evidence_are_not_ports(self):
         code = '''pub use dtf_seedworks::ReadRepository as ICountsReadRepository;
+            use dtf_seedworks::QueryableReadRepository as Queryable;
+            trait ReportQuery<R: Queryable<i32, ()>> {}
             type CountsRepository = Local;
             struct CountsProvider;
             impl dtf_seedworks::EventWriter<i32, ()> for CountsProvider {}

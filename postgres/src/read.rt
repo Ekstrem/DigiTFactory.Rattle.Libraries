@@ -1,6 +1,7 @@
 //! One current projection per UUID. Only validated, quoted identifiers go into SQL.
 use crate::{Client, Error, Rows, identifier};
-use dtf_seedworks::{Cancellation, Guid, Page, ReadModelStore, ReadRepository, Row, StoreError};
+use dtf_seedworks::{Cancellation, Guid, Page, QueryableReadRepository, ReadModelStore, ReadRepository,
+    Row, RowFilter, RowOrder, RowQuery, StoreError, TextMatch};
 use dtf_serialization::guid;
 
 /// Maps the payload column only. The store handles the key and version separately.
@@ -17,6 +18,51 @@ pub struct ReadStore<C: ReadCodec> {
     field: String,
     codec: C,
     retained: bool,
+}
+
+// Only the two validated identifiers and fixed operators enter the SQL. Each
+// value, including cursor components and paging bounds, is a libpq parameter.
+struct Statement {
+    sql: String,
+    values: Vec<String>,
+}
+
+impl Statement {
+    fn bind(&mut self, value: String) -> String {
+        self.values.push(value);
+        format!("${}", self.values.len())
+    }
+
+    fn window(&mut self, query: &RowQuery) -> Result<(), Error> {
+        let page = query.page;
+        if page.size() > i64::MAX as usize || page.offset() > i64::MAX as usize { return Err(Error::Bounds); }
+        if let Some(after) = query.after {
+            let id = self.bind(guid::format(after.id));
+            if query.order == RowOrder::Id {
+                self.sql.push_str(&format!(r#" AND "Id" > {}::uuid"#, id));
+            } else {
+                let version = self.bind(after.version.to_string());
+                let op = if query.order == RowOrder::VersionAsc { ">" } else { "<" };
+                self.sql.push_str(&format!(r#" AND ("Version" {} {}::bigint OR ("Version" = {}::bigint AND "Id" > {}::uuid))"#,
+                    op, version, version, id));
+            }
+        }
+        self.sql.push_str(match query.order {
+            RowOrder::Id => r#" ORDER BY "Id" ASC"#,
+            RowOrder::VersionAsc => r#" ORDER BY "Version" ASC, "Id" ASC"#,
+            RowOrder::VersionDesc => r#" ORDER BY "Version" DESC, "Id" ASC"#,
+        });
+        let limit = self.bind(page.size().to_string());
+        let offset = self.bind(page.offset().to_string());
+        self.sql.push_str(&format!(" LIMIT {}::bigint OFFSET {}::bigint", limit, offset));
+        Ok(())
+    }
+
+    fn run(self, db: &mut Client, ct: &Cancellation) -> Result<Rows, StoreError<Error>> {
+        let values: Vec<Option<&str>> = self.values.iter().map(|s| Some(s.as_str())).collect();
+        ct.check()?;
+        db.query(&self.sql, &values).map_err(StoreError::Backend)
+    }
 }
 
 impl<C: ReadCodec> ReadStore<C> {
@@ -58,6 +104,35 @@ impl<C: ReadCodec> ReadStore<C> {
         let version = rows.required(index, 1)?.parse::<i64>().map_err(|_| Error::InvalidData)?;
         let data = self.codec.decode(&rows.required(index, 2)?)?;
         Ok(Row { id, version, data })
+    }
+
+    fn matching(&self, filter: &RowFilter, count: bool) -> Statement {
+        let columns = if count { "count(*)".to_string() } else { format!(r#""Id", "Version", {}"#, self.field) };
+        let sql = format!("SELECT {} FROM {} WHERE TRUE", columns, self.table);
+        let mut stmt = Statement { sql, values: Vec::new() };
+        if self.retained { stmt.sql.push_str(r#" AND "DeletedAt" IS NULL"#); }
+        if let Some(id) = filter.id {
+            let param = stmt.bind(guid::format(id));
+            stmt.sql.push_str(&format!(r#" AND "Id" = {}::uuid"#, param));
+        }
+        for (bound, op) in [(filter.min_version, ">="), (filter.max_version, "<=")] {
+            if let Some(v) = bound {
+                let param = stmt.bind(v.to_string());
+                stmt.sql.push_str(&format!(r#" AND "Version" {} {}::bigint"#, op, param));
+            }
+        }
+        if let Some(test) = &filter.text {
+            // No LIKE patterns, regexes, case folding or normalization.
+            let field = format!(r#"{} COLLATE "C""#, self.field);
+            let condition = match test {
+                TextMatch::Exact(s) => format!("{} = {}::text", field, stmt.bind(s.clone())),
+                TextMatch::StartsWith(s) => format!("pg_catalog.strpos({}, {}::text) = 1", field, stmt.bind(s.clone())),
+                TextMatch::Contains(s) => format!("pg_catalog.strpos({}, {}::text) > 0", field, stmt.bind(s.clone())),
+            };
+            stmt.sql.push_str(" AND ");
+            stmt.sql.push_str(&condition);
+        }
+        stmt
     }
 
     fn write(&mut self, row: Row<C::Value>, only_newer: bool, ct: &Cancellation)
@@ -109,18 +184,20 @@ impl<C: ReadCodec> ReadRepository<C::Value, Error> for ReadStore<C> {
     }
 
     fn page(&mut self, page: Page, ct: &Cancellation) -> Result<Vec<Row<C::Value>>, StoreError<Error>> {
+        self.select(&RowQuery { filter: RowFilter::default(), order: RowOrder::Id, after: None, page }, ct)
+    }
+
+    fn count(&mut self, ct: &Cancellation) -> Result<u64, StoreError<Error>> {
+        self.count_matching(&RowFilter::default(), ct)
+    }
+}
+
+impl<C: ReadCodec> QueryableReadRepository<C::Value, Error> for ReadStore<C> {
+    fn select(&mut self, query: &RowQuery, ct: &Cancellation) -> Result<Vec<Row<C::Value>>, StoreError<Error>> {
         ct.check()?;
-        // Page checks usize multiplication; PostgreSQL LIMIT and OFFSET are signed.
-        if page.size() > i64::MAX as usize || page.offset() > i64::MAX as usize {
-            return Err(StoreError::Backend(Error::Bounds));
-        }
-        let size = page.size().to_string();
-        let offset = page.offset().to_string();
-        let visible = if self.retained { r#" WHERE "DeletedAt" IS NULL"# } else { "" };
-        let sql = format!(r#"SELECT "Id", "Version", {} FROM {}{}
-            ORDER BY "Id" LIMIT $1::bigint OFFSET $2::bigint"#, self.field, self.table, visible);
-        let params = [Some(size.as_str()), Some(offset.as_str())];
-        let rows = self.db.query(&sql, &params).map_err(StoreError::Backend)?;
+        let mut stmt = self.matching(&query.filter, false);
+        stmt.window(query).map_err(StoreError::Backend)?;
+        let rows = stmt.run(&mut self.db, ct)?;
         let mut page_rows = Vec::new();
         for i in 0..rows.len() {
             ct.check()?;
@@ -130,11 +207,9 @@ impl<C: ReadCodec> ReadRepository<C::Value, Error> for ReadStore<C> {
         Ok(page_rows)
     }
 
-    fn count(&mut self, ct: &Cancellation) -> Result<u64, StoreError<Error>> {
+    fn count_matching(&mut self, filter: &RowFilter, ct: &Cancellation) -> Result<u64, StoreError<Error>> {
         ct.check()?;
-        let visible = if self.retained { r#" WHERE "DeletedAt" IS NULL"# } else { "" };
-        let sql = format!("SELECT count(*) FROM {}{}", self.table, visible);
-        let rows = self.db.query(&sql, &[]).map_err(StoreError::Backend)?;
+        let rows = self.matching(filter, true).run(&mut self.db, ct)?;
         ct.check()?;
         rows.required(0, 0).map_err(StoreError::Backend)?.parse::<u64>()
             .map_err(|_| StoreError::Backend(Error::InvalidData))
@@ -220,4 +295,13 @@ impl<C: ReadCodec> ReadRepository<C::Value, Error> for RetainedStore<C> {
         self.inner.page(page, ct)
     }
     fn count(&mut self, ct: &Cancellation) -> Result<u64, StoreError<Error>> { self.inner.count(ct) }
+}
+
+impl<C: ReadCodec> QueryableReadRepository<C::Value, Error> for RetainedStore<C> {
+    fn select(&mut self, query: &RowQuery, ct: &Cancellation) -> Result<Vec<Row<C::Value>>, StoreError<Error>> {
+        self.inner.select(query, ct)
+    }
+    fn count_matching(&mut self, filter: &RowFilter, ct: &Cancellation) -> Result<u64, StoreError<Error>> {
+        self.inner.count_matching(filter, ct)
+    }
 }

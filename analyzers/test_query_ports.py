@@ -31,8 +31,8 @@ class Clients(unittest.TestCase):
         source = Source(clients.SRC.read_bytes())
         inventory = clients.inventory()
         self.assertEqual(Counter((gates, kind) for gates, kind, _ in inventory.values()), {
-            (('204',), 'допуск'): 11, (('204',), 'отказ'): 14,
-            (('212',), 'допуск'): 4, (('212',), 'отказ'): 6})
+            (('204',), 'допуск'): 16, (('204',), 'отказ'): 19,
+            (('212',), 'допуск'): 5, (('212',), 'отказ'): 9})
         functions = {name: fn for name, fn in source.functions.items() if fn.parent == source.tree.root_node}
         self.assertEqual({'query_port_' + name for name in functions}, set(inventory))
         for key, ((number,), kind, link) in inventory.items():
@@ -85,6 +85,33 @@ class Clients(unittest.TestCase):
 
 
 class QueryRead(unittest.TestCase):
+    def test_queryable_capabilities_belong_to_the_actual_receiver(self):
+        prefix = PREAMBLE + 'use dtf_seedworks::QueryableReadRepository as Search;'
+        args = 'v: &mut dyn View<i32,E>, s: &mut dyn Search<i32,E>, ct: &Token'
+        for body in ('s.get(id,ct)', 'View::count(s,ct)', 's.page(p,ct)', 's.count_matching(f,ct)',
+                     'Search::select(s,q,ct)', 'let view = &mut *s; view.select(q,ct)'):
+            with self.subTest(body=body):
+                self.assertEqual(query(body, args, prefix), [])
+        for body in ('v.count_matching(f,ct)', 'v.select(q,ct)', 'let view = v; view.select(q,ct)',
+                     'Search::select(v,q,ct)', 'View::select(s,q,ct)', 'other::Search::select(s,q,ct)',
+                     's.select(q,other)', 's.select(q)', 's.count_matching(f,ct,ct)'):
+            with self.subTest(body=body):
+                issue, = query(body, args, prefix)
+                self.assertEqual(issue['id'], 'QG204')
+        self.assertEqual(query('v.select(q,ct)', 'v:&mut dyn QueryableReadRepository<i32,E>,ct:&Cancellation',
+                               'use dtf_seedworks::*;'), [])
+
+    def test_live_query_preserves_the_port_and_both_tokens(self):
+        code = (clients.SRC.parents[2] / 'postgres/src/live_query.rt').read_text(encoding='utf-8')
+        self.assertEqual(scan(code, name='search'), [])
+        for call in ('view.select(query, ct)', 'view.count_matching(&query.filter, ct)'):
+            self.assertEqual(code.count(call), 1)
+            for value, reason in ((call.replace('view.', 'other.'), 'receiver'),
+                                  (call.replace(', ct)', ', other)'), 'cancellation')):
+                with self.subTest(value=value):
+                    issue, = scan(code.replace(call, value), name='search')
+                    self.assertIn(reason, issue['reasons'])
+
     def test_ufcs_generic_bounds_and_local_aliases(self):
         for receiver in ('view.count(ct)', 'View::count(view, ct)', 'Read::count(view, ct)',
                          '<Read as View<i32, E>>::count(view, ct)',

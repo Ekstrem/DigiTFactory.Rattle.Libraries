@@ -14,7 +14,8 @@ from .test_domain_types import cli
 
 ORIGINAL = ('IRepository', 'IReadRepository', 'IQueryRepository', 'ICommandRepository', 'IEventBus',
             'IAnemicModelRepository', 'ICommandDbContext', 'IBusAdapter', 'INotifier', 'IReadModelStore')
-PORTS = ('ModelRepository', 'ReadRepository', 'ReadModelStore', 'EventWriter', 'EventBusProducer')
+COMPILED_PORTS = ('ModelRepository', 'ReadRepository', 'ReadModelStore', 'EventWriter', 'EventBusProducer')
+PORTS = COMPILED_PORTS + ('QueryableReadRepository',)
 
 
 def inspect(code, filename='src/Example.Storage/lib.rt'):
@@ -48,13 +49,13 @@ class Clients(unittest.TestCase):
         self.assertEqual(exact('lib.rt'), [])
         self.assertEqual(exact('names.rt'), [(line, col, 'declaration', port) for line, col, port in zip(
             [*range(2, 12), *range(13, 18)], [11, 12, 11, 11, 12, 11, 12, 11, 11, 11, 11, 12, 10, 11, 12],
-            ORIGINAL + PORTS)])
+            ORIGINAL + COMPILED_PORTS)])
         self.assertEqual(exact('replacements.rt'), [(line, col, 'implementation', port) for line, col, port in zip(
-            [8, 20, 30, 40, 46], [24, 6, 6, 19, 13], PORTS)])
+            [8, 20, 30, 40, 46], [24, 6, 6, 19, 13], COMPILED_PORTS)])
 
     def test_changing_only_the_origin_of_each_trait_removes_all_impl_diagnostics(self):
         code = (clients.SRC / 'replacements.rt').read_text(encoding='utf-8')
-        self.assertEqual(hits(code), [('implementation', name) for name in PORTS])
+        self.assertEqual(hits(code), [('implementation', name) for name in COMPILED_PORTS])
         self.assertEqual(hits(code.replace('dtf_seedworks', 'another_platform')), [])
         legal = (clients.SRC / 'lib.rt').read_text(encoding='utf-8')
         self.assertEqual(hits(legal.replace('IRepositoryDto', 'IRepository')), [('declaration', 'IRepository')])
@@ -103,6 +104,8 @@ class Infrastructure(unittest.TestCase):
             use other::EventWriter;
             impl EventWriter<T, E> for T {}
             impl other::ReadRepository<T, E> for T {}
+            impl other::QueryableReadRepository<T, E> for T {}
+            impl crate::dtf_seedworks::QueryableReadRepository<T, E> for T {}
             impl crate::dtf_seedworks::ReadModelStore<T, E> for T {}
             mod local { use self::dtf_seedworks::ModelRepository as Port; impl Port<T,E> for T {} }
             mod sibling { impl EventBusProducer<T,E> for T {} }

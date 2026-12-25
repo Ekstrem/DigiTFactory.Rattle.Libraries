@@ -68,7 +68,8 @@ if (args[0] == "seed")
     var writer = new PostgresReadModelStore<TestContext, Projection>(view);
     if (!await writer.UpsertIfNewerAsync(new Projection { Id = id, Version = 42, Snapshot = payload }))
         throw new InvalidDataException("Initial projection was rejected");
-    Console.WriteLine("EF seed OK");
+    await Queries.Seed(connection);
+    Console.WriteLine("EF seed OK: 7 query rows");
     return;
 }
 
@@ -133,7 +134,8 @@ await using (var probe = await log.Database.BeginTransactionAsync())
 }
 if (await log.Events.CountAsync(e => e.CorrelationToken == first) != 1)
     throw new InvalidDataException("Duplicate token probe not rolled back");
-Console.WriteLine("EF verify OK: Full ES correlation 42/93/miss, duplicate accepted and rolled back");
+await Queries.Check(connection);
+Console.WriteLine("EF verify OK: Full ES correlation 42/93/miss, duplicate accepted and rolled back; IQueryable OK");
 
 void VerifyAggregate(string json, Guid aggregateId, long version, Guid token, string command, string subject, int count)
 {

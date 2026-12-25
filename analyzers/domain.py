@@ -9,7 +9,7 @@ INFRASTRUCTURE = (
     'std::fs', 'std::io', 'std::net', 'std::process', 'std::env', 'std::thread',
     'std::sync', 'std::cell', 'core::cell', 'core::sync', 'std::time::SystemTime', 'std::time::Instant',
     'dtf_eventbus', 'dtf_postgres', 'dtf_crosscutting', 'dtf_seedworks::ReadRepository',
-    'dtf_seedworks::ReadModelStore', 'dtf_seedworks::ModelRepository',
+    'dtf_seedworks::QueryableReadRepository', 'dtf_seedworks::ReadModelStore', 'dtf_seedworks::ModelRepository',
     'dtf_seedworks::EventWriter', 'dtf_seedworks::EventBusProducer',
 )
 LAYERS = {'application', 'domain_services', 'infrastructure', 'storage', 'api'}
