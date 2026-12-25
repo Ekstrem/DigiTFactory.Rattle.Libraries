@@ -11,6 +11,7 @@ CLIENTS = {
         'ConstrainedAnemicModel': '010', 'BatchAnemicModel': '010',
         'LedgerRoot': '013', 'AliasRoot': '013', 'PostedRoot': '013', 'ConstrainedRoot': '013',
         'LedgerValue': '014', 'EntryValueObject': '014',
+        'TypedAnemicModel': '010', 'TypedAggregateAnemicModel': '010', 'TypedRoot': '013', 'InheritedRoot': '013',
     },
     'controls': {
         'SnapshotAnemicModel': '010', 'AnemicModelEditor': '010',
@@ -22,6 +23,7 @@ CLIENTS = {
         'MissingAnemicModel': '010', 'DelegatedAnemicModel': '010',
         'MissingRoot': '013', 'DelegatedRoot': '013', 'ValueOnlyRoot': '013',
         'MissingValue': '014', 'MissingValueObject': '014',
+        'ContextValueOnlyRoot': '013', 'DelegatedContextAnemicModel': '010',
     },
 }
 

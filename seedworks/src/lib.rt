@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 
 mod characteristics;
+mod context;
 mod model;
 pub mod monads;
 mod notifier;
@@ -12,6 +13,8 @@ mod stages;
 
 pub use characteristics::{Aggregate, AggregateRoot, AnemicModel, CommandSubject, Entity,
     HasCorrelationToken, HasKey, HasNext, HasParent, HasPrevious, HasVersion, ReadModel, VersionedReadModel};
+pub use context::{ContextAggregate, ContextModel, ContextRoot, ContextValue, HasComplexKey,
+    Interaction, KeyedEvent, VersionedKey};
 pub use model::{BoundedContext, Command, ComplexKey, Context, Guid, Model, ValueObject, Values};
 pub use notifier::{ResultNotifier, ResultObservers};
 pub use operation::{AggregateResult, BusinessOperationAssertion, BusinessOperationSpecification,

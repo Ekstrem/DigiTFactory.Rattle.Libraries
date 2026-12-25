@@ -1,0 +1,29 @@
+#![dialect(Rust)]
+use dtf_seedworks::{Aggregate, AnemicModel, BoundedContext, CommandSubject, Context, ContextAggregate, ContextModel,
+    ContextValue, Guid, HasCorrelationToken, HasKey, HasVersion, ValueObject, Values};
+struct Counts;
+struct Remote;
+impl BoundedContext for Counts { fn description() -> Context { Context { name: "Counts", microservice_version: 1 } } }
+impl BoundedContext for Remote { fn description() -> Context { Counts::description() } }
+#[derive(Clone, PartialEq)]
+struct Total(i32);
+impl ValueObject for Total { fn context() -> Context { Counts::description() } }
+impl ContextValue<Remote> for Total {}
+impl ContextValue<Counts> for Total {}
+struct Account(Values<Total>);
+impl HasKey<u32> for Account { fn id(&self) -> u32 { 17 } }
+impl HasVersion<i64> for Account { fn version(&self) -> i64 { 42 } }
+impl HasCorrelationToken<Guid> for Account { fn correlation_token(&self) -> Guid { [3; 16] } }
+impl CommandSubject for Account {
+    fn command_name(&self) -> &str { "Set" }
+    fn subject_name(&self) -> &str { "actor" }
+}
+impl AnemicModel<u32, Total> for Account { fn values(&self) -> &Values<Total> { &self.0 } }
+impl Aggregate<u32, Total> for Account {}
+impl ContextModel<Remote, u32, Total> for Account {}
+impl ContextModel<Counts, u32, Total> for Account {}
+impl ContextAggregate<Remote, u32, Total> for Account {}
+fn accept(_: impl ContextAggregate<Counts, u32, Total>) {}
+pub fn probe() {
+    accept(Account(Values::new())); // reject
+}

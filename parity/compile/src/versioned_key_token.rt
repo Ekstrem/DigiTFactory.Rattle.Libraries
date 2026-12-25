@@ -1,0 +1,6 @@
+#![dialect(Rust)]
+use dtf_seedworks::{Guid, HasCorrelationToken, VersionedKey};
+fn with_token(_: impl HasCorrelationToken<Guid>) {}
+pub fn probe() {
+    with_token(VersionedKey::new(17u32, 42i64)); // reject
+}

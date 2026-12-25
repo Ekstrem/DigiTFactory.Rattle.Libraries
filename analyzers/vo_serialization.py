@@ -13,6 +13,7 @@ import sys
 from pathlib import Path
 from typing import NamedTuple
 
+from . import domain_types
 from .catalog import diagnostic
 from .resilience import FileTypes
 from .service_tree import sources
@@ -22,6 +23,7 @@ from .syntax import SCOPES, bare, children, field, join, parents, path, position
 SEED = 'dtf_seedworks::'
 WIRE = 'dtf_serialization::'
 VALUES, MODEL, EVENT, RESULT, VO = (SEED + n for n in ('Values', 'Model', 'DomainEvent', 'AggregateResult', 'ValueObject'))
+KEYED = SEED + 'KeyedEvent'
 SERIALIZER, SCALAR, JSON = (WIRE + n for n in ('Serializer', 'Scalar', 'json'))
 SINK = JSON + '::stringify'
 GLOBS = {name.rpartition('::')[2]: name.rpartition('::')[0]
@@ -38,11 +40,21 @@ def _raw(items):
 
 
 class _Types(FileTypes):
+    def __init__(self, source, nodes):
+        self.traits = domain_types.Traits.local(nodes)
+        self.values = self.traits.matching(VO)
+        self.ports = self.values | {KEYED}
+        super().__init__(source)
+
     def bound(self, items, seen):
-        return VO if any(self.nominal(item, seen) == VO for item in items) else ''
+        return VO if any(self.nominal(item, seen) in self.values for item in items) else ''
 
     def nominal(self, node, seen=(), *, owned=False):
         resolved = super().nominal(node, seen, owned=owned)
+        if node and node.type in ('type_identifier', 'generic_type', 'scoped_type_identifier',
+                                  'identifier', 'scoped_identifier'):
+            if name := self.traits.file_marker(node, resolved, self.ports):
+                return name
         if not resolved:
             return ''
         # Also recognize a module alias used in a second import and relevant
@@ -72,10 +84,8 @@ class _Types(FileTypes):
 class _Flow:
     def __init__(self, source, nodes):
         self.active = set(nodes)
-        self.types = _Types(source)
-        self.values = {VO, SCALAR} | {self.types.nominal(field(n, 'type')) for n in nodes
-                                     if n.type == 'impl_item' and self.types.nominal(field(n, 'trait')) == VO}
-        self.values.discard('')
+        self.types = _Types(source, nodes)
+        self.values = self.types.values | {SCALAR}
         self.members = {(owner, text(field(m, 'name'))): field(m, 'type')
                         for owner, item in self.types.structs.items() if field(item, 'body')
                         for m in children(field(item, 'body')) if m.type == 'field_declaration'}
@@ -110,9 +120,13 @@ class _Flow:
             declared = self.declared(field(pattern, 'type'))
             self.bind(field(pattern, 'pattern'), _Value(declared.kind, declared.raw or value.raw))
         elif pattern.type.endswith('_pattern'):
+            # bind() borrows through Option. Preserve the view when extracting
+            # Some(view), but don't infer types of unrelated tuple members.
+            some = pattern.type == 'tuple_struct_pattern' and path(field(pattern, 'type')) in ('Some', 'Option::Some')
+            view = value.kind == KEYED and (pattern.type == 'match_pattern' or some)
             for part in children(pattern):
                 if part not in (field(pattern, 'type'), field(pattern, 'condition')):
-                    self.bind(part, _Value(raw=value.raw))
+                    self.bind(part, value if view else _Value(raw=value.raw))
 
     def block(self, body, pattern=None, value=_Value()):
         self.scopes.append({})
@@ -159,7 +173,9 @@ class _Flow:
         if (owner == MODEL and method in ('empty', 'new', 'from_key', 'candidate', 'with')
                 or owner == RESULT and method in ('before', 'candidate')):
             return _Value(MODEL)
-        if owner == RESULT and method == 'event':
+        if owner == KEYED and method == 'bind' and not receiver and len(args) == 2:
+            return _Value(KEYED)  # A borrowed view; only event() exposes the DomainEvent.
+        if owner in (RESULT, KEYED) and method == 'event':
             return _Value(EVENT)
         if owner == VALUES and method in ('len', 'is_empty', 'contains_key', 'keys'):
             return _Value()

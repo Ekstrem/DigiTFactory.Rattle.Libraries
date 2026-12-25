@@ -22,8 +22,8 @@ class Info:
     delegated: set = member(default_factory=set)
 
 
-def _inspect(entries, sources, result):
-    names = domain_types._Names(entries, sources)
+def _inspect(entries, result):
+    names = domain_types._Names(entries)
     # The domain index knows the domain exports, not this additional service port.
     for scope in names.stars:
         key = join(scope, 'ResultNotifier')
@@ -114,7 +114,7 @@ def scan(sources):
     items = {file: list(domain_types._items(source)) for file, source in sources.items() if not generated(source)}
     for modules in domain_types._crates(items):
         entries = [(file, join(prefix, module(n)), n) for file, prefix in modules.items() for n in items[file]]
-        _inspect(entries, sources, result)
+        _inspect(entries, result)
     for info in result.values():
         info.diagnostics.sort(key=lambda d: (d['line'], d['column']))
     return result

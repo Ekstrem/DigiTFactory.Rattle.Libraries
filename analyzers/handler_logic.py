@@ -5,6 +5,7 @@ suffixes are naming conventions, not semantic type tests. No macro expansion,
 cross-file inference, general control flow or rules about every occurrence of if.
 """
 
+from . import domain_types
 from .catalog import diagnostic
 from .construction import FLAT, REGISTRATIONS, SKIPS
 from .infrastructure import product_items
@@ -19,9 +20,8 @@ OPERATION = LIB + 'AggregateOperation'
 STAGES = {OPERATION, LIB + 'CommandChecks', LIB + 'StateStart', LIB + 'StateChecks'}
 STEPS = {*REGISTRATIONS, *SKIPS, 'finish'}
 SPECS = {LIB + 'BusinessOperation' + kind for kind in ('Specification', 'Validator', 'Assertion')}
-MARKERS = {LIB + kind for kind in ('AnemicModel', 'AggregateRoot')}
 EXPORTS = {_name.rpartition('::')[2] for _name in {MODEL, RESULT, CHECK, RULES, FLAT, LIB + 'load',
-                                                  *STAGES, *SPECS, *MARKERS}}
+                                                  *STAGES, *SPECS}} | domain_types.MARKERS
 FAMILY = ('Root', 'State', 'AnemicModel')
 BUILDERS = ('RootBuilder', 'StateBuilder', 'ModelBuilder', 'AggregateBuilder')
 SETTERS = {'with_root', 'with_state', 'WithRoot', 'WithState'}
@@ -36,11 +36,14 @@ def _leaf(name):
 
 class _Types(FileTypes):
     def __init__(self, source):
+        nodes = list(product_items(source.tree.root_node))
+        self.traits = domain_types.Traits.local(nodes)
+        self.models = self.traits.matching(domain_types.MODEL, domain_types.ROOT) | {MODEL}
         super().__init__(source)
-        self.specs, self.models = set(SPECS), {MODEL}
+        self.specs = set(SPECS)
         self.builders, self.inherent = set(), set()
         inherent = []
-        for item in product_items(source.tree.root_node):
+        for item in nodes:
             if item.type != 'impl_item':
                 continue
             owner, trait = self.nominal(field(item, 'type')), self.nominal(field(item, 'trait'))
@@ -48,8 +51,6 @@ class _Types(FileTypes):
                 continue
             if trait in SPECS:
                 self.specs.add(owner)
-            if trait in MARKERS:
-                self.models.add(owner)
             if field(item, 'trait') is None:
                 inherent.append((owner, item))
         for owner, item in inherent:
@@ -64,8 +65,9 @@ class _Types(FileTypes):
         return name in self.models or _leaf(name).endswith(FAMILY)
 
     def bound(self, items, seen):
-        traits = set(self.nominal(item, seen) for item in items) & SPECS
-        return min(traits) if traits else ''
+        items = list(items)
+        specs = {self.nominal(item, seen) for item in items} & SPECS
+        return min(specs or {self.traits.file_name(item) for item in items} & self.models, default='')
 
     def nominal(self, node, seen=(), *, owned=False):
         resolved = super().nominal(node, seen, owned=owned)
@@ -73,6 +75,8 @@ class _Types(FileTypes):
         if not name or node.type not in ('identifier', 'type_identifier', 'generic_type', 'scoped_type_identifier',
                                          'scoped_identifier', 'generic_type_with_turbofish'):
             return resolved
+        if marked := self.traits.file_marker(node, resolved, self.models):
+            return marked
         head = name.partition('::')[0]
         if resolved.startswith(LIB) and head in ('crate', 'self', 'super') and self.source.resolve(node) == resolved:
             return ''

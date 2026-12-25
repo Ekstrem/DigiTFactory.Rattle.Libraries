@@ -40,3 +40,8 @@ impl ValueMarker for RemoteAmount {
 impl LedgerValue {
     pub fn create_instance(amount: i32) -> Self { Self(amount) }
 }
+
+pub trait TypedAnemicModel<C: dtf_seedworks::BoundedContext, V: dtf_seedworks::ContextValue<C>>: dtf_seedworks::ContextModel<C, Guid, V> {}
+pub trait TypedAggregateAnemicModel<C: dtf_seedworks::BoundedContext, V: dtf_seedworks::ContextValue<C>>: dtf_seedworks::ContextAggregate<C, Guid, V> {}
+pub trait TypedRoot<C: dtf_seedworks::BoundedContext>: dtf_seedworks::ContextRoot<C> {}
+pub trait InheritedRoot<C: dtf_seedworks::BoundedContext>: TypedRoot<C> {}

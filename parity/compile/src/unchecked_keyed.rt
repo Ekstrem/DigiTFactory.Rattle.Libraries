@@ -1,0 +1,11 @@
+#![dialect(Rust)]
+use dtf_seedworks::{AggregateResult, BoundedContext, Context, ContextValue, KeyedEvent, ValueObject};
+struct Counts;
+impl BoundedContext for Counts { fn description() -> Context { Context { name: "Counts", microservice_version: 1 } } }
+#[derive(Clone, PartialEq)]
+struct Total(i32);
+impl ValueObject for Total { fn context() -> Context { Counts::description() } }
+impl ContextValue<Counts> for Total {}
+fn probe(result: &AggregateResult<Total>) {
+    let _ = KeyedEvent::<Counts, u32, Total>::bind(result.event(), 17); // reject
+}

@@ -14,17 +14,26 @@ MODEL = 'dtf_seedworks::AnemicModel'
 AGGREGATE = 'dtf_seedworks::Aggregate'
 ROOT = 'dtf_seedworks::AggregateRoot'
 VALUE = 'dtf_seedworks::ValueObject'
+CONTEXT_MODEL = 'dtf_seedworks::ContextModel'
+CONTEXT_AGGREGATE = 'dtf_seedworks::ContextAggregate'
+CONTEXT_ROOT = 'dtf_seedworks::ContextRoot'
+CONTEXT_VALUE = 'dtf_seedworks::ContextValue'
 SPECIFICATION = 'dtf_seedworks::BusinessOperationSpecification'
 VALIDATOR = 'dtf_seedworks::BusinessOperationValidator'
 ASSERTION = 'dtf_seedworks::BusinessOperationAssertion'
 ROLES = {'command': VALIDATOR, 'state': ASSERTION}
-SUPERS = {AGGREGATE: MODEL, ROOT: VALUE, 'dtf_seedworks::Entity': VALUE,
-          VALIDATOR: SPECIFICATION, ASSERTION: SPECIFICATION}
-MARKERS = {name.split('::')[-1] for name in {*SUPERS, *SUPERS.values()}}
+# Nominal edges only. The compiler checks the arguments, including agreement on C.
+SUPERS = {AGGREGATE: (MODEL,), ROOT: (VALUE,), 'dtf_seedworks::Entity': (VALUE,),
+          CONTEXT_MODEL: (MODEL,), CONTEXT_AGGREGATE: (AGGREGATE, CONTEXT_MODEL),
+          CONTEXT_ROOT: (ROOT, CONTEXT_VALUE), CONTEXT_VALUE: (VALUE,),
+          'dtf_seedworks::HasComplexKey': ('dtf_seedworks::HasKey', 'dtf_seedworks::HasVersion'),
+          VALIDATOR: (SPECIFICATION,), ASSERTION: (SPECIFICATION,)}
+MARKERS = {name.split('::')[-1] for name in set(SUPERS).union(*SUPERS.values())}
 GUID = 'dtf_seedworks::Guid'
-EXPORTS = MARKERS | {'Guid', 'AggregateResult', 'SpecificationFailure', 'Outcome', 'Check'}
+EXPORTS = MARKERS | {'Guid', 'AggregateResult', 'SpecificationFailure', 'Outcome', 'Check', 'KeyedEvent'}
 IMPLEMENTATION = {'implementation', 'Implementation'}
 TYPES = ('struct_item', 'enum_item', 'trait_item')
+ITEMS = (*TYPES, 'impl_item', 'type_item', 'mod_item', 'use_declaration', 'function_item', 'extern_crate_declaration')
 CELLS = {f'{lib}::cell::{name}' for lib in ('std', 'core') for name in ('Cell', 'RefCell', 'UnsafeCell')}
 
 
@@ -97,8 +106,7 @@ class TypeInfo:
 
 def _items(source):
     for node in walk(source.tree.root_node):
-        if node.type in (*TYPES, 'impl_item', 'type_item', 'mod_item', 'use_declaration', 'function_item') and not any(
-                p.type in ('block', 'trait_item', 'impl_item') for p in parents(node)):
+        if node.type in ITEMS and not any(p.type in ('block', 'trait_item', 'impl_item') for p in parents(node)):
             yield node
 
 
@@ -145,24 +153,32 @@ def _crates(items):
 class _Names:
     """Keep crate-local symbols separate from external SeedWorks names, even under aliases."""
 
-    def __init__(self, entries, sources):
+    def __init__(self, entries):
         self.locals = set()
         self.aliases = {}
         self.stars = set()
-        imported = set()
-        for file, scope, item in entries:
+        globs = []
+        for _, scope, item in entries:
             name = join(scope, path(field(item, 'name')))
             if item.type in (*TYPES, 'mod_item'):
                 self.locals.add(name)
             elif item.type == 'type_item':
                 self.aliases[name] = self.nominal(field(item, 'type'))
-            elif item.type == 'use_declaration' and scope not in imported:
-                imported.add(scope)
-                for alias, full in sources[file].imports.get(item.parent, {}).items():
-                    if full != alias:
+            elif item.type == 'extern_crate_declaration':
+                crate = path(field(item, 'name'))
+                self.aliases[join(scope, path(field(item, 'alias')) or crate)] = '::' + crate
+            elif item.type == 'use_declaration':
+                arg = field(item, 'argument')
+                for alias, full in uses(arg):
+                    if text(arg).startswith('::'):
+                        full = '::' + full
+                    if alias == '*':
+                        globs.append((scope, full))
+                    elif full != alias:
                         self.aliases[join(scope, alias)] = full
-                if 'dtf_seedworks' in sources[file].globs.get(item.parent, ()):
-                    self.stars.add(scope)
+        # A renamed library glob works in either declaration order. A local
+        # module or another crate renamed to dtf_seedworks cannot grant markers.
+        self.stars = {scope for scope, target in globs if self.qualify(scope, target) == 'dtf_seedworks'}
 
     @staticmethod
     def nominal(node):
@@ -170,6 +186,8 @@ class _Names:
         if node is None or node.type not in ('type_identifier', 'scoped_type_identifier', 'generic_type'):
             return ''
         raw = path(node)
+        if text(node).startswith('::'):
+            return '::' + raw
         head = raw.partition('::')[0]
         if any(path(field(p, 'name')) == head for parent in parents(node)
                if (params := field(parent, 'type_parameters')) for p in children(params)):
@@ -208,6 +226,8 @@ class _Names:
         relative = False
         seen = set()
         while raw:
+            if raw.startswith('::'):
+                return raw[2:]
             head, _, tail = raw.partition('::')
             if head == 'crate':
                 relative = True
@@ -215,6 +235,8 @@ class _Names:
                 continue
             if head in ('self', 'super'):
                 relative = True
+                while scope.rpartition('::')[2].startswith('#'):
+                    scope = scope.rpartition('::')[0]
                 if head == 'super':
                     scope = scope.rpartition('::')[0]
                     if not scope:
@@ -235,9 +257,70 @@ class _Names:
                 scope, raw = local, tail
             elif scope in self.stars and head in EXPORTS:
                 return join('dtf_seedworks', raw)
+            elif scope.rpartition('::')[2].startswith('#'):
+                scope = scope.rpartition('::')[0]  # Enclosing lexical scope of a file-local block.
             else:
                 return join(scope, raw) if relative else raw
         return ''
+
+
+class Traits(_Names):
+    """Positive, nominal impls and supertraits, shared by domain and file-local checks."""
+
+    def __init__(self, entries):
+        super().__init__(entries)
+        self.bases = defaultdict(set, {name: set(bases) for name, bases in SUPERS.items()})
+        self.value_impls = set()
+        for _, scope, item in entries:
+            if item.type == 'trait_item':
+                name = join(scope, path(field(item, 'name')))
+                self.bases[name].update(self.resolve(scope, n) for n in supertraits(item))
+            elif item.type == 'impl_item' and field(item, 'trait') and not any(c.type == '!' for c in item.children):
+                owner = self.resolve(scope, field(item, 'type'))
+                if owner:
+                    base = self.resolve(scope, field(item, 'trait'))
+                    self.bases[owner].add(base)
+                    if base == VALUE:
+                        self.value_impls.add(owner)
+
+    @staticmethod
+    def _scope(node):
+        # A local declaration is visible throughout its own block, never its siblings.
+        blocks = [f'#{p.start_byte}' for p in parents(node) if p.type == 'block']
+        return join('crate', module(node), *reversed(blocks))
+
+    @classmethod
+    def local(cls, nodes):
+        # Respect the caller's product/test boundary. Do not join unrelated files.
+        return cls([(None, cls._scope(n), n) for n in nodes if n.type in ITEMS and
+                    (n.parent.type in ('source_file', 'block') or n.parent.parent.type == 'mod_item')])
+
+    def ancestors(self, name):
+        visited, pending = set(), list(self.bases.get(name, ()))
+        while pending:
+            node = pending.pop()
+            if node and node not in visited:
+                visited.add(node)
+                pending.extend(self.bases.get(node, ()))
+        return visited
+
+    @staticmethod
+    def _local_name(name):
+        # Match FileTypes' local names without turning a local facsimile into the library.
+        return name if name.startswith('crate::dtf_seedworks::') else name.removeprefix('crate::')
+
+    def matching(self, *roots):
+        return set(roots) | {self._local_name(name) for name in self.bases if not self.ancestors(name).isdisjoint(roots)}
+
+    def file_name(self, node):
+        raw = path(node) if node.type in ('identifier', 'scoped_identifier') else self.nominal(node)
+        return self._local_name(self.qualify(self._scope(node), raw))
+
+    def file_marker(self, node, resolved, known):
+        # A local declaration or imported lookalike can hide a marked name.
+        # Keep FileTypes' inference for type parameters and other expressions.
+        name = self.file_name(node)
+        return name if name in known or (resolved in known and '::' in name) else ''
 
 
 def _public(item):
@@ -317,14 +400,12 @@ def _exposure(names, scope, item):
 
 
 def _inspect(entries, sources, result, modules):
-    names = _Names(entries, sources)
+    names = Traits(entries)
+    ancestors = names.ancestors
     specs = {}
     for file, prefix in modules.items():
         info = result[file]
         info.names, info.prefix, info.specifications = names, prefix, specs
-    bases = defaultdict(set)
-    for name, parent in SUPERS.items():
-        bases[name].add(parent)
     declarations, surfaces, functions = [], [], []
     methods = defaultdict(list)
     for file, scope, item in entries:
@@ -332,9 +413,7 @@ def _inspect(entries, sources, result, modules):
             at = field(item, 'name')
             name = join(scope, path(at))
             declarations.append((file, name, at, item))
-            if item.type == 'trait_item':
-                bases[name].update(names.resolve(scope, n) for n in supertraits(item))
-            else:
+            if item.type != 'trait_item':
                 surfaces.append((file, scope, item, name))
         elif item.type == 'function_item':
             functions.append((file, scope, item, '', ''))
@@ -344,24 +423,13 @@ def _inspect(entries, sources, result, modules):
             if not owner or any(c.type == '!' for c in item.children):
                 continue
             interface = names.resolve(scope, trait)
-            if trait:
-                bases[owner].add(interface)
-            else:
+            if not trait:
                 surfaces.append((file, scope, item, owner))
             for fn in children(field(item, 'body')):
                 if fn.type == 'function_item':
                     functions.append((file, scope, fn, owner, interface))
                     if not trait:
                         methods[owner].append((scope, fn))
-
-    def ancestors(name):
-        visited, pending = set(), list(bases[name])
-        while pending:
-            node = pending.pop()
-            if node and node not in visited:
-                visited.add(node)
-                pending.extend(bases[node])
-        return visited
 
     members = defaultdict(list)
     for file, scope, fn, owner, interface in functions:
@@ -386,7 +454,7 @@ def _inspect(entries, sources, result, modules):
                         issues.add(f'state in field {label}')
                     elif public or kind == 'enum_item':
                         issues.add(f'exposed input {label}')
-                    elif vo != 'dtf_serialization::Scalar' and VALUE not in ancestors(vo):
+                    elif vo != 'dtf_serialization::Scalar' and vo not in names.value_impls:
                         issues.add(f'input {label} has no verified owned ValueObject type')
                 if name in specs:
                     raise ValueError(f'{file}: ambiguous specification declaration {name}')
@@ -421,7 +489,10 @@ def _inspect(entries, sources, result, modules):
             code, need = '016', VALIDATOR if rule.endswith('Validator') else ASSERTION
         else:
             continue
-        if need not in traits:
+        # A supertrait is an obligation, not the concrete impl required by
+        # QG014. QG015 still guards all values, including derived markers.
+        verified = name in names.value_impls if need == VALUE else need in traits
+        if not verified:
             findings.append(diagnostic('QG' + code, f'{rule} requires {need}',
                                        rule=rule, required=need, **position(at)))
 
@@ -440,7 +511,7 @@ def _inspect(entries, sources, result, modules):
                 if param.type != 'parameter':
                     continue
                 vo = names.resolve(scope, field(param, 'type'))
-                if specs[owner].roles != {'command'} or (vo != 'dtf_serialization::Scalar' and VALUE not in ancestors(vo)):
+                if specs[owner].roles != {'command'} or (vo != 'dtf_serialization::Scalar' and vo not in names.value_impls):
                     specs[owner].issues.add(f'invalid input to {path(field(fn, "name"))}')
         info.returns[fn] = names.resolve(scope, field(fn, 'return_type')) == construction.RESULT
         invalid = not info.returns[fn] or _async(fn)

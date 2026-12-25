@@ -164,6 +164,47 @@ def distinct_cases(cases, mapped):
             require(mapped[key] == f'serialization::{fmt}_when_{case}', f'Wrong format or payload: {key}')
 
 
+def context_controls(workflow, partial, probes, types):
+    """The typed SeedWorks profile is additional evidence, not more xUnit cases."""
+    require('analyzers.test_context_markers' in workflow.split(), 'Missing context marker test suite')
+    for gate, accepted, rejected, markers_ok, markers_bad in [
+            ('010', ['typed_model'], ['foreign_context_model', 'foreign_context_aggregate'],
+             ['TypedAnemicModel', 'TypedAggregateAnemicModel'], ['DelegatedContextAnemicModel']),
+            ('013', ['typed_root'], ['foreign_context_root'], ['TypedRoot', 'InheritedRoot'], ['ContextValueOnlyRoot']),
+            ('112', ['keyed_result'], ['unchecked_keyed', 'foreign_keyed_event'], [], []),
+            ('705', ['stream_revision', 'keyed_result'], ['versioned_key_token', 'wrong_aggregate_id', 'replace_aggregate_id'], [], [])]:
+        for table, prefix, positive, negative in [(probes, 'compile', accepted, rejected),
+                                                   (types, 'analyze', markers_ok, markers_bad)]:
+            for kind, group in [('допуск', positive), ('отказ', negative)]:
+                for key in group:
+                    require(key in table and gate in table[key][0] and table[key][1] == kind and
+                            partial.get(gate, [])[1:].count(f'{prefix}::{key}') == 1,
+                            f'Missing typed QG-{gate} {prefix} witness: {key}')
+    for path, required in {
+        'analyzers/test_context_markers.py': ['def test_' + name + '(self):' for name in (
+            'context_model_and_aggregate_supertraits', 'context_root_is_not_context_value',
+            'context_value_requires_real_value_object', 'context_aggregate_keeps_factory_and_model_checks',
+            'handler_recognizes_inherited_context_markers', 'query_rejects_context_write_ports_and_keyed_event',
+            'serialization_tracks_context_values_and_borrowed_event')],
+        'compat/results/dotnet/Program.cs': ['if (args is ["--keys"])', 'Keys.Print();'],
+        'compat/results/dotnet/Keys.cs': ['IComplexKey<string, uint> key = new TenantKey(',
+            'IAggregateRoot<Alpha> root = new Root(17);', 'IAnemicModel<Alpha, string> model = aggregate;',
+            'IDomainEvent<Alpha, string> ev = new TenantEvent(model.Id, envelope, command,',
+            'Enum.GetValues<InteractionOfBoundedContextsEnum>()'],
+        'compat/results/src/main.rt': ['assert_eq!(mode, "--keys");', 'keys::print_keys();'],
+        'compat/results/src/keys.rt': ['show_key(&key);', 'show_aggregate(&account);',
+            'KeyedEvent::<Alpha, String, Units>::bind(event, account.id()).unwrap()',
+            'VersionedKey::capture(&keyed)', 'Interaction::from_code(value).unwrap()'],
+        'compat/results/verify.py': ["verify_keys(label, subprocess.check_output([*command, '--keys']",
+            'zip_longest(rows, KEY_ROWS)', 'SeedWorks keys OK: .NET and Rattle; generic key, typed aggregate, distinct AggregateId, 8 interactions'],
+        'compat/results/test_verify.py': ['def test_every_key_field_and_row_is_required(self):',
+            'def test_event_id_and_version_cannot_replace_their_typed_or_command_counterparts(self):',
+            'def test_main_requires_both_key_probes(self):'],
+    }.items():
+        text = (ROOT / path).read_text(encoding='utf-8')
+        require(all(fragment in text for fragment in required), f'Missing SeedWorks context control: {path}')
+
+
 def report(cases, gates, diagnostics):
     evidence = json.loads((HERE / 'evidence.json').read_text(encoding='utf-8'))
     mapped, partial = evidence['tests'], evidence['partial_gates']
@@ -681,6 +722,7 @@ def report(cases, gates, diagnostics):
         require([line.strip() for line in workflow.splitlines()].count(command) == 1, f'Missing CI command: {command}')
     for source in ('src/main.rt', 'dotnet/Program.cs', 'dotnet/Reference.csproj', 'verify.py', 'test_verify.py'):
         require((ROOT / 'compat/results' / source).is_file(), f'Missing decision control: {source}')
+    context_controls(workflow, partial, probes, types)
     require({k: kind for k, (numbers, kind, _) in probes.items() if '018' in numbers} == {
         'typed_rules': 'допуск', 'warning_validator': 'допуск', 'success_for_rejection': 'отказ',
         'success_for_typed_failure': 'отказ', 'pass_for_assertion_failure': 'отказ'}, 'Wrong QG-018 controls')
@@ -720,6 +762,15 @@ def report(cases, gates, diagnostics):
         'Ошибки выражены через Result/Option вместо исключений. Проверки .NET-эталонов не засчитаны.', '',
         '[Реестр публичных типов](surface.md) ведётся отдельно: запись о типе не означает перенос всех его методов. '
         'Проверка по метаданным шести собранных библиотек не зависит от того, вызывают ли их тесты.', '',
+        'Дополнительная [сверка SeedWorks](../compat/results/verify.py) запускает [.NET](../compat/results/dotnet/Keys.cs) '
+        'и [Rattle](../compat/results/src/keys.rt) с `--keys`: 11 строк на реализацию. Пара без токена, '
+        'агрегат со строковым ключом, событие с отдельными Guid и AggregateId, восемь типов взаимодействия. '
+        'Проверки [маркеров](../analyzers/test_context_markers.py) не определяют соответствие бизнес-ключа потоку. ' +
+        ', '.join(link('seedworks::' + key) for key in (
+            'versioned_key_works_without_a_correlation_token', 'versioned_key_can_borrow_and_move_nonclone_fields',
+            'typed_root_and_model_keep_the_same_context_and_metadata', 'keyed_event_retains_both_identifiers_and_the_original_decision',
+            'keyed_event_checks_wire_name_and_version_even_with_explicit_markers',
+            'interaction_codes_match_the_declared_order_and_reject_unknown_values')), '',
         'CI требует **146 исходных случаев через VSTest**: [105 Roslyn](../compat/analyzers/verify.py), '
         '[5 PostgreSQL и 3 InMemory](../compat/postgres/verify.py), [15 Employee, 4 Testing, 8 VO и 6 EventBus.Serialization]'
         '(../compat/original/verify.py). Сверяются полные имена с аргументами в представлении xUnit, уникальные исполнения '

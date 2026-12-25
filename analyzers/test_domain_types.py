@@ -53,13 +53,15 @@ class DomainPackage(unittest.TestCase):
 
 class Clients(DomainPackage):
     def test_marker_clients_and_precise_type_names(self):
-        hits = self.check_package(markers, 29, 10)
+        hits = self.check_package(markers, 35, 12)
         self.assertEqual([(file, d['id'], d['line'], d['column'], d['rule']) for file, d in hits], [
             ('foreign.rt', 'QG010', 3, 11, 'ForeignAnemicModel'), ('foreign.rt', 'QG013', 4, 11, 'ForeignRoot'),
             ('foreign.rt', 'QG014', 7, 12, 'ForeignValue'), ('missing.rt', 'QG010', 3, 11, 'MissingAnemicModel'),
             ('missing.rt', 'QG010', 4, 11, 'DelegatedAnemicModel'), ('missing.rt', 'QG013', 6, 11, 'MissingRoot'),
             ('missing.rt', 'QG013', 7, 11, 'DelegatedRoot'), ('missing.rt', 'QG013', 8, 11, 'ValueOnlyRoot'),
-            ('missing.rt', 'QG014', 11, 12, 'MissingValue'), ('missing.rt', 'QG014', 14, 10, 'MissingValueObject')])
+            ('missing.rt', 'QG014', 11, 12, 'MissingValue'), ('missing.rt', 'QG014', 14, 10, 'MissingValueObject'),
+            ('missing.rt', 'QG013', 16, 11, 'ContextValueOnlyRoot'),
+            ('missing.rt', 'QG010', 17, 11, 'DelegatedContextAnemicModel')])
         for _, d in hits:
             name = {'QG010': 'AnemicModel', 'QG013': 'AggregateRoot', 'QG014': 'ValueObject'}[d['id']]
             self.assertEqual(d['required'], 'dtf_seedworks::' + name)

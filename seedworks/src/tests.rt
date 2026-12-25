@@ -843,3 +843,121 @@ fn empty_delta_does_not_determine_event_cardinality() {
         assert!(event.changes().is_empty());
     }
 }
+
+#[test]
+fn versioned_key_works_without_a_correlation_token() {
+    use crate::{HasComplexKey, HasKey, HasVersion, VersionedKey};
+    struct Revision(String, u32);
+    impl HasKey<String> for Revision { fn id(&self) -> String { self.0.clone() } }
+    impl HasVersion<u32> for Revision { fn version(&self) -> u32 { self.1 } }
+    impl HasComplexKey<String, u32> for Revision {}
+    let revision = Revision("tenant/17".to_string(), u32::MAX);
+    let key = VersionedKey::capture(&revision);
+    assert_eq!(key.id(), revision.0);
+    assert_eq!(key.version(), u32::MAX);
+    assert_ne!(key, VersionedKey::new(revision.id(), 0));
+    assert_eq!(key.into_parts(), (revision.0, revision.1));
+}
+
+#[test]
+fn versioned_key_can_borrow_and_move_nonclone_fields() {
+    struct Id(i32);
+    struct Revision(i64);
+    let key = crate::VersionedKey::new(Id(17), Revision(i64::MIN));
+    let (a, b) = key.parts();
+    assert_eq!((a.0, b.0), (17, i64::MIN));
+    let (a, b) = key.into_parts();
+    assert_eq!((a.0, b.0), (17, i64::MIN));
+}
+
+struct LocalContext;
+impl crate::BoundedContext for LocalContext { fn description() -> Context { Field::context() } }
+impl crate::ContextValue<LocalContext> for Field {}
+
+#[test]
+fn typed_root_and_model_keep_the_same_context_and_metadata() {
+    use crate::{AggregateRoot, ContextModel, ContextRoot, ContextValue, Guid};
+    #[derive(Clone, PartialEq)]
+    struct Root(i32);
+    impl ValueObject for Root { fn context() -> Context { Field::context() } }
+    impl ContextValue<LocalContext> for Root {}
+    impl AggregateRoot for Root {}
+    impl ContextRoot<LocalContext> for Root {}
+    fn inspect<R: ContextRoot<LocalContext>, M: ContextModel<LocalContext, Guid, Field>>(_: &R, model: &M) {
+        assert_eq!(R::context(), Field::context());
+        assert_eq!(model.id(), [1; 16]);
+        assert_eq!(model.version(), 50);
+        assert_eq!(model.correlation_token(), [7; 16]);
+        assert_eq!(model.command_name(), "Change");
+        assert_eq!(model.subject_name(), "service");
+        assert_eq!(model.values().get("n"), Some(&Some(Field::Number(12))));
+    }
+    let (_, next) = pair();
+    inspect(&Root(17), &next);
+}
+
+#[test]
+fn keyed_event_retains_both_identifiers_and_the_original_decision() {
+    use crate::{HasCorrelationToken, HasKey, HasVersion, KeyedEvent, VersionedKey};
+    struct BusinessKey(String);
+    let (old, next) = pair();
+    let check = |_: &Model<Field>, _: &Model<Field>| Check::Warn("review".to_string());
+    let result = commit(&old, &next, Rules::one(&check), Rules::skip());
+    let event = result.event().unwrap();
+    let view = KeyedEvent::<LocalContext, BusinessKey, Field>::bind(event, BusinessKey("tenant/17".to_string())).unwrap();
+    assert!(std::ptr::eq(view.event(), event));
+    assert_eq!(view.aggregate_id().0, "tenant/17");
+    assert_eq!(view.id(), [1; 16]);
+    assert_eq!(view.version(), 42);
+    assert_eq!(view.correlation_token(), [7; 16]);
+    assert_eq!(view.event().outcome(), Outcome::WithWarnings);
+    assert_eq!(view.event().reason(), "review");
+    assert_eq!(view.event().changes(), result.changes());
+    let acted = VersionedKey::capture(&view);
+    assert_eq!(acted, VersionedKey::capture(event));
+    assert_eq!(acted, VersionedKey::capture(&event.acted_on_key()));
+    assert_ne!(acted, VersionedKey::capture(&event.recorded_key()));
+    let other_token = ComplexKey::new(event.id(), event.version(), [8; 16]);
+    assert_ne!(other_token, event.acted_on_key());
+    assert_eq!(VersionedKey::capture(&other_token), acted);
+}
+
+#[test]
+fn keyed_event_checks_wire_name_and_version_even_with_explicit_markers() {
+    use crate::{BoundedContext, ContextValue, KeyedEvent};
+    struct WrongName;
+    struct WrongVersion;
+    impl BoundedContext for WrongName {
+        fn description() -> Context { Context { name: "Other", microservice_version: 3 } }
+    }
+    impl BoundedContext for WrongVersion {
+        fn description() -> Context { Context { name: "ITest", microservice_version: 4 } }
+    }
+    impl ContextValue<WrongName> for Field {}
+    impl ContextValue<WrongVersion> for Field {}
+    let (old, next) = pair();
+    let accepted = commit(&old, &next, Rules::skip(), Rules::skip());
+    let event = accepted.event().unwrap();
+    assert!(KeyedEvent::<WrongName, u32, Field>::bind(event, 17).is_none());
+    assert!(KeyedEvent::<WrongVersion, u32, Field>::bind(event, 17).is_none());
+    let view = KeyedEvent::<LocalContext, u32, Field>::bind(event, 17).unwrap();
+    assert_eq!(view.event().outcome(), Outcome::Success);
+    let deny = |_: &Model<Field>, _: &Model<Field>| Check::Block("deny".to_string());
+    let rejected = commit(&old, &next, Rules::one(&deny), Rules::skip());
+    assert!(rejected.event().and_then(|e| KeyedEvent::<LocalContext, u32, Field>::bind(e, 17)).is_none());
+}
+
+#[test]
+fn interaction_codes_match_the_declared_order_and_reject_unknown_values() {
+    use crate::Interaction;
+    let kinds = [Interaction::SharedKernel, Interaction::Partners, Interaction::ClientSuppliers,
+        Interaction::Conformist, Interaction::AntiCorruptionLayer, Interaction::OpenHostService,
+        Interaction::PublishedLanguage, Interaction::SeparateWays];
+    for (index, kind) in kinds.iter().enumerate() {
+        assert_eq!(kind.code(), index as i32);
+        assert_eq!(Interaction::from_code(index as i32), Some(*kind));
+    }
+    for unknown in [i32::MIN, -1, 8, 256, i32::MAX] {
+        assert_eq!(Interaction::from_code(unknown), None);
+    }
+}

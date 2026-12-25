@@ -149,6 +149,11 @@ static class Program
 
     static void Main(string[] args)
     {
+        if (args is ["--keys"])
+        {
+            Keys.Print();
+            return;
+        }
         if (args.Length != 0)
         {
             if (args[0] != "--surface" || args.Length != 7) throw new ArgumentException("Expected six source assemblies");

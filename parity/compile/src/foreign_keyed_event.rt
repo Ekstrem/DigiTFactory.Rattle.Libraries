@@ -1,0 +1,15 @@
+#![dialect(Rust)]
+use dtf_seedworks::{BoundedContext, Context, ContextValue, KeyedEvent, ValueObject};
+struct Counts;
+struct Remote;
+impl BoundedContext for Counts { fn description() -> Context { Context { name: "Counts", microservice_version: 1 } } }
+impl BoundedContext for Remote { fn description() -> Context { Counts::description() } }
+#[derive(Clone, PartialEq)]
+struct Total(i32);
+impl ValueObject for Total { fn context() -> Context { Counts::description() } }
+impl ContextValue<Remote> for Total {}
+impl ContextValue<Counts> for Total {}
+fn accept(_: KeyedEvent<'_, Counts, u32, Total>) {}
+fn probe(keyed: KeyedEvent<'_, Remote, u32, Total>) {
+    accept(keyed); // reject
+}

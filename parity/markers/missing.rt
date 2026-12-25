@@ -12,3 +12,6 @@ pub struct MissingValue(i32);
 
 #[derive(Clone, PartialEq)]
 pub enum MissingValueObject { Pending, Final }
+
+pub trait ContextValueOnlyRoot<C: dtf_seedworks::BoundedContext>: dtf_seedworks::ContextValue<C> {}
+pub trait DelegatedContextAnemicModel<C: dtf_seedworks::BoundedContext, T: dtf_seedworks::ContextModel<C, Guid, V>, V: dtf_seedworks::ContextValue<C>> {}

@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 
 //! Differential SeedWorks probe. The counters belong only to this test client.
+mod keys;
 use std::cell::Cell;
 use dtf_seedworks::{AggregateOperation, AggregateResult, BusinessOperationAssertion,
     BusinessOperationSpecification, BusinessOperationValidator, Check, Command, Context,
@@ -144,6 +145,13 @@ fn exercise(a: char, b: char, c: char, d: char) {
 }
 
 fn main() {
+    let mut args = std::env::args().skip(1);
+    if let Some(mode) = args.next() {
+        assert_eq!(mode, "--keys");
+        assert!(args.next().is_none());
+        keys::print_keys();
+        return;
+    }
     let cases = ['P', 'W', 'E'];
     for a in cases {
         for b in cases {

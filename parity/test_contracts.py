@@ -31,9 +31,28 @@ class CompilerControls(unittest.TestCase):
 
     def test_each_gate_has_both_controls(self):
         controls = inventory()
-        for gate in ('011', '016', '017', '018', '023', '105', '112', '201', '303', '304', '311'):
+        for gate in ('010', '011', '013', '016', '017', '018', '023', '105', '112', '201', '303', '304', '311', '705'):
             self.assertEqual({kind for gates, kind, _ in controls.values() if gate in gates},
                              {'допуск', 'отказ'})
+
+    def test_context_controls_require_the_exact_missing_role_or_type(self):
+        self.assertTrue(help_link('705').endswith('/07-crosscutting.md#qg-705'))
+        for name, message, marker in [
+                ('foreign_context_root', "`Total` doesn't implement `ContextRoot<Counts>`", 'Counts'),
+                ('foreign_context_model', "`Snapshot` doesn't implement `ContextModel<Counts, u32, Total>`", 'Counts'),
+                ('foreign_context_aggregate', "`Account` doesn't implement `ContextAggregate<Counts, u32, Total>`", 'ContextAggregate'),
+                ('foreign_keyed_event', 'expected `KeyedEvent<Counts, u32, Total>`, found `KeyedEvent<Remote, u32, Total>`', 'Remote'),
+                ('unchecked_keyed', 'expected `&DomainEvent<Total>`, found `Option<&DomainEvent<Total>>`', 'Option'),
+                ('replace_aggregate_id', '`&mut KeyedEvent<Counts, u32, Total>` has no visible field `aggregate_id`', 'aggregate_id'),
+                ('wrong_aggregate_id', 'expected `i64`, found `u32`', 'u32'),
+                ('versioned_key_token', "`VersionedKey<u32, i64>` doesn't implement `HasCorrelationToken<[u8; 16]>`", '[u8; 16]')]:
+            line = location(name)
+            log = f'error: {message}\n --> parity/compile/src/{name}.rt:{line}:12\n'
+            with self.subTest(name=name):
+                self.assertTrue(correct_failure(name, 1, log))
+                for bad in (log.replace(marker, 'Other'), log.replace(name, 'other'), log.replace(f':{line}:', ':2:'),
+                            log + 'error: syntax\n'):
+                    self.assertFalse(correct_failure(name, 1, bad))
 
     def test_storage_needs_exact_marker_context_and_observer(self):
         for name, owner, trait in [

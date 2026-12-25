@@ -1,0 +1,92 @@
+//! Context-specific contracts extend the original untyped ports without changing storage keys.
+use crate::{Aggregate, AggregateRoot, AnemicModel, BoundedContext, ComplexKey, DomainEvent, Guid,
+    HasCorrelationToken, HasKey, HasVersion, Model, ValueObject};
+use std::marker::PhantomData;
+
+/// IComplexKey<TKey, TVersion> does not imply a correlation token.
+pub trait HasComplexKey<K, T>: HasKey<K> + HasVersion<T> {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VersionedKey<K, T> { id: K, version: T }
+
+impl<K, T> VersionedKey<K, T> {
+    pub fn new(id: K, version: T) -> Self { Self { id, version } }
+
+    /// Project only the two components, even when the source has a token.
+    pub fn capture(key: &impl HasComplexKey<K, T>) -> Self {
+        Self::new(key.id(), key.version())
+    }
+
+    pub fn parts(&self) -> (&K, &T) { (&self.id, &self.version) }
+    pub fn into_parts(self) -> (K, T) { (self.id, self.version) }
+}
+
+impl<K: Clone, T> HasKey<K> for VersionedKey<K, T> { fn id(&self) -> K { self.id.clone() } }
+impl<K, T: Clone> HasVersion<T> for VersionedKey<K, T> { fn version(&self) -> T { self.version.clone() } }
+impl<K: Clone, T: Clone> HasComplexKey<K, T> for VersionedKey<K, T> {}
+impl HasComplexKey<Guid, i64> for ComplexKey {}
+impl<V> HasComplexKey<Guid, i64> for DomainEvent<V> {}
+
+/// Explicit opt-in. Equal wire descriptors alone do not implement another context's traits.
+pub trait ContextValue<C: BoundedContext>: ValueObject {}
+pub trait ContextRoot<C: BoundedContext>: AggregateRoot + ContextValue<C> {}
+pub trait ContextModel<C: BoundedContext, K, V: ContextValue<C>>: AnemicModel<K, V> {}
+pub trait ContextAggregate<C: BoundedContext, K, V: ContextValue<C>>: Aggregate<K, V> + ContextModel<C, K, V> {}
+
+impl<C: BoundedContext, V: ContextValue<C>> ContextModel<C, Guid, V> for Model<V> {}
+
+/// A borrowed IDomainEvent<TContext, TKey> view. The extra application key is
+/// neither a replacement for the Guid nor an additional persisted event field.
+pub struct KeyedEvent<'a, C: BoundedContext, K, V: ContextValue<C>> {
+    event: &'a DomainEvent<V>,
+    aggregate_id: K,
+    context: PhantomData<C>,
+}
+
+impl<'a, C: BoundedContext, K, V: ContextValue<C>> KeyedEvent<'a, C, K, V> {
+    /// The caller owns the mapping to its application key. Never infer it from the token.
+    pub fn bind(event: &'a DomainEvent<V>, aggregate_id: K) -> Option<Self> {
+        if event.context() != C::description() { return None; }
+        Some(Self { event, aggregate_id, context: PhantomData::<C> })
+    }
+
+    pub fn aggregate_id(&self) -> &K { &self.aggregate_id }
+    pub fn event(&self) -> &'a DomainEvent<V> { self.event }
+}
+
+impl<'a, C: BoundedContext, K, V: ContextValue<C>> HasKey<Guid> for KeyedEvent<'a, C, K, V> {
+    fn id(&self) -> Guid { self.event.id() }
+}
+impl<'a, C: BoundedContext, K, V: ContextValue<C>> HasVersion<i64> for KeyedEvent<'a, C, K, V> {
+    fn version(&self) -> i64 { self.event.version() }
+}
+impl<'a, C: BoundedContext, K, V: ContextValue<C>> HasCorrelationToken<Guid> for KeyedEvent<'a, C, K, V> {
+    fn correlation_token(&self) -> Guid { self.event.command().correlation_token }
+}
+impl<'a, C: BoundedContext, K, V: ContextValue<C>> HasComplexKey<Guid, i64> for KeyedEvent<'a, C, K, V> {}
+
+/// Definition.InteractionOfBoundedContextsEnum. This classifies a relationship;
+/// it does not install a transport, publish events or grant access to data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Interaction {
+    SharedKernel, Partners, ClientSuppliers, Conformist, AntiCorruptionLayer,
+    OpenHostService, PublishedLanguage, SeparateWays,
+}
+
+impl Interaction {
+    pub fn code(self) -> i32 {
+        match self {
+            Self::SharedKernel => 0, Self::Partners => 1, Self::ClientSuppliers => 2,
+            Self::Conformist => 3, Self::AntiCorruptionLayer => 4, Self::OpenHostService => 5,
+            Self::PublishedLanguage => 6, Self::SeparateWays => 7,
+        }
+    }
+
+    pub fn from_code(code: i32) -> Option<Self> {
+        match code {
+            0 => Some(Self::SharedKernel), 1 => Some(Self::Partners), 2 => Some(Self::ClientSuppliers),
+            3 => Some(Self::Conformist), 4 => Some(Self::AntiCorruptionLayer), 5 => Some(Self::OpenHostService),
+            6 => Some(Self::PublishedLanguage), 7 => Some(Self::SeparateWays), _ => None,
+        }
+    }
+}

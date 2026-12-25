@@ -1,0 +1,74 @@
+//! External consumers: a string business key and the Guid stream key are distinct.
+use dtf_seedworks::{Aggregate, AggregateRoot, AnemicModel, BoundedContext, Check, Command, CommandSubject,
+    Context, ContextAggregate, ContextModel, ContextRoot, ContextValue, Guid, HasComplexKey, HasCorrelationToken,
+    HasKey, HasVersion, Interaction, KeyedEvent, Model, Rules, ValueObject, Values, VersionedKey, commit};
+use dtf_serialization::guid::format as guid;
+
+struct Alpha;
+impl BoundedContext for Alpha {
+    fn description() -> Context { Context { name: "Alpha", microservice_version: 1 } }
+}
+
+#[derive(Clone, PartialEq)]
+struct Units(i32);
+impl ValueObject for Units { fn context() -> Context { Alpha::description() } }
+impl ContextValue<Alpha> for Units {}
+impl AggregateRoot for Units {}
+impl ContextRoot<Alpha> for Units {}
+
+struct Account { key: String, snapshot: Model<Units> }
+impl HasKey<String> for Account { fn id(&self) -> String { self.key.clone() } }
+impl HasVersion<i64> for Account { fn version(&self) -> i64 { self.snapshot.key().version } }
+impl HasCorrelationToken<Guid> for Account {
+    fn correlation_token(&self) -> Guid { self.snapshot.key().correlation_token }
+}
+impl CommandSubject for Account {
+    fn command_name(&self) -> &str { self.snapshot.command_name() }
+    fn subject_name(&self) -> &str { self.snapshot.subject_name() }
+}
+impl AnemicModel<String, Units> for Account {
+    fn values(&self) -> &Values<Units> { self.snapshot.values() }
+}
+impl Aggregate<String, Units> for Account {}
+impl ContextModel<Alpha, String, Units> for Account {}
+impl ContextAggregate<Alpha, String, Units> for Account {}
+
+fn show_key(key: &impl HasComplexKey<String, u32>) {
+    println!("key|{}|{}|no-token", key.id(), key.version());
+}
+
+fn show_aggregate(account: &impl ContextAggregate<Alpha, String, Units>) {
+    fn root(_: &impl ContextRoot<Alpha>) {}
+    let n = account.values().get("n").unwrap().as_ref().unwrap();
+    root(n);
+    assert_eq!(account.correlation_token(), [3; 16]);
+    println!("aggregate|{}|{}|{}|{}|{}|{}", Alpha::description().name, account.id(), account.version(),
+        account.command_name(), account.subject_name(), n.0);
+}
+
+pub fn print_keys() {
+    let key = VersionedKey::new("tenant/17".to_string(), u32::MAX);
+    show_key(&key);
+    let snapshot = Model::new([1; 16], Command { version: 42, correlation_token: [3; 16],
+        name: "Previous".to_string(), subject: "prior".to_string() }, Values::new()).with("n", Some(Units(17)));
+    let account = Account { key: key.id(), snapshot };
+    show_aggregate(&account);
+    let next = account.snapshot.candidate(Command { version: 93, correlation_token: [2; 16],
+        name: "Set".to_string(), subject: "actor".to_string() }).with("n", Some(Units(23)));
+    let warn = |_: &Model<Units>, _: &Model<Units>| Check::Warn("review".to_string());
+    let decision = commit(&account.snapshot, &next, Rules::one(&warn), Rules::skip());
+    let event = decision.event().unwrap();
+    let keyed = KeyedEvent::<Alpha, String, Units>::bind(event, account.id()).unwrap();
+    assert!(std::ptr::eq(keyed.event(), event));
+    let stream = VersionedKey::capture(&keyed);
+    assert_eq!(stream, VersionedKey::capture(&event.acted_on_key()));
+    let command = keyed.event().command();
+    let changed = keyed.event().changes().get("n").unwrap().as_ref().unwrap();
+    println!("event|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}", keyed.event().context().name,
+        keyed.aggregate_id(), guid(stream.id()), stream.version(), guid(keyed.correlation_token()),
+        command.version, command.name, command.subject, keyed.event().outcome(), keyed.event().reason(), changed.0);
+    for value in 0..8 {
+        let kind = Interaction::from_code(value).unwrap();
+        println!("interaction|{}|{:?}", kind.code(), kind);
+    }
+}

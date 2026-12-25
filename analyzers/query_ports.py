@@ -24,7 +24,7 @@ TOKEN = 'dtf_seedworks::Cancellation'
 FORBIDDEN = {
     'dtf_seedworks::' + name for name in ('ModelRepository', 'EventWriter', 'ReadModelStore', 'EventBusProducer',
                                          'Aggregate', 'AggregateOperation', 'AggregateResult', 'AnemicModel',
-                                         'Model', 'DomainEvent')
+                                         'ContextAggregate', 'ContextModel', 'Model', 'DomainEvent', 'KeyedEvent')
 } | POSTGRES_VIEWS | {'dtf_eventbus::AggregateProvider', 'dtf_eventbus::CommandQueue', 'dtf_eventbus::InMemoryBus',
      'dtf_eventbus::registry::Registry'}
 SEED_NAMES = {s.split('::')[-1] for s in FORBIDDEN | READ_PORTS | {TOKEN} if s.startswith('dtf_seedworks::')}

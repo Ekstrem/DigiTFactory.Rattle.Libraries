@@ -161,3 +161,33 @@ pub fn result_command(old: &Model<Scalar>, next: &Model<Scalar>) -> AggregateRes
 pub fn result_skip(old: &Model<Scalar>, next: &Model<Scalar>) -> AggregateResult<Scalar> {
     AggregateOperation::commit(old, next).without_validation()
 }
+
+use dtf_seedworks::{AggregateRoot, ContextModel, ContextRoot, ContextValue, Guid, HasCorrelationToken,
+    HasKey, HasVersion, KeyedEvent, VersionedKey};
+
+#[derive(Clone, PartialEq)]
+pub struct Total(i32);
+impl Total { pub fn create_instance(amount: i32) -> Self { Self(amount) } }
+impl ValueObject for Total { fn context() -> Context { Counts::description() } }
+impl ContextValue<Counts> for Total {}
+impl AggregateRoot for Total {}
+impl ContextRoot<Counts> for Total {}
+
+pub fn typed_root(amount: i32) {
+    fn accept(_: impl ContextRoot<Counts>) {}
+    accept(Total::create_instance(amount));
+}
+
+pub fn typed_model(snapshot: Model<Total>) -> Guid {
+    fn id_of(model: impl ContextModel<Counts, Guid, Total>) -> Guid { model.id() }
+    id_of(snapshot)
+}
+
+pub fn keyed_result(result: &AggregateResult<Total>, aggregate_id: String) -> Option<(Guid, i64, Guid, String)> {
+    let view = KeyedEvent::<Counts, String, Total>::bind(result.event()?, aggregate_id)?;
+    Some((view.id(), view.version(), view.correlation_token(), view.aggregate_id().clone()))
+}
+
+pub fn stream_revision(event: &DomainEvent<Scalar>) -> VersionedKey<Guid, i64> {
+    VersionedKey::capture(event)
+}

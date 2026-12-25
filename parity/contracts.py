@@ -31,7 +31,10 @@ def missing_trait(client, trait):
 
 
 REJECT = {
+    'foreign_context_model': ('010', missing_trait('Snapshot', 'ContextModel<Counts, u32, Total>')),
+    'foreign_context_aggregate': ('010', missing_trait('Account', 'ContextAggregate<Counts, u32, Total>')),
     'mutate_model': ('011', r'^`&mut Model<Scalar>` has no visible field `values`$'),
+    'foreign_context_root': ('013', missing_trait('Total', 'ContextRoot<Counts>')),
     'validator_as_assertion': ('016', r"^`CommandOnly` doesn't implement `BusinessOperationAssertion<Scalar>`$"),
     'assertion_as_validator': ('016', r"^`StateOnly` doesn't implement `BusinessOperationValidator<Scalar>`$"),
     'missing_command': ('017', ARITY),
@@ -55,6 +58,8 @@ REJECT = {
     'unchecked_durable': ('112', EVENT),
     'rejected_publish': ('112', r'expected .*DomainEvent.*, found .*\[String\]'),
     'manual_event': ('112', MANUAL), 'manual_local': ('112', MANUAL),
+    'unchecked_keyed': ('112', r'^expected `&DomainEvent<Total>`, found `Option<&DomainEvent<Total>>`$'),
+    'foreign_keyed_event': ('112', r"^expected `KeyedEvent<(?:'_?, )?Counts, u32, Total>`, found `KeyedEvent<(?:'_?, )?Remote, u32, Total>`$"),
     'command_without_request': ('201', REQUEST_BOUND),
     'query_without_request': ('201', REQUEST_BOUND),
     'request_without_command_role': ('201', missing_trait('PlainCommand', 'CommandRequest')),
@@ -69,8 +74,13 @@ REJECT = {
     'foreign_handler_marker': ('304', missing_trait('OtherHandler', 'DomainEventHandler<Counts>')),
     'missing_projection_observer': ('304', missing_trait('MarkerOnly', 'EventObserver<Scalar, Error>')),
     'raw_changes': ('311', r'expected .*Json.*, found .*(?:BTreeMap|Values)'),
+    'versioned_key_token': ('705', missing_trait('VersionedKey<u32, i64>', r'HasCorrelationToken<(?:Guid|\[u8; 16\])>')),
+    'wrong_aggregate_id': ('705', r'^expected `i64`, found `u32`$'),
+    'replace_aggregate_id': ('705', r"^`&mut KeyedEvent<(?:'_?, )?Counts, u32, Total>` has no visible field `aggregate_id`$"),
 }
 ACCEPT = {
+    'typed_model': ('010',), 'typed_root': ('013',),
+    'keyed_result': ('112', '705'), 'stream_revision': ('705',),
     'replace_amount': ('011',),
     'typed_rules': ('016', '018', '023'),
     'result_state': ('023',), 'result_command': ('023',), 'result_skip': ('023',),

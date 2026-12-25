@@ -1,6 +1,6 @@
 # Namespace without DigiTFactory.Libraries. | CLR names | status | local declarations | limits
 SeedWorks.Characteristics|ComplexKey IComplexKey|Профиль|seedworks/model:ComplexKey|Guid, версия потока и токен. Различать ключи до и после записи.
-SeedWorks.Characteristics|IComplexKey`2|Пробел|-|Нет обобщённого комплексного ключа для произвольных типов.
+SeedWorks.Characteristics|IComplexKey`2|Профиль|seedworks/context:HasComplexKey seedworks/context:VersionedKey|Обобщённая пара id и версии без обязательного токена. По значению — Clone, иначе заимствование или перенос компонентов.
 SeedWorks.Characteristics|ICommandSubject|Профиль|seedworks/characteristics:CommandSubject|Метаданные команды; без автоматической проверки доверенности субъекта.
 SeedWorks.Characteristics|ICommandToAggregate Versioning|Профиль|seedworks/model:Command|Метка Unix ms и токен передаются явно; не генерирует часы.
 SeedWorks.Characteristics|IHasCorrelationToken IHasCorrelationToken`1|Профиль|seedworks/characteristics:HasCorrelationToken|Guid в модели, обобщённый trait для других типов.
@@ -9,10 +9,10 @@ SeedWorks.Characteristics|IHasVersion IHasVersion`1|Профиль|seedworks/cha
 SeedWorks.Characteristics|IHasNext`1 IHasParent`1 IHasPrevious`1|Профиль|seedworks/characteristics:HasNext seedworks/characteristics:HasParent seedworks/characteristics:HasPrevious|Связи по ключам, не обход графа.
 SeedWorks.Characteristics|IHasValueObjects|Профиль|seedworks/model:Model seedworks/model:Values|Явная карта значений, не произвольное извлечение из объекта.
 SeedWorks.Definition|BoundedContext`1 BoundedContextDescription`1 IBoundedContext IBoundedContextDescription|Замена|seedworks/model:BoundedContext seedworks/model:Context|Явные имя и версия вместо reflection имени типа и Assembly.Major.
-SeedWorks.Definition|InteractionOfBoundedContextsEnum|Пробел|-|Нет перечисления взаимодействий ограниченных контекстов.
+SeedWorks.Definition|InteractionOfBoundedContextsEnum|Профиль|seedworks/context:Interaction|Восемь имён и кодов 0–7. Неизвестный код не принимается; классификация, не регистрация интеграции.
 SeedWorks.Events|CommandToAggregate|Профиль|seedworks/model:Command|Имя, субъект, версия и токен обязательны как поля; генерация вне домена.
 SeedWorks.Events|DomainEvent`1 IDomainEvent`1|Профиль|seedworks/operation:DomainEvent|Событие принятого решения. Конструктор скрыт, BC задаёт тип VO.
-SeedWorks.Events|IDomainEvent`2|Пробел|-|Нет отдельного AggregateId произвольного типа наряду с Guid Id.
+SeedWorks.Events|IDomainEvent`2|Профиль|seedworks/context:KeyedEvent seedworks/operation:DomainEvent|Заимствованное событие с отдельным AggregateId типа K и явной привязкой к BC. Соответствие ключей задаёт приложение, дополнительный ключ не сериализуется.
 SeedWorks.Events|DomainEventNotifier`2|Замена|seedworks/notifier:ResultNotifier seedworks/notifier:ResultObservers|Декоратор через композицию, не базовый класс.
 SeedWorks.Events|IDomainEventHandler`1|Профиль|seedworks/lib:DomainEventHandler seedworks/lib:EventObserver|Маркер контекста и отдельный синхронный обработчик.
 SeedWorks.Events|IAsyncDomainEventHandler`1|Профиль|seedworks/lib:AsyncDomainEventHandler eventbus/registry:Registry|Последовательный await каждого durable, привязка к маркеру BC. Передаваемый Future вместо горячего Task, E для отмены и отказа.
@@ -33,9 +33,10 @@ SeedWorks.Serialization|IValueObjectTypeRegistry ValueObjectTypeRegistry|Зам�
 SeedWorks.TacticalPatterns|Aggregate`1 AggregateBusinessOperation`2 IAggregateBusinessOperation`1 IBoundedContextScope`1 IBusinessOperationValidator`1|Стенд|testing/migration:Scope testing/migration:ModelValidator|Операции по имени и проверка прежней модели; не production API AggregateOperation.
 SeedWorks.TacticalPatterns|IValidator`1 IBusinessEntityValidator`1|Пробел|-|Отдельный интерфейс ValidateModel для сущностей не заменён двухмодельными спецификациями.
 SeedWorks.TacticalPatterns|AggregateOperation`1 CommandValidationBuilder`2 StateValidationBuilder`2|Профиль|seedworks/stages:AggregateOperation seedworks/stages:CommandChecks seedworks/stages:StateChecks|Поэтапная регистрация и явные пропуски; только Model, не произвольная реализация IAnemicModel.
-SeedWorks.TacticalPatterns|AnemicModel`1 IAnemicModel`1 IAnemicModel`2|Профиль|seedworks/model:Model seedworks/characteristics:AnemicModel|Обобщённый trait и снимок с ключом Guid; версии i64.
+SeedWorks.TacticalPatterns|AnemicModel`1 IAnemicModel`1 IAnemicModel`2|Профиль|seedworks/model:Model seedworks/characteristics:AnemicModel seedworks/context:ContextModel|Обобщённый trait и снимок с ключом Guid; версии i64. Тип C связывается через ContextValue для семейства VO.
 SeedWorks.TacticalPatterns|CommandHandlerNoAggregateAttribute ICommandHandler IQueryHandler|Замена|seedworks/request:CommandRequest seedworks/request:QueryRequest|Роли запросов и правила анализатора application; исключение задаётся через --no-aggregate.
-SeedWorks.TacticalPatterns|IAggregate`1 IAggregate`2 IAggregateRoot`1|Профиль|seedworks/characteristics:Aggregate seedworks/characteristics:AggregateRoot|Маркеры; у корня нет параметра BC, нет разрешения по имени.
+SeedWorks.TacticalPatterns|IAggregate`1 IAggregate`2|Профиль|seedworks/context:ContextAggregate seedworks/context:ContextModel|Маркер модели с параметрами BC, ключа и VO. Не требует реализации роли корня самим агрегатом.
+SeedWorks.TacticalPatterns|IAggregateRoot`1|Профиль|seedworks/context:ContextRoot seedworks/context:ContextValue|Корень — VO конкретного BC, не обязан иметь ключ. Старый AggregateRoot сам по себе не связывает BC.
 SeedWorks.TacticalPatterns|IAggregateProvider`1 IAggregateProvider`2 IAggregateProviderWithCompletion`1 IAggregateProviderWithCompletion`2|Профиль|eventbus/provider:AggregateProvider eventbus/delivery:Completion|Загрузка, решение, наблюдение, одноразовое завершение; не контейнер произвольных агрегатов.
 SeedWorks.TacticalPatterns|IAnemicModelRepository`2|Профиль|seedworks/repository:ModelRepository seedworks/repository:load|История, префикс и токен для Guid. Version::Expected отдельно проверяет текущую голову.
 SeedWorks.TacticalPatterns|IEntity IEntity`1|Профиль|seedworks/characteristics:Entity|Явный тип ключа и роль VO.

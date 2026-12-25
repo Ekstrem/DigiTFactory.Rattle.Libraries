@@ -1,0 +1,26 @@
+#![dialect(Rust)]
+use dtf_seedworks::{AnemicModel, BoundedContext, CommandSubject, Context, ContextModel, ContextValue,
+    Guid, HasCorrelationToken, HasKey, HasVersion, ValueObject, Values};
+struct Counts;
+struct Remote;
+impl BoundedContext for Counts { fn description() -> Context { Context { name: "Counts", microservice_version: 1 } } }
+impl BoundedContext for Remote { fn description() -> Context { Counts::description() } }
+#[derive(Clone, PartialEq)]
+struct Total(i32);
+impl ValueObject for Total { fn context() -> Context { Counts::description() } }
+impl ContextValue<Remote> for Total {}
+impl ContextValue<Counts> for Total {}
+struct Snapshot(Values<Total>);
+impl HasKey<u32> for Snapshot { fn id(&self) -> u32 { 17 } }
+impl HasVersion<i64> for Snapshot { fn version(&self) -> i64 { 42 } }
+impl HasCorrelationToken<Guid> for Snapshot { fn correlation_token(&self) -> Guid { [3; 16] } }
+impl CommandSubject for Snapshot {
+    fn command_name(&self) -> &str { "Set" }
+    fn subject_name(&self) -> &str { "actor" }
+}
+impl AnemicModel<u32, Total> for Snapshot { fn values(&self) -> &Values<Total> { &self.0 } }
+impl ContextModel<Remote, u32, Total> for Snapshot {}
+fn accept(_: impl ContextModel<Counts, u32, Total>) {}
+pub fn probe() {
+    accept(Snapshot(Values::new())); // reject
+}
