@@ -1,0 +1,147 @@
+#![dialect(Rust)]
+
+//! Opt-in, single-issuer JWT profile. No discovery, token issuance, or dynamic key selection.
+use dtf_crosscutting::health::HealthChecks;
+use dtf_crosscutting::http::Response;
+use dtf_seedworks::Cancellation;
+use dtf_serialization::json::{self, Json};
+use std::collections::BTreeMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+unsafe extern "C" {
+    fn dtf_bearer_open(der: &[u8]) -> *mut u8;
+    fn dtf_bearer_close(key: *mut u8);
+    fn dtf_bearer_verify(key: *mut u8, header: &[u8], payload: &[u8], signature: &[u8], out: &mut [u8]) -> i32;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ConfigError { Issuer, Audience, PublicKey, NoProbes }
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Denied { Unauthenticated, Forbidden }
+
+pub struct Principal { subject: String }
+impl Principal {
+    pub fn subject(&self) -> &str { &self.subject }
+}
+
+pub struct Verifier {
+    key: *mut u8,
+    issuer: String,
+    audience: String,
+}
+
+impl Drop for Verifier {
+    fn drop(&mut self) {
+        // Unique owned JWK returned by dtf_bearer_open, never shared externally.
+        unsafe { dtf_bearer_close(self.key); }
+    }
+}
+
+fn identifier(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 256 && value.bytes().all(|b| b.is_ascii_graphic())
+}
+
+fn scope_token(value: &str) -> bool {
+    identifier(value) && !value.contains('"') && !value.contains('\\')
+}
+
+fn date(value: &Json) -> Option<u64> {
+    match value {
+        Json::Number(n) => n.parse::<u64>().ok().filter(|v| *v <= 253402300799),
+        _ => None,
+    }
+}
+
+fn valid(fields: &BTreeMap<String, Json>, issuer: &str, audience: &str, now: u64) -> bool {
+    if !matches!(fields.get("iss"), Some(Json::String(value)) if value == issuer) { return false; }
+    let accepted = match fields.get("aud") {
+        Some(Json::String(value)) => value == audience,
+        Some(Json::Array(values)) => values.iter().all(|v| matches!(v, Json::String(s) if identifier(s)))
+            && values.iter().any(|v| matches!(v, Json::String(s) if s == audience)),
+        _ => false,
+    };
+    if !accepted || !matches!(fields.get("exp").and_then(date), Some(exp) if now < exp) { return false; }
+    for name in ["nbf", "iat"] {
+        if let Some(value) = fields.get(name) {
+            if !matches!(date(value), Some(t) if t <= now) { return false; }
+        }
+    }
+    true
+}
+
+impl Verifier {
+    /// Only a trusted DER SubjectPublicKeyInfo (RSA, 2048..4096 bits). Never read from the token.
+    pub fn rs256(public_key: &[u8], issuer: &str, audience: &str) -> Result<Self, ConfigError> {
+        if !identifier(issuer) { return Err(ConfigError::Issuer); }
+        if !identifier(audience) { return Err(ConfigError::Audience); }
+        let key = unsafe { dtf_bearer_open(public_key) };
+        if key.is_null() { return Err(ConfigError::PublicKey); }
+        Ok(Self { key, issuer: issuer.to_string(), audience: audience.to_string() })
+    }
+
+    fn verified(&self, authorization: &str) -> Option<BTreeMap<String, Json>> {
+        if authorization.len() > 8192 { return None; }
+        let (scheme, token) = authorization.split_once(' ')?;
+        if !scheme.eq_ignore_ascii_case("Bearer") { return None; }
+        let (header, rest) = token.split_once('.')?;
+        let (payload, signature) = rest.split_once('.')?;
+        for segment in [header, payload, signature] {
+            if segment.is_empty() || !segment.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+                return None;
+            }
+        }
+        let mut bytes = vec![0u8; payload.len()];
+        // Synchronous FFI; all inputs are borrowed, output is bounded and disjoint.
+        let n = unsafe { dtf_bearer_verify(self.key, header.as_bytes(), payload.as_bytes(), signature.as_bytes(), &mut bytes) };
+        if n <= 0 || n as usize > bytes.len() { return None; }
+        let text = std::str::from_utf8(&bytes[..n as usize]).ok()?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+        match json::parse(text).ok()? {
+            Json::Object(fields) if valid(&fields, &self.issuer, &self.audience, now) => Some(fields),
+            _ => None,
+        }
+    }
+
+    /// One complete Authorization value and one scope chosen by the server, not by the caller's payload.
+    pub fn authorize(&self, authorization: Option<&str>, required: &str) -> Result<Principal, Denied> {
+        let fields = authorization.and_then(|header| self.verified(header)).ok_or(Denied::Unauthenticated)?;
+        let subject = match fields.get("sub") {
+            Some(Json::String(s)) if identifier(s) => s,
+            _ => return Err(Denied::Unauthenticated),
+        };
+        let granted = match fields.get("scope") {
+            None => false,
+            Some(Json::String(s)) if s.split(' ').all(scope_token) => s.split(' ').any(|item| item == required),
+            _ => return Err(Denied::Unauthenticated),
+        };
+        if !scope_token(required) || !granted { return Err(Denied::Forbidden); }
+        Ok(Principal { subject: subject.clone() })
+    }
+}
+
+/// A separate opt-in HTTP profile. Existing /hc-only hosts keep their routes.
+pub struct Gate<'a> {
+    verifier: Verifier,
+    health: HealthChecks<'a, ()>,
+}
+
+impl<'a> Gate<'a> {
+    pub fn new(verifier: Verifier, health: HealthChecks<'a, ()>) -> Result<Self, ConfigError> {
+        if health.registrations().is_empty() { return Err(ConfigError::NoProbes); }
+        Ok(Self { verifier, health })
+    }
+
+    pub fn readiness(&mut self, method: &str, path: &str, ct: &Cancellation) -> Option<Response> {
+        let mapped = if path == "/health" { "/hc" } else { path };
+        self.health.map_health_checks(method, mapped, ct)
+    }
+
+    pub fn protect(&self, authorization: Option<&str>, required: &str, action: impl FnOnce(&Principal) -> Response) -> Response {
+        match self.verifier.authorize(authorization, required) {
+            Ok(user) => action(&user),
+            Err(Denied::Unauthenticated) => Response { status: 401, body: Vec::new() },
+            Err(Denied::Forbidden) => Response { status: 403, body: Vec::new() },
+        }
+    }
+}

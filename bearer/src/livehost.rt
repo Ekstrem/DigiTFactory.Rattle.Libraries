@@ -1,0 +1,30 @@
+use dtf_bearer::{ConfigError, Gate, Principal, Verifier};
+use dtf_crosscutting::health::HealthChecks;
+use dtf_crosscutting::http::Response;
+use dtf_seedworks::Cancellation;
+
+pub trait Actions {
+    fn record(&mut self, user: &Principal, body: &[u8]) -> Response;
+    fn find(&mut self, user: &Principal, body: &[u8]) -> Response;
+}
+
+pub fn build<'a>(public_key: &[u8], probe: &'a mut dyn FnMut(&Cancellation) -> Result<bool, ()>)
+    -> Result<Gate<'a>, ConfigError>
+{
+    let verifier = Verifier::rs256(public_key, "https://issuer.example", "records")?;
+    let mut health = HealthChecks::new();
+    health.add_dependency("storage", &["ready"], probe).expect("first named probe");
+    Gate::new(verifier, health)
+}
+
+pub fn handle(gate: &mut Gate, app: &mut impl Actions, method: &str, path: &str,
+    authorization: Option<&str>, body: &[u8], ct: &Cancellation) -> Response
+{
+    if let Some(reply) = gate.readiness(method, path, ct) { return reply; }
+    match (method, path) {
+        ("POST", "/records") => gate.protect(authorization, "records.write", |user| app.record(user, body)),
+        ("GET", "/records") => gate.protect(authorization, "records.read", |user| app.find(user, body)),
+        (_, "/records") => Response { status: 405, body: Vec::new() },
+        _ => Response { status: 404, body: Vec::new() },
+    }
+}

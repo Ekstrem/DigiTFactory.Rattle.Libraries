@@ -1,0 +1,34 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+cc_library(
+    name = "dtf_jose_adapter",
+    srcs = ["verify.c"],
+    copts = ["-Wall", "-Wextra", "-Werror"],
+    linkopts = ["-ljose", "-ljansson", "-lcrypto"],
+)
+
+rattle_library(
+    name = "dtf_bearer",
+    srcs = ["src/lib.rt"],
+    deps = [
+        "@rattle//library/std", "//seedworks:dtf_seedworks", "//serialization:dtf_serialization",
+        "//crosscutting:dtf_crosscutting",
+    ],
+    cc_deps = [":dtf_jose_adapter"],
+    visibility = ["//visibility:public"],
+)
+
+rattle_binary(
+    name = "live",
+    root = "src/live.rt",
+    srcs = ["src/live.rt", "src/livehost.rt"],
+    deps = [
+        "@rattle//library/std", ":dtf_bearer", "//seedworks:dtf_seedworks", "//crosscutting:dtf_crosscutting",
+        "//testing:dtf_testing",
+    ],
+    cc_deps = [],
+    foreign_stack = 1048576,
+    proved = False,
+    tags = ["manual"],
+)

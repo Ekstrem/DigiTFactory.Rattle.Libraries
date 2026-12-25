@@ -1,0 +1,115 @@
+#![dialect(Rust)]
+
+//! An isolated HTTP caller. Input: ephemeral public key and synthetic Authorization values only.
+mod livehost;
+use dtf_bearer::{ConfigError, Gate, Principal, Verifier};
+use dtf_crosscutting::health::HealthChecks;
+use dtf_crosscutting::http::Response;
+use dtf_seedworks::Cancellation;
+use dtf_testing::web::{WebApplication, WebApplicationFactory, WebRequest, WebResponse};
+
+struct Records {
+    writes: usize,
+    reads: usize,
+    actor: String,
+}
+
+impl livehost::Actions for Records {
+    fn record(&mut self, user: &Principal, body: &[u8]) -> Response {
+        assert!(body == b"synthetic body");
+        self.writes += 1;
+        self.actor = user.subject().to_string();
+        Response { status: 201, body: Vec::new() }
+    }
+
+    fn find(&mut self, user: &Principal, body: &[u8]) -> Response {
+        assert!(body.is_empty());
+        self.reads += 1;
+        self.actor = user.subject().to_string();
+        Response { status: 200, body: Vec::new() }
+    }
+}
+
+struct Host<'a> { gate: Gate<'a>, app: Records }
+
+impl WebApplication for Host<'_> {
+    fn handle(&mut self, request: &WebRequest) -> WebResponse {
+        let response = livehost::handle(&mut self.gate, &mut self.app, &request.method, &request.path,
+            request.authorization.as_deref(), &request.body, &Cancellation::new());
+        WebResponse { status: response.status, body: response.body }
+    }
+}
+
+fn configuration(key: &[u8], other: &[u8]) {
+    let mut extra = key.to_vec();
+    extra.push(0);
+    for bad in [&[][..], &key[..16], &extra[..], other] {
+        assert!(matches!(Verifier::rs256(bad, "issuer", "audience"), Err(ConfigError::PublicKey)));
+    }
+    assert!(matches!(Verifier::rs256(key, "", "audience"), Err(ConfigError::Issuer)));
+    assert!(matches!(Verifier::rs256(key, "issuer", " "), Err(ConfigError::Audience)));
+    let verifier = Verifier::rs256(key, "issuer", "audience").unwrap();
+    assert!(matches!(Gate::new(verifier, HealthChecks::new()), Err(ConfigError::NoProbes)));
+    println!("ok bearer::configuration");
+}
+
+fn health(host: &mut WebApplicationFactory<Host>) {
+    for path in ["/health", "/hc"] {
+        let bad = host.request("POST", path, None, &[]).unwrap();
+        assert!(bad.status == 405 && bad.body.is_empty());
+        let ct = Cancellation::new();
+        ct.cancel();
+        assert_eq!(host.app_mut().gate.readiness("GET", path, &ct).unwrap().status, 503);
+        for expected in [503u16, 503, 200] {
+            let reply = host.request("GET", path, None, &[]).unwrap();
+            assert!(reply.status == expected && reply.body.is_empty());
+        }
+    }
+    for path in ["/health/", "/hc?probe", "/health/records", "/records/"] {
+        assert_eq!(host.request("GET", path, None, &[]).unwrap().status, 404);
+    }
+    assert_eq!(host.request("PUT", "/records", None, &[]).unwrap().status, 405);
+    assert_eq!(host.app().app.reads + host.app().app.writes, 0);
+    println!("ok bearer::health");
+}
+
+fn authorization(host: &mut WebApplicationFactory<Host>, input: &str) {
+    for line in input.lines() {
+        let (name, value) = line.split_once('\t').unwrap();
+        let header = if value.is_empty() { None } else { Some(value) };
+        let app = &host.app().app;
+        let (reads, writes) = (app.reads, app.writes);
+        let post = host.request("POST", "/records", header, b"synthetic body").unwrap();
+        let get = host.request("GET", "/records", header, &[]).unwrap();
+        assert!(post.body.is_empty() && get.body.is_empty());
+        let app = &host.app().app;
+        assert_eq!(app.writes - writes, if post.status == 201 { 1 } else { 0 });
+        assert_eq!(app.reads - reads, if get.status == 200 { 1 } else { 0 });
+        if post.status == 201 || get.status == 200 {
+            assert!(app.actor == if name == "reader" { "second" } else { "tester" });
+        }
+        println!("ok bearer::{} {} {}", name, post.status, get.status);
+    }
+}
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let key = std::fs::read(args.next().unwrap().as_str()).unwrap();
+    let other = std::fs::read(args.next().unwrap().as_str()).unwrap();
+    let input = std::fs::read_to_string(args.next().unwrap().as_str()).unwrap();
+    configuration(&key, &other);
+    let mut runs = 0;
+    {
+        let mut probe = |_: &Cancellation| {
+            runs += 1;
+            match runs % 3 { 1 => Err(()), 2 => Ok(false), _ => Ok(true) }
+        };
+        let gate = livehost::build(&key, &mut probe).unwrap();
+        let app = Records { writes: 0, reads: 0, actor: String::new() };
+        let mut host = WebApplicationFactory::new(Host { gate, app });
+        health(&mut host);
+        authorization(&mut host, &input);
+    }
+    assert_eq!(runs, 6);
+    println!("ok bearer::probe_count");
+}

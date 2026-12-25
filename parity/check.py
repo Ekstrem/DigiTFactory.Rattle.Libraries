@@ -207,6 +207,21 @@ def report(cases, gates, diagnostics):
     require(set(partial) <= set(gates), 'Unknown QG')
     require(not set(partial) & {'001', '107', '502', '604', '617', '618', '701'}, 'Cannot replace CI gates with case links')
     workflow = (ROOT / '.github/workflows/rattle.yml').read_text(encoding='utf-8')
+    import bearer
+    jwt = (ROOT / 'bearer/src/live.rt').read_text(encoding='utf-8')
+    auth = {}
+    for entry in ('configuration', 'authorization', 'health'):
+        site = list(re.finditer(rf'^fn {entry}\(', jwt, re.M))
+        require(len(site) == 1, f'Missing or duplicate bearer test: {entry}')
+        line = jwt.count('\n', 0, site[0].start()) + 1
+        auth['bearer::' + entry] = f'../bearer/src/live.rt#L{line}'
+    require(Counter(partial.get('408', [])[1:]) == Counter(auth.keys()) and len(bearer.CASES) == 40
+            and len(bearer.INVALID) == 33 and all(s in workflow for s in (
+                'parity/test_bearer.py -v', 'analyzers.test_bearer', '../bazel build //bearer:live',
+                '../bazel --batch build //bearer:live', 'python3 parity/bearer.py bazel-bin/bearer/live',
+                '-m analyzers.bearer bearer/src/livehost.rt --issuer https://issuer.example --audience records '
+                '--path /records --post records.write --get records.read --deny-warnings')),
+            'Missing JWT host, authorization or readiness evidence')
     for gate, rejected in [('303', 2), ('304', 3)]:
         compiled = {k: outcome for k, (numbers, outcome, _) in probes.items() if gate in numbers}
         require(Counter(compiled.values()) == {'допуск': 1, 'отказ': rejected}
@@ -234,7 +249,8 @@ def report(cases, gates, diagnostics):
             all(Counter(partial.get(n, [])[1:]) == Counter(keys) for n, keys in [
                 ('403', actions), ('404', wired), ('405', delivery), ('406', delivery | subscriptions | {subscribed})]),
             'Missing API dispatch or composition controls')
-    for analyzer, controls in [('actions', ['journal_and_catalog', 'real_api_mutations', 'parser_boundaries_and_disguised_sites']),
+    for analyzer, controls in [('bearer', ['strict_host_and_different_policy', 'registration', 'protected_dispatch', 'warning_cli']),
+                               ('actions', ['journal_and_catalog', 'real_api_mutations', 'parser_boundaries_and_disguised_sites']),
                                ('composition', ['graph', 'store_bindings', 'bus_and_receipt', 'projection_and_connection'])]:
         tests = (ROOT / f'analyzers/test_{analyzer}.py').read_text(encoding='utf-8')
         require((ROOT / f'analyzers/{analyzer}.py').is_file() and all(f'def test_{case}(' in tests for case in controls),
@@ -402,6 +418,9 @@ def report(cases, gates, diagnostics):
             require(gate in numbers, f'Wrong gate for {name}: {gate}')
             mechanism = {'compile': 'компилятор', 'analyze': 'анализатор', 'joint': 'анализатор + компилятор'}[mode]
             return f'[{mechanism}: {kind} `{key}`]({path})'
+        if name.startswith('bearer::'):
+            require(gate == '408' and name in auth, f'Missing JWT HTTP scenario: {name}')
+            return f'[`{name}`]({auth[name]})'
         if name.startswith('postgres::'):
             require(name in postgres, f'Missing PostgreSQL scenario: {name}')
             return f'[`{name}`]({postgres[name]})'
@@ -447,6 +466,11 @@ def report(cases, gates, diagnostics):
         '[доставка](../postgres/src/live_composition.rt). Мутации исходников не входят в число компилируемых клиентов. '
         'В .NET нет четырёх отдельных диагностик Roslyn. [Эталон DI](../compat/postgres/Composition.cs) читает историю и '
         'проекцию после обмена EF → Rattle → EF. Отдельно проверяются три исходных xUnit InMemory по TRX.', '',
+        f'QG-408: [отдельный хост](../bearer/src/livehost.rt), [анализатор](../analyzers/bearer.py) и '
+        f'[подмены](../analyzers/test_bearer.py). На loopback [контроль](bearer.py) требует {len(bearer.CASES)} '
+        f'вариантов Authorization × POST/GET, из них {len(bearer.INVALID)} невалидных. [Библиотека](../bearer/src/lib.rt) '
+        'использует [libjose](../bearer/verify.c). Это выбранный профиль RS256, не порт готового JwtBearer из .NET или '
+        'смена контрактов Journal. QG-614 не проверяет JWT.', '',
         '[SnapshotAfterN и StateOnly](../postgres/src/live_strategy.rt) добавляют проверки сверх исходного xUnit. '
         'В .NET на этой ревизии восстановление обеих стратегий не закончено. [Обмен с EF](../compat/postgres/Program.cs) '
         'проверяет исходные таблицы и новый явный контракт AggregateJson v1, а не несуществующий .NET-десериализатор агрегата. '
@@ -603,7 +627,7 @@ def report(cases, gates, diagnostics):
                     (HERE / 'test_package.py').read_text(encoding='utf-8') and all(cmd in workflow for cmd in
                     ('parity/test_package.py', 'parity/runtime.py', '-m analyzers.package ', 'check_library_package.py',
                      'working-directory: packaged')), 'Missing QG-617 controls')
-            status = ('Частично: [ZIP семи библиотек](runtime.py), [контроль путей](../analyzers/package.py), '
+            status = ('Частично: [ZIP восьми библиотек](runtime.py), [контроль путей](../analyzers/package.py), '
                       '[вставка анализатора](test_package.py) и сборка распакованного модуля в CI. Не публикация и не независимый релиз инструментов')
         elif number == '618':
             checks = (ROOT / 'analyzers/test_structure.py').read_text(encoding='utf-8')
@@ -617,8 +641,8 @@ def report(cases, gates, diagnostics):
                     'set -euo pipefail', 'python3 parity/native.py "$RUNNER_TEMP/native.log"', 'bash postgres/live.sh',
                     'parity/test_native.py', 'parity/test_live.py')) and 'exact=True' in
                     (HERE / 'native.py').read_text(encoding='utf-8'), 'Missing QG-604 controls')
-            status = ('Проверяется в Rattle: [сборка и тесты](../.github/workflows/rattle.yml) семи библиотек, Journal и Ledger. '
-                      'Ровно по одному успешному результату на [штатный тест](native.py) и [сценарий PostgreSQL](live.py). '
+            status = ('Проверяется в Rattle: [сборка и тесты](../.github/workflows/rattle.yml) восьми библиотек, Journal и Ledger. '
+                      'Ровно по одному успешному результату на [штатный тест](native.py), [сценарий PostgreSQL](live.py) и [случай JWT](bearer.py). '
                       '[Подмены](test_native.py), [проверки live](test_live.py). Не зачёт VSTest .NET или внешних сервисов')
         elif number == '701':
             require((ROOT / 'analyzers/naming.py').is_file() and (HERE / 'naming/verify.py').is_file()
