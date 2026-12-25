@@ -204,6 +204,11 @@ def report(cases, gates, diagnostics):
     require(set(partial) <= set(gates), 'Unknown QG')
     require(not set(partial) & {'001', '107', '502', '604', '617', '618', '701'}, 'Cannot replace CI gates with case links')
     workflow = (ROOT / '.github/workflows/rattle.yml').read_text(encoding='utf-8')
+    once = {key for key, path in postgres.items() if '/live_once.rt#' in path}
+    require(len(once) == 9 and Counter(partial.get('207', [])[1:]) == Counter(once)
+            and 'bash postgres/live.sh bazel-bin/postgres/live ../source-dotnet' in workflow
+            and 'await source.GetByCorrelationToken(first, default)' in
+            (ROOT / 'compat/postgres/Program.cs').read_text(encoding='utf-8'), 'Missing QG-207 Full ES evidence')
     require(all(s in workflow for s in ('//parity/resilience:resilience_clients', 'analyzers.test_resilience',
             '//parity/completion:completion_clients', 'analyzers.test_completion',
             '//parity/markers:marker_clients', '//parity/mutability:mutability_clients', 'analyzers.test_domain_types',
@@ -371,6 +376,11 @@ def report(cases, gates, diagnostics):
         'В CI требуются [отдельный сервер](../postgres/live.sh), успешный выход и каждый маркер ровно один раз. '
         'Вместо выбора сборки миграций EF проверяется однократная настройка функции миграции по умолчанию '
         'или от потребителя и фактическое создание объектов БД. [Отрицательные контроли](test_live.py).', '',
+        'QG-207: [Full ES в .NET](../compat/postgres/Program.cs) и [Rattle](../compat/postgres/src/main.rt) '
+        'читают по токенам версии 42 и 93 и не находят токен StateOnly. .NET допускает повтор токена для другого ID '
+        '(контроль в откатываемой транзакции). [OnceStore](../postgres/src/once.rt) — усиление, а не поведение '
+        'исходной схемы. [Сценарии](../postgres/src/live_once.rt) различают отложенную ошибку COMMIT с SQLSTATE 40003 '
+        'и отброшенный ответ после успешного COMMIT. После перезапуска отдельно проверяется повтор без нового решения.', '',
         '[SnapshotAfterN и StateOnly](../postgres/src/live_strategy.rt) добавляют проверки сверх исходного xUnit. '
         'В .NET на этой ревизии восстановление обеих стратегий не закончено. [Обмен с EF](../compat/postgres/Program.cs) '
         'проверяет исходные таблицы и новый явный контракт AggregateJson v1, а не несуществующий .NET-десериализатор агрегата. '

@@ -19,9 +19,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 BOUNDARY = 'PostgreSQL boundary OK: two connections, nullable text, JSONB, rollback, commit, SQLSTATE 23505'
 RECOVERY = 'PostgreSQL recovery OK: 3 events, MV 50 -> 93, replay writes 1 then 0'
+CORRELATION = 'PostgreSQL correlation OK: original receipt 42, head 93, no new decision'
 DISPATCH = ('    if std::env::args().nth(1).as_deref() == Some("recover") {\n'
             '        live_flow::recover_after_restart(&dsn);\n'
             f'        println!("{RECOVERY}");\n'
+            '        live_once::resolve_after_restart(&dsn);\n'
+            f'        println!("{CORRELATION}");\n'
             '        return;\n'
             '    }\n')
 VERSION = re.compile(r'PostgreSQL server_version_num=([1-9][0-9]{4,5})')
@@ -150,7 +153,7 @@ def main(args):
     try:
         tests = live_tests()
         version = check_log(Path(args[0]).read_bytes().decode('utf-8'), tests)
-        if Path(args[1]).read_text(encoding='utf-8').splitlines() != [RECOVERY]:
+        if Path(args[1]).read_text(encoding='utf-8').splitlines() != [RECOVERY, CORRELATION]:
             raise ValueError('Missing or unexpected post-restart output')
     except (OSError, ValueError) as error:
         raise SystemExit(f'PostgreSQL live: {error}') from None

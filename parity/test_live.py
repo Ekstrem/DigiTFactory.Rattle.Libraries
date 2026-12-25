@@ -49,7 +49,7 @@ class LiveControls(unittest.TestCase):
         self.runner = src / 'live.rt'
         self.log = root / 'check.log'
         self.recovery = root / 'recovery.log'
-        self.recovery.write_text(live.RECOVERY + '\n', encoding='utf-8')
+        self.recovery.write_text(live.RECOVERY + '\n' + live.CORRELATION + '\n', encoding='utf-8')
         self.read.write_text('// Read model\n' + READ, encoding='utf-8')
         self.event.write_text(EVENT, encoding='utf-8')
         self.runner.write_text(RUNNER, encoding='utf-8')
@@ -140,11 +140,14 @@ class LiveControls(unittest.TestCase):
         self.log.write_text('\n'.join(LOG), encoding='utf-8')
         with self.assertRaises(SystemExit):
             live.main([self.log])
-        for bad in ['', live.RECOVERY + '\n' + live.RECOVERY, 'ok', live.RECOVERY + ' ']:
+        for bad in ['', live.RECOVERY, live.CORRELATION, live.CORRELATION + '\n' + live.RECOVERY,
+                    live.RECOVERY + '\n' + live.RECOVERY, live.RECOVERY + '\n' + live.CORRELATION + ' ',
+                    live.RECOVERY + '\n' + live.CORRELATION + '\n' + live.CORRELATION]:
             self.recovery.write_text(bad, encoding='utf-8')
             with self.assertRaisesRegex(SystemExit, 'post-restart'):
                 live.main([self.log, self.recovery])
-        for bad in ['', '/*\n' + live.DISPATCH + '*/\n', live.DISPATCH.replace('recover_after_restart', 'unused')]:
+        for bad in ['', '/*\n' + live.DISPATCH + '*/\n', live.DISPATCH.replace('recover_after_restart', 'unused'),
+                    live.DISPATCH.replace('resolve_after_restart', 'another'), live.DISPATCH.replace('42, head 93', '93, head 93')]:
             self.runner.write_text(RUNNER.replace(live.DISPATCH, bad), encoding='utf-8')
             with self.assertRaisesRegex(ValueError, 'recovery dispatch'):
                 live.live_tests()

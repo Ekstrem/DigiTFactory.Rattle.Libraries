@@ -6,6 +6,7 @@
 mod aggregate;
 pub mod connect;
 pub mod event;
+pub mod once;
 pub mod read;
 pub mod strategy;
 
@@ -134,20 +135,32 @@ impl Client {
     // Internal only. The body (including trusted migration code) must not issue
     // transaction control. READ COMMITTED refreshes the snapshot after lock acquisition.
     fn transaction<T>(&mut self, run: impl FnOnce(&mut Client) -> Result<T, Error>) -> Result<T, Error> {
+        self.begin()?;
+        let result = run(self);
+        self.finish(result)
+    }
+
+    fn begin(&mut self) -> Result<(), Error> {
         self.ensure_idle()?;
         self.query("BEGIN ISOLATION LEVEL READ COMMITTED", &[])?;
-        match run(self) {
+        Ok(())
+    }
+
+    // The full-store command path borrows the entire repository while running the body.
+    // Both paths use the same COMMIT tag check and conservative rollback handling.
+    fn finish<T, E: From<Error>>(&mut self, result: Result<T, E>) -> Result<T, E> {
+        match result {
             Ok(value) => {
                 let result = self.query("COMMIT", &[])?;
                 // COMMIT in an aborted transaction returns PGRES_COMMAND_OK with tag ROLLBACK.
-                if unsafe { dtf_pg_committed(result.raw) } == 0 { return Err(Error::Transaction); }
+                if unsafe { dtf_pg_committed(result.raw) } == 0 { return Err(E::from(Error::Transaction)); }
                 self.ensure_idle()?;
                 Ok(value)
             }
             Err(error) => {
                 if self.query("ROLLBACK", &[]).is_err() || self.ensure_idle().is_err() {
                     self.usable = false;
-                    return Err(Error::Unknown);
+                    return Err(E::from(Error::Unknown));
                 }
                 Err(error)
             }

@@ -1,0 +1,363 @@
+//! Opt-in QG-207 tests. All claims use the real Full ES store in a disposable cluster.
+use dtf_eventbus::{InMemoryBus, Subscriber};
+use dtf_postgres::{Client, Error};
+use dtf_postgres::event::{EventLog, FullEventStore};
+use dtf_postgres::once::{Attempt, Execution, OnceError, OnceStore, Recorded};
+use dtf_seedworks::{AggregateResult, Cancellation, Check, Command, CommandRequest, ComplexKey, DomainEvent,
+    EventBusProducer, EventWriter, Guid, Model, ModelRepository, Outcome, Request, Rules, StoreError, commit, handle_command};
+use dtf_serialization::{Scalar, ScalarCodec, Serializer, guid};
+use std::thread;
+
+fn full(dsn: &str, schema: &str) -> FullEventStore<Serializer<ScalarCodec>> {
+    let codec = Serializer::create_default(ScalarCodec, ScalarCodec::registry().unwrap());
+    FullEventStore::new(EventLog::new(Client::connect(dsn).unwrap(), schema).unwrap(), codec)
+}
+
+fn install(dsn: &str, schema: &str) -> OnceStore<ScalarCodec> {
+    let mut repo = full(dsn, schema);
+    repo.log().migrate().unwrap();
+    let mut store = OnceStore::new(repo).unwrap();
+    store.migrate_claims().unwrap();
+    store
+}
+
+fn counts(dsn: &str, schema: &str) -> (i64, i64) {
+    // Schema is a test constant. Always observe COMMIT visibility on another connection.
+    let sql = format!(r#"SELECT (SELECT count(*) FROM "{}"."DomainEvents"),
+        (SELECT count(*) FROM "{}"."CommandClaims")"#, schema, schema);
+    let rows = Client::connect(dsn).unwrap().query(&sql, &[]).unwrap();
+    (rows.required(0, 0).unwrap().parse().unwrap(), rows.required(0, 1).unwrap().parse().unwrap())
+}
+
+#[derive(Clone, Copy)]
+struct SetCount { id: Guid, correlation_token: Guid, expected: i64, amount: i32 }
+impl Request for SetCount { type Response = Option<Recorded>; }
+impl CommandRequest for SetCount {}
+
+fn attempt(input: SetCount, version: i64) -> Attempt {
+    let command = Command { correlation_token: input.correlation_token, version,
+        name: "SetCount".to_string(), subject: "O'Brien 🦀".to_string() };
+    Attempt { id: input.id, expected: input.expected, command,
+        input_key: format!("SetCount.v1:{}", input.amount) }
+}
+
+fn decide_count(old: &Model<Scalar>, command: Command, amount: i32) -> AggregateResult<Scalar> {
+    let next = old.candidate(command).with("count", Some(Scalar::Int(amount)));
+    let rule = |_: &Model<Scalar>, _: &Model<Scalar>| {
+        if amount < 0 { return Check::Block("negative".to_string()); }
+        if amount == 0 { return Check::Warn("zero".to_string()); }
+        Check::Pass
+    };
+    commit(old, &next, Rules::one(&rule), Rules::skip())
+}
+
+fn handle_count(store: &mut OnceStore<ScalarCodec>, input: SetCount, version: i64,
+    bus: &mut InMemoryBus<'_, Scalar, ()>, ct: &Cancellation, decisions: &mut usize,
+) -> Result<Option<Recorded>, OnceError> {
+    handle_command(input, |request| {
+        let binding = attempt(request, version);
+        let execution = store.execute_once(&binding, ct, |old, metadata| {
+            *decisions += 1;
+            decide_count(old, metadata, request.amount)
+        })?;
+        // This observer-only bus is downstream of COMMIT. It has no second writer.
+        if let Execution::Inserted(result) = &execution {
+            assert!(bus.publish(result.event().unwrap()).is_empty());
+        }
+        Ok(execution.recorded())
+    })
+}
+
+fn input(id: u8, token: u8, amount: i32) -> SetCount {
+    SetCount { id: [id; 16], correlation_token: [token; 16], expected: 0, amount }
+}
+
+fn unexpected(_: &Model<Scalar>, _: Command) -> AggregateResult<Scalar> {
+    panic!("a duplicate, collision, cancellation or failed load reached the domain")
+}
+
+pub fn once_returns_original_receipt_without_redelivery(dsn: &str) {
+    let mut store = install(dsn, "OnceReceipt");
+    store.migrate_claims().unwrap();
+    let ct = Cancellation::new();
+    let a = input(71, 1, 0);
+    let b = SetCount { expected: 42, ..input(71, 2, 25) };
+    let mut decisions = 0;
+    let mut seen = Vec::new();
+    let mut observe = |event: &DomainEvent<Scalar>| {
+        let model = full(dsn, "OnceReceipt").by_correlation(event.command().correlation_token, &ct).unwrap().unwrap();
+        assert_eq!(model.key(), event.recorded_key());
+        seen.push(model.key().version);
+        Ok(())
+    };
+    let mut bus = InMemoryBus::new();
+    bus.subscribe(Subscriber::Observer(&mut observe));
+    assert_eq!(store.resolve(&attempt(a, 42), &ct), Ok(None));
+    let first = handle_count(&mut store, a, 42, &mut bus, &ct, &mut decisions).unwrap();
+    assert_eq!(first, Some(Recorded { key: ComplexKey::new(a.id, 42, [1; 16]), outcome: Outcome::WithWarnings }));
+    let second = handle_count(&mut store, b, 93, &mut bus, &ct, &mut decisions).unwrap();
+    assert_eq!(second, Some(Recorded { key: ComplexKey::new(a.id, 93, [2; 16]), outcome: Outcome::Success }));
+    assert_eq!(handle_count(&mut store, a, 119, &mut bus, &ct, &mut decisions), Ok(first.clone()));
+    assert_eq!(store.resolve(&attempt(a, 123), &ct), Ok(first));
+    assert_eq!(handle_count(&mut store, b, 130, &mut bus, &ct, &mut decisions), Ok(second));
+    assert_eq!(decisions, 2);
+    drop(bus);
+    assert_eq!(seen, vec![42, 93]);
+    assert_eq!(counts(dsn, "OnceReceipt"), (2, 2));
+}
+
+pub fn once_binds_actor_command_target_base_and_input(dsn: &str) {
+    let mut store = install(dsn, "OnceBound");
+    let ct = Cancellation::new();
+    let a = attempt(input(72, 3, 10), 42);
+    let saved = store.execute_once(&a, &ct, |m, c| decide_count(m, c, 10)).unwrap();
+    assert_eq!(saved.recorded().unwrap().key.version, 42);
+    for i in 0..5 {
+        let mut other = a.clone();
+        match i {
+            0 => other.command.subject = "other".to_string(),
+            1 => other.command.name = "SetOther".to_string(),
+            2 => other.id = [73; 16],
+            3 => other.expected = 42,
+            _ => other.input_key = attempt(input(72, 3, 11), 42).input_key,
+        }
+        assert_eq!(store.resolve(&other, &ct), Err(OnceError::Reused));
+        assert_eq!(store.execute_once(&other, &ct, unexpected).err(), Some(OnceError::Reused));
+    }
+    for i in 0..9 {
+        let mut bad = a.clone();
+        match i {
+            0 => bad.command.correlation_token = [0; 16],
+            1 => bad.command.subject = "\t ".to_string(),
+            2 => bad.command.name = String::new(),
+            3 => bad.input_key = "a\0b".to_string(),
+            4 => bad.input_key = "я".repeat(257),
+            5 => bad.command.subject = format!("{} ", "я".repeat(256)),
+            6 => bad.command.name = format!("{} ", "a".repeat(256)),
+            7 => bad.command.subject = "a\0b".to_string(),
+            _ => bad.expected = -1,
+        }
+        assert_eq!(store.execute_once(&bad, &ct, unexpected).err(), Some(OnceError::InvalidRequest));
+    }
+    let mut separate = install(dsn, "OnceIndependent");
+    assert_eq!(separate.resolve(&a, &ct), Ok(None));
+    assert!(matches!(separate.execute_once(&a, &ct, |m, c| decide_count(m, c, 10)), Ok(Execution::Inserted(_))));
+    assert_eq!(counts(dsn, "OnceBound"), (1, 1));
+    assert_eq!(counts(dsn, "OnceIndependent"), (1, 1));
+    let mut limit = attempt(input(83, 13, 10), 42);
+    limit.command.subject = "я".repeat(256);
+    limit.command.name = "a".repeat(256);
+    limit.input_key = "б".repeat(256);
+    let written = separate.execute_once(&limit, &ct, |m, c| decide_count(m, c, 10)).unwrap();
+    assert_eq!(separate.resolve(&limit, &ct), Ok(written.recorded()));
+    assert_eq!(counts(dsn, "OnceIndependent"), (2, 2));
+}
+
+pub fn once_refusal_cancellation_and_substitution_leave_no_claim(dsn: &str) {
+    let mut store = install(dsn, "OnceRefusal");
+    let ct = Cancellation::new();
+    let denied = attempt(input(74, 4, -1), 42);
+    let rejected = store.execute_once(&denied, &ct, |m, c| decide_count(m, c, -1)).unwrap();
+    assert_eq!(rejected.recorded(), None);
+    assert!(matches!(rejected, Execution::Rejected(r) if r.outcome() == Outcome::Exception));
+    assert_eq!(store.resolve(&denied, &ct), Ok(None));
+    let a = attempt(input(74, 4, 15), 42);
+    let cancelled = Cancellation::new();
+    let err = store.execute_once(&a, &cancelled, |m, c| { cancelled.cancel(); decide_count(m, c, 15) }).err();
+    assert_eq!(err, Some(OnceError::Store(StoreError::Cancelled)));
+    assert_eq!(store.execute_once(&a, &cancelled, unexpected).err(), err);
+    assert_eq!(store.execute_once(&a, &ct, |m, mut c| {
+        c.correlation_token = [5; 16]; decide_count(m, c, 15)
+    }).err(), Some(OnceError::WrongDecision));
+    assert_eq!(store.execute_once(&a, &ct, |_, c| decide_count(&Model::empty([0; 16]), c, 15)).err(),
+        Some(OnceError::WrongDecision));
+    let gap = store.execute_once(&a, &ct, |m, c| {
+        let next = m.candidate(c).with("missing", None);
+        commit(m, &next, Rules::skip(), Rules::skip())
+    });
+    assert_eq!(gap.err(), Some(OnceError::WrongDecision));
+    assert_eq!(counts(dsn, "OnceRefusal"), (0, 0));
+    assert!(store.execute_once(&a, &ct, |m, c| decide_count(m, c, 15)).unwrap().recorded().is_some());
+    assert_eq!(counts(dsn, "OnceRefusal"), (1, 1));
+}
+
+type AttemptResult = (Result<Option<Recorded>, OnceError>, usize, usize);
+
+fn compete(dsn: &str, schema: &str, request: SetCount, version: i64) -> AttemptResult {
+    let mut decisions = 0;
+    let mut published = 0;
+    let mut observe = |_: &DomainEvent<Scalar>| { published += 1; Ok(()) };
+    let mut bus = InMemoryBus::new();
+    bus.subscribe(Subscriber::Observer(&mut observe));
+    let mut store = OnceStore::new(full(dsn, schema)).unwrap();
+    let reply = handle_count(&mut store, request, version, &mut bus, &Cancellation::new(), &mut decisions);
+    drop(bus);
+    (reply, decisions, published)
+}
+
+fn race(dsn: &str, schema: &'static str, left: SetCount, right: SetCount)
+    -> (Result<Option<Recorded>, OnceError>, Result<Option<Recorded>, OnceError>)
+{
+    install(dsn, schema);
+    let mut gate = Client::connect(dsn).unwrap();
+    gate.query("BEGIN", &[]).unwrap();
+    if left.correlation_token == right.correlation_token {
+        gate.query("SELECT pg_advisory_xact_lock(hashtext($1::text), hashtext($2::text))",
+            &[Some(schema), Some(&guid::format(left.correlation_token))]).unwrap();
+    } else {
+        gate.query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))", &[Some(&guid::format(left.id))]).unwrap();
+    }
+    let a = dsn.to_string();
+    let b = dsn.to_string();
+    let first = thread::spawn(move || compete(&a, schema, left, 42));
+    let second = thread::spawn(move || compete(&b, schema, right, 93));
+    let mut waiting = false;
+    for _ in 0..500 {
+        let rows = gate.query("SELECT count(DISTINCT w.pid) FROM pg_locks w JOIN pg_locks g
+            USING (locktype, database, classid, objid, objsubid)
+            WHERE g.pid = pg_backend_pid() AND g.locktype = 'advisory' AND g.granted
+            AND NOT w.granted AND w.mode = 'ExclusiveLock'", &[]).unwrap();
+        if rows.required(0, 0).unwrap() == "2" { waiting = true; break; }
+        gate.query("SELECT pg_sleep(0.01)", &[]).unwrap();
+    }
+    gate.query("COMMIT", &[]).unwrap();
+    let (a, decisions_a, sends_a) = first.join().unwrap();
+    let (b, decisions_b, sends_b) = second.join().unwrap();
+    assert!(waiting);
+    assert_eq!(decisions_a, sends_a);
+    assert_eq!(decisions_b, sends_b);
+    assert_eq!((decisions_a + decisions_b, sends_a + sends_b), (1, 1));
+    assert_eq!(counts(dsn, schema), (1, 1));
+    (a, b)
+}
+
+pub fn once_concurrent_copies_decide_and_publish_only_once(dsn: &str) {
+    let request = input(75, 6, 12);
+    let (a, b) = race(dsn, "OnceConcurrent", request, request);
+    let key = a.unwrap().unwrap();
+    assert_eq!(key.key.id, request.id);
+    assert_eq!(key.key.correlation_token, [6; 16]);
+    assert!(key.key.version == 42 || key.key.version == 93);
+    assert_eq!(b, Ok(Some(key)));
+}
+
+pub fn once_cross_stream_token_race_conflicts(dsn: &str) {
+    let left = input(76, 6, 12);
+    let right = input(77, 6, 12);
+    let replies = race(dsn, "OnceCollision", left, right);
+    let winner = match replies {
+        (Ok(Some(a)), Err(OnceError::Reused)) => { assert_eq!(a.key.id, left.id); a },
+        (Err(OnceError::Reused), Ok(Some(b))) => { assert_eq!(b.key.id, right.id); b },
+        _ => panic!("expected one conflicting token"),
+    };
+    let mut repo = full(dsn, "OnceCollision");
+    let model = repo.by_correlation([6; 16], &Cancellation::new()).unwrap().unwrap();
+    assert_eq!(winner.key, model.key());
+}
+
+pub fn once_distinct_tokens_still_check_the_head(dsn: &str) {
+    let replies = race(dsn, "OnceStream", input(78, 6, 20), input(78, 7, 20));
+    let lost = match replies {
+        (Ok(Some(_)), Err(OnceError::Store(StoreError::Conflict))) => 7,
+        (Err(OnceError::Store(StoreError::Conflict)), Ok(Some(_))) => 6,
+        _ => panic!("expected one stale head"),
+    };
+    assert_eq!(full(dsn, "OnceStream").by_correlation([lost; 16], &Cancellation::new()), Ok(None));
+}
+
+pub fn once_legacy_ambiguous_and_corrupt_history_fail_closed(dsn: &str) {
+    let mut repo = full(dsn, "OnceLegacy");
+    repo.log().migrate().unwrap();
+    let a = attempt(input(79, 8, 10), 42);
+    let ct = Cancellation::new();
+    let first = decide_count(&Model::empty(a.id), a.command.clone(), 10);
+    repo.save(first.event().unwrap()).unwrap();
+    let mut store = OnceStore::new(full(dsn, "OnceLegacy")).unwrap();
+    assert_eq!(store.resolve(&a, &ct), Err(OnceError::from(Error::Server(*b"42P01"))));
+    store.migrate_claims().unwrap();
+    assert_eq!(store.execute_once(&a, &ct, unexpected).err(), Some(OnceError::Unverified));
+    // The compatibility writer deliberately retains the original nonunique index.
+    let copy = decide_count(&Model::empty([80; 16]), attempt(input(80, 8, 10), 50).command, 10);
+    repo.save(copy.event().unwrap()).unwrap();
+    assert_eq!(store.execute_once(&a, &ct, unexpected).err(), Some(OnceError::Store(StoreError::AmbiguousToken)));
+    assert_eq!(counts(dsn, "OnceLegacy"), (2, 0));
+    let mut other = install(dsn, "OnceDamaged");
+    assert!(other.execute_once(&a, &ct, |m, c| decide_count(m, c, 10)).is_ok());
+    let mut db = Client::connect(dsn).unwrap();
+    db.query(r#"UPDATE "OnceDamaged"."DomainEvents" SET "Result" = 'Other'"#, &[]).unwrap();
+    assert_eq!(other.resolve(&a, &ct), Err(OnceError::Unverified));
+    db.query(r#"UPDATE "OnceDamaged"."DomainEvents" SET "Result" = 'Success', "BoundedContext" = 'Other'"#, &[]).unwrap();
+    assert_eq!(other.execute_once(&a, &ct, unexpected).err(), Some(OnceError::Store(StoreError::WrongStream)));
+    db.query(r#"UPDATE "OnceDamaged"."DomainEvents" SET "CorrelationToken" = $1::uuid"#,
+        &[Some(&guid::format([9; 16]))]).unwrap();
+    assert_eq!(other.execute_once(&a, &ct, unexpected).err(), Some(OnceError::Unverified));
+    assert_eq!(counts(dsn, "OnceDamaged"), (1, 1));
+}
+
+pub fn once_claim_failure_rolls_back_both_rows(dsn: &str) {
+    let mut store = install(dsn, "OnceRollback");
+    let mut db = Client::connect(dsn).unwrap();
+    db.query(r#"ALTER TABLE "OnceRollback"."CommandClaims" ADD CONSTRAINT stop_claim CHECK (false)"#, &[]).unwrap();
+    let ct = Cancellation::new();
+    let a = attempt(input(81, 10, 19), 42);
+    assert_eq!(store.execute_once(&a, &ct, |m, c| decide_count(m, c, 19)).err(),
+        Some(OnceError::from(Error::Server(*b"23514"))));
+    assert_eq!(counts(dsn, "OnceRollback"), (0, 0));
+    assert_eq!(store.resolve(&a, &ct), Ok(None));
+    db.query(r#"ALTER TABLE "OnceRollback"."CommandClaims" DROP CONSTRAINT stop_claim"#, &[]).unwrap();
+    assert!(matches!(store.execute_once(&a, &ct, |m, c| decide_count(m, c, 19)), Ok(Execution::Inserted(_))));
+    assert_eq!(counts(dsn, "OnceRollback"), (1, 1));
+}
+
+pub fn once_unknown_commit_and_lost_reply_require_resolution(dsn: &str) {
+    let mut store = install(dsn, "OnceUncertain");
+    let mut admin = Client::connect(dsn).unwrap();
+    // A real deferred COMMIT error with an indeterminate SQLSTATE, not a network partition.
+    admin.query(r#"CREATE FUNCTION "OnceUncertain".uncertain() RETURNS trigger LANGUAGE plpgsql
+        AS $$ BEGIN RAISE SQLSTATE '40003'; END $$"#, &[]).unwrap();
+    admin.query(r#"CREATE CONSTRAINT TRIGGER fail_commit AFTER INSERT ON "OnceUncertain"."CommandClaims"
+        DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION "OnceUncertain".uncertain()"#, &[]).unwrap();
+    let request = input(82, 11, 11);
+    let a = attempt(request, 42);
+    let ct = Cancellation::new();
+    let mut decisions = 0;
+    let mut unexpected_publish = |_: &DomainEvent<Scalar>| -> Result<(), ()> { panic!("unexpected publish") };
+    let mut bus = InMemoryBus::new();
+    bus.subscribe(Subscriber::Observer(&mut unexpected_publish));
+    assert_eq!(handle_count(&mut store, request, 42, &mut bus, &ct, &mut decisions),
+        Err(OnceError::from(Error::Unknown)));
+    assert_eq!(decisions, 1);
+    assert_eq!(store.resolve(&a, &ct), Err(OnceError::from(Error::Unknown)));
+    drop(store);
+    admin.query(r#"DROP TRIGGER fail_commit ON "OnceUncertain"."CommandClaims""#, &[]).unwrap();
+    let mut retry = OnceStore::new(full(dsn, "OnceUncertain")).unwrap();
+    assert_eq!(retry.resolve(&a, &ct), Ok(None));
+    assert_eq!(counts(dsn, "OnceUncertain"), (0, 0));
+    // A second, distinct failure mode: COMMIT succeeded, the caller never got the answer.
+    drop(retry.execute_once(&a, &ct, |m, c| decide_count(m, c, 11)).unwrap());
+    drop(retry);
+    let mut fresh = OnceStore::new(full(dsn, "OnceUncertain")).unwrap();
+    let confirmed = fresh.resolve(&a, &ct).unwrap().unwrap();
+    assert_eq!(confirmed.key, ComplexKey::new(request.id, 42, [11; 16]));
+    assert_eq!(handle_count(&mut fresh, request, 80, &mut bus, &ct, &mut decisions), Ok(Some(confirmed)));
+    assert_eq!(decisions, 1);
+    let next = SetCount { expected: 42, ..input(82, 12, 32) };
+    let b = attempt(next, 93);
+    assert!(fresh.execute_once(&b, &ct, |m, c| decide_count(m, c, 32)).unwrap().recorded().is_some());
+    assert_eq!(counts(dsn, "OnceUncertain"), (2, 2));
+}
+
+pub(crate) fn resolve_after_restart(dsn: &str) {
+    let mut store = OnceStore::new(full(dsn, "OnceUncertain")).unwrap();
+    let ct = Cancellation::new();
+    let a = attempt(input(82, 11, 11), 121);
+    let result = store.resolve(&a, &ct).unwrap().unwrap();
+    assert_eq!(result.key, ComplexKey::new(a.id, 42, [11; 16]));
+    assert_eq!(result.outcome, Outcome::Success);
+    let replayed = store.execute_once(&a, &ct, unexpected).unwrap();
+    assert!(matches!(replayed, Execution::Replay(r) if r == result));
+    let mut repo = full(dsn, "OnceUncertain");
+    let head = repo.through(a.id, i64::MAX, &ct).unwrap().unwrap();
+    assert_eq!(head.key().version, 93);
+    assert_eq!(counts(dsn, "OnceUncertain"), (2, 2));
+}

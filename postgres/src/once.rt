@@ -1,0 +1,186 @@
+//! Opt-in command boundary for Full ES. A claim and its event commit together.
+//! All online writers in the schema must participate. This is not an EventWriter:
+//! a replay is not a new successful write and must not be sent to a projector.
+use crate::{Error, identifier};
+use crate::event::{FullEventStore, Rehydrator, append_locked, encode, lock_stream};
+use dtf_seedworks::{AggregateResult, Cancellation, Command, ComplexKey, Guid, Model, ModelRepository,
+    Outcome, StoreError, ValueObject, Version, load};
+use dtf_serialization::{Codec, Format, Serializer, guid};
+
+/// Bind the authenticated, authorized command to its original target, base and input.
+/// input_key is a stable server-derived identity of ALL other semantic inputs (max
+/// 512 UTF-8 bytes, stored verbatim). Never use untrusted client fingerprints or secrets.
+/// command.version is a proposed server stamp, not part of retry equality.
+#[derive(Clone)]
+pub struct Attempt {
+    pub id: Guid,
+    pub expected: i64,
+    pub command: Command,
+    pub input_key: String,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum OnceError {
+    InvalidRequest,
+    /// Already claimed for a different identity, command, input or stream.
+    Reused,
+    /// An existing event has no matching claim, or the stored metadata is inconsistent.
+    Unverified,
+    /// The callback substituted the base or metadata, or produced a non-replayable change.
+    WrongDecision,
+    Store(StoreError<Error>),
+}
+
+impl From<Error> for OnceError {
+    fn from(error: Error) -> Self { Self::Store(StoreError::Backend(error)) }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Recorded {
+    pub key: ComplexKey,
+    pub outcome: Outcome,
+}
+
+pub enum Execution<V> {
+    /// Only this variant is a new committed event eligible for downstream notification.
+    Inserted(AggregateResult<V>),
+    /// Domain rejection: no event and no claim.
+    Rejected(AggregateResult<V>),
+    /// The original event is deliberately unavailable for re-delivery.
+    Replay(Recorded),
+}
+
+impl<V> Execution<V> {
+    pub fn recorded(&self) -> Option<Recorded> {
+        match self {
+            Self::Replay(hit) => Some(hit.clone()),
+            Self::Rejected(_) => None,
+            Self::Inserted(result) => result.event().map(|event| Recorded {
+                key: event.recorded_key(), outcome: event.outcome(),
+            }),
+        }
+    }
+}
+
+pub struct OnceStore<C: Codec> {
+    full: FullEventStore<Serializer<C>>,
+    claims: String,
+}
+
+// VARCHAR(256) can silently truncate excess spaces. Do not equate distinct identities.
+fn valid_label(text: &str) -> bool {
+    !text.trim().is_empty() && !text.as_bytes().contains(&0) && text.chars().count() <= 256
+}
+
+impl<C: Codec> OnceStore<C> {
+    /// Install the regular event schema first. Wrapping the store performs no DDL.
+    pub fn new(full: FullEventStore<Serializer<C>>) -> Result<Self, Error> {
+        if full.rehydrator.format() != Format::JsonEnvelope || !valid_label(C::Value::context().name) {
+            return Err(Error::InvalidData);
+        }
+        let claims = format!(r#"{}."CommandClaims""#, identifier(&full.log.schema)?);
+        Ok(Self { full, claims })
+    }
+
+    /// Separate migration: the compatibility schema and its nonunique token index are unchanged.
+    pub fn migrate_claims(&mut self) -> Result<(), Error> {
+        let sql = format!(r#"CREATE TABLE IF NOT EXISTS {} (
+            "CorrelationToken" uuid PRIMARY KEY, "Id" uuid NOT NULL, "Version" bigint NOT NULL,
+            "Expected" bigint NOT NULL CHECK ("Expected" >= 0 AND "Expected" < "Version"),
+            "InputKey" text NOT NULL CHECK (octet_length("InputKey") BETWEEN 1 AND 512),
+            FOREIGN KEY ("Id", "Version") REFERENCES {} ("Id", "Version"))"#, self.claims, self.full.log.table);
+        self.full.log.db.transaction(|db| { db.query(&sql, &[])?; Ok(()) })
+    }
+
+    /// After an uncertain reply, use a fresh connection to the same primary. A miss
+    /// is an observation, not a reservation: any retry still goes through execute_once.
+    pub fn resolve(&mut self, input: &Attempt, ct: &Cancellation) -> Result<Option<Recorded>, OnceError> {
+        self.locked(input, ct, |_, hit| Ok(hit))
+    }
+
+    /// Resolve BEFORE loading the current stream or running domain logic. The callback
+    /// must be pure, bounded and synchronous: no I/O, publication, waiting, panic or lock
+    /// re-entry. Never reuse this connection after unwinding through a callback.
+    pub fn execute_once(&mut self, input: &Attempt, ct: &Cancellation,
+        decide: impl FnOnce(&Model<C::Value>, Command) -> AggregateResult<C::Value>,
+    ) -> Result<Execution<C::Value>, OnceError> {
+        self.locked(input, ct, |store, hit| {
+            if let Some(recorded) = hit { return Ok(Execution::Replay(recorded)); }
+            lock_stream(&mut store.full.log.db, &guid::format(input.id))?;
+            let old = load(&mut store.full, input.id, Version::Latest, ct).map_err(OnceError::Store)?;
+            if old.key().version != input.expected || input.command.version <= input.expected {
+                return Err(OnceError::Store(StoreError::Conflict));
+            }
+            let result = decide(&old, input.command.clone());
+            if result.before() != &old || result.candidate().key().id != input.id
+                || result.candidate().command() != &input.command {
+                return Err(OnceError::WrongDecision);
+            }
+            ct.check().map_err(OnceError::Store)?;
+            if let Some(event) = result.event() {
+                let codec = &store.full.rehydrator;
+                let entry = encode(codec, event)?;
+                if &codec.apply(&old, &entry)? != result.candidate().values() { return Err(OnceError::WrongDecision); }
+                let log = &mut store.full.log;
+                append_locked(&mut log.db, &log.table, codec, event, &entry)?;
+                let sql = format!(r#"INSERT INTO {} ("CorrelationToken", "Id", "Version", "Expected", "InputKey")
+                    VALUES ($1::uuid, $2::uuid, $3::bigint, $4::bigint, $5) RETURNING "CorrelationToken""#, store.claims);
+                let token = guid::format(input.command.correlation_token);
+                let saved = log.db.query(&sql, &[Some(&token), Some(&guid::format(input.id)),
+                    Some(&input.command.version.to_string()), Some(&input.expected.to_string()), Some(&input.input_key)])?;
+                if saved.len() != 1 || saved.required(0, 0)? != token { return Err(OnceError::Unverified); }
+                return Ok(Execution::Inserted(result));
+            }
+            Ok(Execution::Rejected(result))
+        })
+    }
+
+    fn locked<T>(&mut self, input: &Attempt, ct: &Cancellation,
+        run: impl FnOnce(&mut Self, Option<Recorded>) -> Result<T, OnceError>,
+    ) -> Result<T, OnceError> {
+        ct.check().map_err(OnceError::Store)?;
+        if input.command.correlation_token == [0; 16] || input.expected < 0 || !valid_label(&input.command.name)
+            || !valid_label(&input.command.subject) || input.input_key.trim().is_empty()
+            || input.input_key.len() > 512 || input.input_key.as_bytes().contains(&0) {
+            return Err(OnceError::InvalidRequest);
+        }
+        self.full.log.db.begin()?;
+        // No early returns between begin and finish. Never expose a decision before COMMIT.
+        let result = self.lookup(input, ct).and_then(|hit| run(self, hit));
+        self.full.log.db.finish(result)
+    }
+
+    fn lookup(&mut self, input: &Attempt, ct: &Cancellation) -> Result<Option<Recorded>, OnceError> {
+        let token = guid::format(input.command.correlation_token);
+        // Two int keys are disjoint from the bigint stream-lock space. Always token first.
+        // The hash is for waiting only; the next statement sees a fresh READ COMMITTED snapshot.
+        self.full.log.db.query("SELECT pg_advisory_xact_lock(hashtext($1::text), hashtext($2::text))",
+            &[Some(&self.full.log.schema), Some(&token)])?;
+        let model = self.full.by_correlation(input.command.correlation_token, ct).map_err(OnceError::Store)?;
+        let sql = format!(r#"SELECT c."Id", c."Version", c."Expected", c."InputKey", e."Result",
+            COALESCE((SELECT max(p."Version") FROM {} p WHERE p."Id" = c."Id" AND p."Version" < c."Version"), 0)
+            FROM {} c LEFT JOIN {} e ON (e."Id", e."Version", e."CorrelationToken") =
+            (c."Id", c."Version", c."CorrelationToken") WHERE c."CorrelationToken" = $1::uuid"#,
+            self.full.log.table, self.claims, self.full.log.table);
+        let rows = self.full.log.db.query(&sql, &[Some(&token)])?;
+        ct.check().map_err(OnceError::Store)?;
+        if rows.len() == 0 && model.is_none() { return Ok(None); }
+        let stored = model.ok_or(OnceError::Unverified)?;
+        let key = stored.key();
+        if rows.len() != 1 || rows.required(0, 0)? != guid::format(key.id)
+            || rows.required(0, 1)? != key.version.to_string() || rows.required(0, 2)? != rows.required(0, 5)? {
+            return Err(OnceError::Unverified);
+        }
+        let outcome = match rows.get(0, 4)?.as_deref() {
+            Some("Success") => Outcome::Success,
+            Some("WithWarnings") => Outcome::WithWarnings,
+            _ => return Err(OnceError::Unverified),
+        };
+        if input.id != key.id || input.command.subject != stored.command().subject
+            || input.command.name != stored.command().name || rows.required(0, 2)? != input.expected.to_string()
+            || rows.required(0, 3)? != input.input_key {
+            return Err(OnceError::Reused);
+        }
+        Ok(Some(Recorded { key, outcome }))
+    }
+}

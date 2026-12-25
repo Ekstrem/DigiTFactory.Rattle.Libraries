@@ -80,6 +80,7 @@ fn main() {
     let mut full = FullEventStore::new(events, codec());
     assert_eq!(full.by_correlation(token, &ct), Ok(Some(old.clone())));
     assert_eq!(full.by_correlation(next.key().correlation_token, &ct), Ok(Some(next.clone())));
+    assert_eq!(full.by_correlation(update.candidate().key().correlation_token, &ct), Ok(None));
     assert_eq!(full.history(id, &ct), Ok(vec![old, next]));
     assert_eq!(full.history(state_id, &ct), Ok(Vec::new()));
     println!("Rattle exchange OK");

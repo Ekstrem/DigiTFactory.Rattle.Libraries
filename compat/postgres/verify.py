@@ -49,10 +49,11 @@ def main(source, bindir, work):
     dll = Path(__file__).parent / 'bin/Release/net10.0/Reference.dll'
     for command, marker in [(['dotnet', dll, 'seed'], 'EF seed OK'),
                             (['bazel-bin/compat/postgres/exchange'], 'Rattle exchange OK'),
-                            (['dotnet', dll, 'verify'], 'EF verify OK')]:
+                            (['dotnet', dll, 'verify'], 'EF verify OK: Full ES correlation 42/93/miss, duplicate accepted and rolled back')]:
         if subprocess.check_output(command, env=env, text=True, timeout=30).splitlines() != [marker]:
             raise ValueError(f'Expected {marker}')
     print('PostgreSQL exchange OK: EF -> Rattle -> EF; events, JSONB deltas, projections, snapshots and state v1')
+    print('PostgreSQL source Full ES OK: GetByCorrelationToken 42/93/miss; same token on another ID accepted and rolled back')
 
 
 if __name__ == '__main__':

@@ -255,41 +255,51 @@ impl<C: Codec> EventWriter<C::Value, Error> for FullEventStore<Serializer<C>> {
     }
 }
 
+pub(crate) fn encode<C: Codec>(serializer: &Serializer<C>, event: &DomainEvent<C::Value>) -> Result<Entry, Error> {
+    if event.version() < 0 || event.command().version <= event.version() { return Err(Error::Conflict); }
+    if serializer.format() != Format::JsonEnvelope { return Err(Error::InvalidData); }
+    let json = serializer.serialize(event.changes()).map_err(Error::Serialization)?;
+    let result = match event.outcome() {
+        Outcome::Success => "Success", Outcome::WithWarnings => "WithWarnings",
+        Outcome::Exception => return Err(Error::InvalidData),
+    };
+    Ok(Entry { id: event.id(), command: event.command().clone(), created_at: None,
+        context: event.context().name.to_string(), result: Some(result.to_string()), json: Some(json) })
+}
+
+// Requires lock_stream on this ID. READ COMMITTED starts a fresh snapshot after the wait.
+pub(crate) fn append_locked<C: Codec>(db: &mut Client, table: &str, serializer: &Serializer<C>,
+    event: &DomainEvent<C::Value>, entry: &Entry,
+) -> Result<(), Error> {
+    let expected = event.version();
+    let sql = format!(r#"SELECT "Version", "BoundedContext" FROM {} WHERE "Id" = $1::uuid
+        ORDER BY "Version" DESC LIMIT 1"#, table);
+    let head = db.query(&sql, &[Some(&guid::format(entry.id))])?;
+    if head.len() == 0 {
+        if expected != 0 { return Err(Error::Conflict); }
+    } else {
+        if head.required(0, 1)? != entry.context { return Err(Error::WrongContext); }
+        if expected == 0 || head.required(0, 0)? != expected.to_string() { return Err(Error::Conflict); }
+    }
+    let stored = insert(db, table, entry)?.required(0, 0)?;
+    // PostgreSQL normalizes JSONB numbers, whitespace and object keys. Do not
+    // acknowledge a delta that the chosen codec cannot read back unchanged.
+    let decoded = serializer.deserialize(&stored).map_err(Error::Serialization)?;
+    if &decoded != event.changes() { return Err(Error::InvalidData); }
+    Ok(())
+}
+
 impl EventLog {
     // Both ES strategies use exactly the same compare-and-append protocol. An optional
     // checkpoint runs after the normalized delta was verified, but BEFORE commit.
     pub(crate) fn append<C: Codec>(&mut self, serializer: &Serializer<C>, event: &DomainEvent<C::Value>,
         after: impl FnOnce(&mut Client, &str) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let expected = event.version();
-        if expected < 0 || event.command().version <= expected { return Err(Error::Conflict); }
-        if serializer.format() != Format::JsonEnvelope { return Err(Error::InvalidData); }
-        let json = serializer.serialize(event.changes()).map_err(Error::Serialization)?;
-        let result = match event.outcome() {
-            Outcome::Success => "Success", Outcome::WithWarnings => "WithWarnings",
-            Outcome::Exception => return Err(Error::InvalidData),
-        };
-        let entry = Entry { id: event.id(), command: event.command().clone(), created_at: None,
-            context: event.context().name.to_string(), result: Some(result.to_string()), json: Some(json) };
+        let entry = encode(serializer, event)?;
         let table = &self.table;
         self.db.transaction(|db| {
-            let id = guid::format(entry.id);
-            lock_stream(db, &id)?;
-            // Must be a separate statement: READ COMMITTED starts a fresh snapshot here.
-            let sql = format!(r#"SELECT "Version", "BoundedContext" FROM {} WHERE "Id" = $1::uuid
-                ORDER BY "Version" DESC LIMIT 1"#, table);
-            let head = db.query(&sql, &[Some(&id)])?;
-            if head.len() == 0 {
-                if expected != 0 { return Err(Error::Conflict); }
-            } else {
-                if head.required(0, 1)? != entry.context { return Err(Error::WrongContext); }
-                if expected == 0 || head.required(0, 0)? != expected.to_string() { return Err(Error::Conflict); }
-            }
-            let stored = insert(db, table, &entry)?.required(0, 0)?;
-            // PostgreSQL normalizes JSONB numbers, whitespace and object keys. Do not
-            // acknowledge a delta that the chosen codec cannot read back unchanged.
-            let decoded = serializer.deserialize(&stored).map_err(Error::Serialization)?;
-            if &decoded != event.changes() { return Err(Error::InvalidData); }
+            lock_stream(db, &guid::format(entry.id))?;
+            append_locked(db, table, serializer, event, &entry)?;
             after(db, table)
         })
     }

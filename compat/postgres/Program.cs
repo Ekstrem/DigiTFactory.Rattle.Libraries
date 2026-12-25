@@ -3,11 +3,13 @@ using System.Text.RegularExpressions;
 using DigiTFactory.Libraries.CommandRepository.Postgres;
 using DigiTFactory.Libraries.CommandRepository.Postgres.Configuration;
 using DigiTFactory.Libraries.CommandRepository.Postgres.Entities;
+using DigiTFactory.Libraries.CommandRepository.Postgres.Repositories;
 using DigiTFactory.Libraries.ReadRepository.Postgres;
 using DigiTFactory.Libraries.SeedWorks.Definition;
 using DigiTFactory.Libraries.SeedWorks.Serialization;
 using DigiTFactory.Libraries.SeedWorks.TacticalPatterns;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.Abstractions;
 
 // Test-only reader/writer. No application configuration, credentials or migrations.
 var socket = Environment.GetEnvironmentVariable("DTF_TEST_PG_SOCKET") ?? "";
@@ -93,7 +95,39 @@ var after = await reader.GetByIdAsync(id) ?? throw new InvalidDataException("Mis
 var values = serializer.Deserialize(after.Snapshot);
 if (after.Id != id || after.Version != 93 || values.Count != 2 || !Equals(values["count"], new IntVo(15))
     || !Equals(values["name"], new StringVo(Name))) throw new InvalidDataException("Read model mismatch");
-Console.WriteLine("EF verify OK");
+
+// Invoke the source Full ES implementation, not just EF row queries. The first
+// token addresses a historical prefix even after the Rattle update has committed.
+var source = new FullEventSourcingRepository<TestContext, HistoryModel>(log,
+    NullLogger<FullEventSourcingRepository<TestContext, HistoryModel>>.Instance, new ApplyDelta(serializer));
+var initial = await source.GetByCorrelationToken(first, default);
+var latest = await source.GetByCorrelationToken(second, default);
+if (initial.Id != id || initial.Version != 42 || initial.CorrelationToken != first
+    || initial.CommandName != "Create" || initial.SubjectName != "writer .NET"
+    || !Equals(initial.GetValueObjects()["count"], new IntVo(10))
+    || latest.Id != id || latest.Version != 93 || latest.CorrelationToken != second
+    || latest.CommandName != "Change" || latest.SubjectName != "writer Rattle"
+    || !Equals(latest.GetValueObjects()["count"], new IntVo(15))
+    || !Equals(latest.GetValueObjects()["name"], new StringVo(Name))
+    || await source.GetByCorrelationToken(stateSecond, default) is not null)
+    throw new InvalidDataException("Full ES correlation mismatch");
+
+// Prove the lack of uniqueness without choosing which of two unordered hits wins.
+await using (var probe = await log.Database.BeginTransactionAsync())
+{
+    await source.SaveEventAsync(new DomainEventEntry
+    {
+        Id = Guid.Parse("22334455-6677-4899-aabb-ccddeeff0011"), Version = 100, CorrelationToken = first,
+        CreatedAt = time, BoundedContext = "Scalar", CommandName = "Create", SubjectName = "duplicate",
+        ChangedValueObjectsJson = rows[0].ChangedValueObjectsJson, Result = "Success"
+    });
+    if (await log.Events.CountAsync(e => e.CorrelationToken == first) != 2)
+        throw new InvalidDataException("Expected a nonunique token");
+    await probe.RollbackAsync();
+}
+if (await log.Events.CountAsync(e => e.CorrelationToken == first) != 1)
+    throw new InvalidDataException("Duplicate token probe not rolled back");
+Console.WriteLine("EF verify OK: Full ES correlation 42/93/miss, duplicate accepted and rolled back");
 
 void VerifyAggregate(string json, Guid aggregateId, long version, Guid token, string command, string subject, int count)
 {
@@ -116,6 +150,26 @@ void VerifyAggregate(string json, Guid aggregateId, long version, Guid token, st
 sealed record StringVo(string Value) : IValueObject;
 sealed record IntVo(int Value) : IValueObject;
 sealed class TestContext : IBoundedContext { }
+sealed record HistoryModel(Guid Id, long Version, Guid CorrelationToken, string CommandName, string SubjectName,
+    IDictionary<string, IValueObject> Invariants) : IAnemicModel<TestContext>
+{
+    public IDictionary<string, IValueObject> GetValueObjects() => Invariants;
+}
+sealed class ApplyDelta(IValueObjectSerializer serializer) : IEventStreamRehydrator<TestContext, HistoryModel>
+{
+    public IReadOnlyList<HistoryModel> Rehydrate(IReadOnlyList<DomainEventEntry> events)
+    {
+        var result = new List<HistoryModel>();
+        var data = new Dictionary<string, IValueObject>();
+        foreach (var e in events)
+        {
+            foreach (var pair in serializer.Deserialize(e.ChangedValueObjectsJson)) data[pair.Key] = pair.Value;
+            result.Add(new HistoryModel(e.Id, e.Version, e.CorrelationToken, e.CommandName, e.SubjectName,
+                new Dictionary<string, IValueObject>(data)));
+        }
+        return result;
+    }
+}
 sealed class Projection : IVersionedReadModel<TestContext>
 {
     public Guid Id { get; set; }
