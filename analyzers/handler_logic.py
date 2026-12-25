@@ -17,11 +17,12 @@ from .syntax import (SCOPES, Source, bare, binding, children, field, local, pare
 LIB = 'dtf_seedworks::'
 MODEL, RESULT, CHECK, RULES = (LIB + name for name in ('Model', 'AggregateResult', 'Check', 'Rules'))
 OPERATION = LIB + 'AggregateOperation'
+REPORTS = {LIB + 'ValidationReport', LIB + 'OutcomeReport'}
 STAGES = {OPERATION, LIB + 'CommandChecks', LIB + 'StateStart', LIB + 'StateChecks'}
 STEPS = {*REGISTRATIONS, *SKIPS, 'finish'}
 SPECS = {LIB + 'BusinessOperation' + kind for kind in ('Specification', 'Validator', 'Assertion')}
-EXPORTS = {_name.rpartition('::')[2] for _name in {MODEL, RESULT, CHECK, RULES, FLAT, LIB + 'load',
-                                                  *STAGES, *SPECS}} | domain_types.MARKERS
+# Other marker globs are resolved by Traits, including module aliases and local shadows.
+EXPORTS = {_name.rpartition('::')[2] for _name in {MODEL, RESULT, CHECK, RULES, FLAT, LIB + 'load', *STAGES}}
 FAMILY = ('Root', 'State', 'AnemicModel')
 BUILDERS = ('RootBuilder', 'StateBuilder', 'ModelBuilder', 'AggregateBuilder')
 SETTERS = {'with_root', 'with_state', 'WithRoot', 'WithState'}
@@ -39,21 +40,21 @@ class _Types(FileTypes):
         nodes = list(product_items(source.tree.root_node))
         self.traits = domain_types.Traits.local(nodes)
         self.models = self.traits.matching(domain_types.MODEL, domain_types.ROOT) | {MODEL}
+        business = self.traits.matching(domain_types.SPECIFICATION)
+        self.ports = {'failure': business,
+                      'is_satisfied_by': business | self.traits.matching(domain_types.RESULT_SPECIFICATION),
+                      'validate_model': self.traits.matching(domain_types.MODEL_VALIDATOR)}
+        self.specs = set().union(*self.ports.values())
+        self.known = self.models | self.specs | REPORTS
+        self.preferred = self.models
         super().__init__(source)
-        self.specs = set(SPECS)
         self.builders, self.inherent = set(), set()
-        inherent = []
         for item in nodes:
-            if item.type != 'impl_item':
+            if item.type != 'impl_item' or field(item, 'trait'):
                 continue
-            owner, trait = self.nominal(field(item, 'type')), self.nominal(field(item, 'trait'))
+            owner = self.nominal(field(item, 'type'))
             if not owner:
                 continue
-            if trait in SPECS:
-                self.specs.add(owner)
-            if field(item, 'trait') is None:
-                inherent.append((owner, item))
-        for owner, item in inherent:
             for fn in children(field(item, 'body')):
                 if fn.type == 'function_item':
                     name = path(field(fn, 'name'))
@@ -65,9 +66,8 @@ class _Types(FileTypes):
         return name in self.models or _leaf(name).endswith(FAMILY)
 
     def bound(self, items, seen):
-        items = list(items)
-        specs = {self.nominal(item, seen) for item in items} & SPECS
-        return min(specs or {self.traits.file_name(item) for item in items} & self.models, default='')
+        names = {self.nominal(item, seen) for item in items}
+        return min(names & self.preferred or names & self.specs or names & self.models, default='')
 
     def nominal(self, node, seen=(), *, owned=False):
         resolved = super().nominal(node, seen, owned=owned)
@@ -75,7 +75,7 @@ class _Types(FileTypes):
         if not name or node.type not in ('identifier', 'type_identifier', 'generic_type', 'scoped_type_identifier',
                                          'scoped_identifier', 'generic_type_with_turbofish'):
             return resolved
-        if marked := self.traits.file_marker(node, resolved, self.models):
+        if marked := self.traits.file_marker(node, resolved, self.known):
             return marked
         head = name.partition('::')[0]
         if resolved.startswith(LIB) and head in ('crate', 'self', 'super') and self.source.resolve(node) == resolved:
@@ -102,11 +102,18 @@ class _Types(FileTypes):
         fn = self.value(field(call, 'function'))
         if fn is None or binding(fn) or (fn.type == 'identifier' and pattern_binding(fn)):
             return '', ''
-        if fn.type == 'field_expression':
-            return self.receiver_type(field(fn, 'value'), depth + 1), text(field(fn, 'field')).removeprefix('r#')
-        if fn.type == 'scoped_identifier':
-            return self.nominal(field(fn, 'path')), path(field(fn, 'name'))
-        return '', self.nominal(fn)
+        if fn.type not in ('field_expression', 'scoped_identifier'):
+            return '', self.nominal(fn)
+        method = text(field(fn, 'field') or field(fn, 'name')).removeprefix('r#')
+        # A generic can implement several ports as well as a context model. Choose
+        # the bound for this call, restoring the outer choice after nested calls.
+        previous, self.preferred = self.preferred, self.ports.get(method, self.models)
+        try:
+            if fn.type == 'field_expression':
+                return self.receiver_type(field(fn, 'value'), depth + 1), method
+            return self.nominal(field(fn, 'path')), method
+        finally:
+            self.preferred = previous
 
     def receiver_type(self, node, depth=0):
         node = bare(node)
@@ -159,10 +166,12 @@ class _Types(FileTypes):
             return 'commit'
         if owner == OPERATION and method == 'commit':
             return 'AggregateOperation::commit'
+        if owner in REPORTS and method == 'evaluate' and target.type == 'scoped_identifier':
+            return _leaf(owner) + '::evaluate'
+        if owner in self.ports.get(method, ()) and (owner, method) not in self.inherent:
+            return _leaf(owner) + '::' + method
         if ((owner in STAGES and method in STEPS) or (owner == RULES and method in ('one', 'and'))
-                or (owner == CHECK and method in ('Block', 'Warn'))
-                or (owner in self.specs and method in ('is_satisfied_by', 'failure')
-                    and (owner, method) not in self.inherent)):
+                or (owner == CHECK and method in ('Block', 'Warn'))):
             return _leaf(owner) + '::' + method
         if target.type in ('identifier', 'scoped_identifier') and self.predicate(target):
             return 'predicate'

@@ -1,0 +1,19 @@
+#![dialect(Rust)]
+use dtf_seedworks::*;
+struct Counts;
+impl BoundedContext for Counts { fn description() -> Context { Context { name: "Counts", microservice_version: 1 } } }
+#[derive(Clone, PartialEq)]
+struct Total(i32);
+impl ValueObject for Total { fn context() -> Context { Counts::description() } }
+impl ContextValue<Counts> for Total {}
+struct StateOnly;
+impl ResultSpecification<Counts, Total, i32> for StateOnly {
+    fn is_satisfied_by(&self, _: &OperationData<'_, Counts, Total>) -> bool { true }
+    fn reason(&self) -> Option<&str> { None }
+    fn domain_result(&self) -> i32 { 0 }
+}
+impl ResultAssertion<Counts, Total, i32> for StateOnly {}
+fn accept(_: impl ResultValidator<Counts, Total, i32>) {}
+fn probe() {
+    accept(StateOnly); // reject
+}

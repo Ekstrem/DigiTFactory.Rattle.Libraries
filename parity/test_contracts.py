@@ -54,6 +54,30 @@ class CompilerControls(unittest.TestCase):
                             log + 'error: syntax\n'):
                     self.assertFalse(correct_failure(name, 1, bad))
 
+    def test_validation_controls_bind_roles_context_output_and_decision_boundary(self):
+        failures = {
+            'entity_as_operation': "`Existing` doesn't implement `OperationValidator<Counts, Total>`",
+            'operation_as_entity': "`Start` doesn't implement `EntityValidator<Counts, Total>`",
+            'foreign_operation': "`Start` doesn't implement `OperationValidator<Counts, Total>`",
+            'typed_as_staged': "`Diagnostic` doesn't implement `BusinessOperationValidator<Total>`",
+            'assertion_as_result': "`StateOnly` doesn't implement `ResultValidator<Counts, Total, i32>`",
+            'result_as_assertion': "`CommandOnly` doesn't implement `ResultAssertion<Counts, Total, i32>`",
+            'wrong_rule_output': "`CustomCode` doesn't implement `ResultValidator<Counts, Total, Outcome>`",
+            'report_as_result': 'expected `AggregateResult<Total>`, found `ValidationReport<Counts, Total, Outcome>`',
+        }
+        for name, message in failures.items():
+            at = f'\n --> parity/compile/src/{name}.rt:{location(name)}:12\n'
+            log = 'error: ' + message + at
+            with self.subTest(name=name):
+                self.assertTrue(correct_failure(name, 1, log))
+                for other in failures.values():
+                    if message != other:
+                        self.assertFalse(correct_failure(name, 1, 'error: ' + other + at))
+                for token in ('Counts', 'Total', 'Outcome', 'i32', 'Validator', 'Assertion', 'Report'):
+                    if token in message:
+                        self.assertFalse(correct_failure(name, 1, log.replace(token, 'Different')))
+                self.assertFalse(correct_failure(name, 1, log + 'error: imported wrong crate\n'))
+
     def test_storage_needs_exact_marker_context_and_observer(self):
         for name, owner, trait in [
                 ('missing_read_marker', 'PlainReadModel', 'ReadModel<Counts>'),

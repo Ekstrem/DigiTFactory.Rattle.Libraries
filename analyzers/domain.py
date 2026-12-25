@@ -126,7 +126,7 @@ def inspect_source(source, domain_project=False, types=None, notice=None):
     checked = set()
     purity = {}
     for call in source.calls:
-        kind = construction.root_kind(source, call)
+        kind = construction.root_kind(source, call, types)
         if not kind:
             continue
         owner = next((p for p in parents(call) if p.type == 'function_item'), None)
@@ -161,14 +161,15 @@ def inspect_source(source, domain_project=False, types=None, notice=None):
             seen, reported = set(), set()
             for arg in entries:
                 if arg in typed:
-                    spec = types.specification(arg)
-                    name = spec.name if spec else '?'
-                    if spec and stage not in spec.roles:
+                    candidate = types.rule_name(arg)
+                    spec = types.specifications.get(candidate)
+                    definition = spec.at if spec else types.standalone.get(candidate)
+                    name = candidate if definition else '?'
+                    if spec and stage in spec.roles:
+                        types.registrations.add(spec.key)
+                    elif definition:
                         diagnostics.append(diagnostic('016', arg, operation, name, stage,
                                                       f'{name} requires {domain_types.ROLES[stage]} for {stage}'))
-                    elif spec:
-                        types.registrations.add(spec.key)
-                    definition = spec.at if spec else None
                 else:
                     name, definition = specification(source, arg)
                 row[stage].append(name)

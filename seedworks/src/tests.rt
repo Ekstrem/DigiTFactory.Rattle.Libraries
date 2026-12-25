@@ -961,3 +961,185 @@ fn interaction_codes_match_the_declared_order_and_reject_unknown_values() {
         assert_eq!(Interaction::from_code(unknown), None);
     }
 }
+
+use crate::{EntityValidator, ModelValidator, OperationData, OperationValidator, RegisteredRule,
+    ResultSpecification, ValidationError, ValidationReport};
+
+#[test]
+fn operation_data_uses_the_same_delta_as_the_decision() {
+    let old = Model::new([1; 16], command(42), Values::new())
+        .with("clear", Some(Field::Number(12))).with("absent", Some(Field::Number(3)))
+        .with("keep", Some(Field::Enabled(true))).with("null", None);
+    let next = Model::new([1; 16], command(50), Values::new())
+        .with("clear", None).with("empty", None).with("null", Some(Field::Number(3)))
+        .with("keep", Some(Field::Enabled(true)));
+    let data = OperationData::<LocalContext, Field>::commit(&old, &next);
+    assert!(std::ptr::eq(data.before().values(), old.values()));
+    assert!(std::ptr::eq(data.candidate().values(), next.values()));
+    let changed = data.changes();
+    assert_eq!(changed.len(), 2);
+    assert_eq!(changed.get("clear"), Some(&None));
+    assert_eq!(changed.get("null"), Some(&Some(Field::Number(3))));
+    assert_eq!(&changed, commit(&old, &next, Rules::skip(), Rules::skip()).changes());
+}
+
+struct Counted<'a> {
+    calls: &'a Cell<i32>,
+    index: i32,
+    pass: bool,
+    key: Option<&'static str>,
+}
+
+// Non-Clone, non-Copy, non-Ord output; the dictionary owns each fresh value.
+struct Code(i32);
+impl<'a> ResultSpecification<LocalContext, Field, Code> for Counted<'a> {
+    fn is_satisfied_by(&self, data: &OperationData<'_, LocalContext, Field>) -> bool {
+        assert_eq!(data.before().version(), 42);
+        assert_eq!(data.candidate().version(), 50);
+        self.calls.set(10 * self.calls.get() + self.index);
+        self.pass
+    }
+    fn reason(&self) -> Option<&str> {
+        self.calls.set(10 * self.calls.get() + 4);
+        self.key
+    }
+    fn domain_result(&self) -> Code {
+        self.calls.set(10 * self.calls.get() + 5);
+        Code(self.index)
+    }
+}
+
+#[test]
+fn validation_runs_every_predicate_before_reading_failed_properties() {
+    let calls = Cell::new(0);
+    let a = Counted { calls: &calls, index: 1, pass: false, key: Some("first") };
+    let b = Counted { calls: &calls, index: 2, pass: true, key: None };
+    let c = Counted { calls: &calls, index: 3, pass: false, key: Some("last") };
+    let report = {
+        let (old, next) = pair();
+        let data = OperationData::commit(&old, &next);
+        ValidationReport::evaluate(&data, &[&RegisteredRule::new(&a), &RegisteredRule::new(&b),
+            &RegisteredRule::new(&c)]).unwrap()
+    };
+    assert!(!report.result());
+    assert_eq!(calls.get(), 123);
+    let reasons = report.failed_reasons().unwrap();
+    assert_eq!(calls.get(), 1234545);
+    assert_eq!(reasons.entries().len(), 2);
+    assert_eq!(reasons.get("last").unwrap().0, 3);
+    calls.set(0);
+    let again = report.failed_reasons().unwrap().into_entries();
+    assert_eq!(again[0].1.0, 1);
+    assert_eq!(calls.get(), 4545);
+}
+
+#[test]
+fn validation_distinguishes_empty_case_and_unicode_keys_in_insertion_order() {
+    let (old, next) = pair();
+    let data = OperationData::commit(&old, &next);
+    let calls = Cell::new(0);
+    let a = Counted { calls: &calls, index: 1, pass: false, key: Some("ё") };
+    let b = Counted { calls: &calls, index: 2, pass: false, key: Some("") };
+    let c = Counted { calls: &calls, index: 3, pass: false, key: Some("Ё") };
+    let report = ValidationReport::evaluate(&data, &[&RegisteredRule::new(&a), &RegisteredRule::new(&b),
+        &RegisteredRule::new(&c)]).unwrap();
+    let reasons = report.failed_reasons().unwrap();
+    assert_eq!(reasons.entries()[0].0, "ё");
+    assert_eq!(reasons.get("").unwrap().0, 2);
+    assert_eq!(reasons.get("Ё").unwrap().0, 3);
+    assert!(reasons.get("е\u{308}").is_none());
+}
+
+#[test]
+fn validation_rejects_repeated_handle_after_its_predicate_even_on_pass() {
+    let (old, next) = pair();
+    let data = OperationData::commit(&old, &next);
+    let calls = Cell::new(0);
+    let a = Counted { calls: &calls, index: 1, pass: true, key: None };
+    let b = Counted { calls: &calls, index: 2, pass: false, key: Some("last") };
+    let first = RegisteredRule::new(&a);
+    let second = RegisteredRule::new(&b);
+    let result = ValidationReport::evaluate(&data, &[&first, &second, &first, &second]);
+    assert!(matches!(result, Err(ValidationError::DuplicateRule)));
+    assert_eq!(calls.get(), 121);
+}
+
+#[test]
+fn validation_stops_materialization_at_null_or_repeated_reason() {
+    let (old, next) = pair();
+    let data = OperationData::commit(&old, &next);
+    for (key, error) in [(None, ValidationError::MissingReason), (Some("same"), ValidationError::DuplicateReason)] {
+        let calls = Cell::new(0);
+        let a = Counted { calls: &calls, index: 1, pass: false, key: Some("same") };
+        let b = Counted { calls: &calls, index: 2, pass: false, key };
+        let c = Counted { calls: &calls, index: 3, pass: false, key: Some("unused") };
+        let report = ValidationReport::evaluate(&data, &[&RegisteredRule::new(&a), &RegisteredRule::new(&b),
+            &RegisteredRule::new(&c)]).unwrap();
+        assert_eq!(calls.get(), 123);
+        assert!(!report.result());
+        assert_eq!(report.failed_reasons().err(), Some(error));
+        assert_eq!(calls.get(), 1234545);
+    }
+}
+
+struct Always;
+impl ResultSpecification<LocalContext, Field, Outcome> for Always {
+    fn is_satisfied_by(&self, _: &OperationData<'_, LocalContext, Field>) -> bool { true }
+    fn reason(&self) -> Option<&str> { panic!("a passed rule has no failure") }
+    fn domain_result(&self) -> Outcome { panic!("a passed rule has no result") }
+}
+
+#[test]
+fn validation_distinguishes_handles_for_zero_sized_rules() {
+    let (old, next) = pair();
+    let data = OperationData::commit(&old, &next);
+    let first = RegisteredRule::new(&Always);
+    let other = RegisteredRule::new(&Always);
+    let report = crate::OutcomeReport::evaluate(&data, &[&first, &other]).unwrap();
+    assert!(report.result());
+    assert!(report.failed_reasons().unwrap().entries().is_empty());
+    assert!(crate::OutcomeReport::evaluate(&data, &[]).unwrap().result());
+    assert!(matches!(crate::OutcomeReport::evaluate(&data, &[&first, &first]), Err(ValidationError::DuplicateRule)));
+}
+
+#[test]
+fn validation_treats_the_result_as_payload_not_a_decision() {
+    struct Legacy;
+    impl ResultSpecification<LocalContext, Field, Outcome> for Legacy {
+        fn is_satisfied_by(&self, _: &OperationData<'_, LocalContext, Field>) -> bool { false }
+        fn reason(&self) -> Option<&str> { Some("inconsistent") }
+        fn domain_result(&self) -> Outcome { Outcome::Success }
+    }
+    let (old, next) = pair();
+    let data = OperationData::commit(&old, &next);
+    let report = crate::OutcomeReport::evaluate(&data, &[&RegisteredRule::new(&Legacy)]).unwrap();
+    assert!(!report.result());
+    assert_eq!(report.failed_reasons().unwrap().get("inconsistent"), Some(&Outcome::Success));
+}
+
+struct Change;
+impl ModelValidator<LocalContext, Field> for Change {
+    fn validate_model(&self, model: &dyn crate::ContextModel<LocalContext, crate::Guid, Field>) -> bool {
+        model.command_name() == self.name() && model.version() == 42
+    }
+}
+impl OperationValidator<LocalContext, Field> for Change { fn name(&self) -> &str { "Change" } }
+struct HasAmount;
+impl ModelValidator<LocalContext, Field> for HasAmount {
+    fn validate_model(&self, model: &dyn crate::ContextModel<LocalContext, crate::Guid, Field>) -> bool {
+        matches!(model.values().get("n"), Some(Some(Field::Number(_))))
+    }
+}
+impl EntityValidator<LocalContext, Field> for HasAmount {}
+
+#[test]
+fn unary_roles_validate_only_the_supplied_snapshot() {
+    let (old, next) = pair();
+    let operation: &dyn OperationValidator<LocalContext, Field> = &Change;
+    let entity: &dyn EntityValidator<LocalContext, Field> = &HasAmount;
+    assert_eq!(operation.name(), "Change");
+    assert!(operation.validate_model(&old));
+    assert!(!operation.validate_model(&next));
+    assert!(!entity.validate_model(&old));
+    assert!(entity.validate_model(&next));
+}

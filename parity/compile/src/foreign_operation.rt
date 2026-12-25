@@ -1,0 +1,20 @@
+#![dialect(Rust)]
+use dtf_seedworks::*;
+struct Counts;
+struct Remote;
+impl BoundedContext for Counts { fn description() -> Context { Context { name: "Counts", microservice_version: 1 } } }
+impl BoundedContext for Remote { fn description() -> Context { Counts::description() } }
+#[derive(Clone, PartialEq)]
+struct Total(i32);
+impl ValueObject for Total { fn context() -> Context { Counts::description() } }
+impl ContextValue<Counts> for Total {}
+impl ContextValue<Remote> for Total {}
+struct Start;
+impl ModelValidator<Remote, Total> for Start {
+    fn validate_model(&self, _: &dyn ContextModel<Remote, Guid, Total>) -> bool { true }
+}
+impl OperationValidator<Remote, Total> for Start { fn name(&self) -> &str { "Start" } }
+fn accept(_: impl OperationValidator<Counts, Total>) {}
+fn probe() {
+    accept(Start); // reject
+}

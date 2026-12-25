@@ -2,6 +2,7 @@
 
 //! Differential SeedWorks probe. The counters belong only to this test client.
 mod keys;
+mod validation;
 use std::cell::Cell;
 use dtf_seedworks::{AggregateOperation, AggregateResult, BusinessOperationAssertion,
     BusinessOperationSpecification, BusinessOperationValidator, Check, Command, Context,
@@ -147,8 +148,12 @@ fn exercise(a: char, b: char, c: char, d: char) {
 fn main() {
     let mut args = std::env::args().skip(1);
     if let Some(mode) = args.next() {
-        assert_eq!(mode, "--keys");
         assert!(args.next().is_none());
+        if mode == "--validation" {
+            validation::print_validation();
+            return;
+        }
+        assert_eq!(mode, "--keys");
         keys::print_keys();
         return;
     }

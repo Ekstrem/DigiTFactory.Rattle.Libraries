@@ -1,0 +1,109 @@
+//! Standalone SeedWorks validation. A report, even one containing Outcome values,
+//! is not a decision, cannot produce an event and does not advance either stage.
+use crate::{BoundedContext, ContextModel, ContextValue, Guid, Outcome, Values};
+
+/// TacticalPatterns.IValidator validates one snapshot, not an operation pair.
+pub trait ModelValidator<C: BoundedContext, V: ContextValue<C>> {
+    fn validate_model(&self, model: &dyn ContextModel<C, Guid, V>) -> bool;
+}
+
+pub trait EntityValidator<C: BoundedContext, V: ContextValue<C>>: ModelValidator<C, V> {}
+pub trait OperationValidator<C: BoundedContext, V: ContextValue<C>>: ModelValidator<C, V> {
+    fn name(&self) -> &str;
+}
+
+/// The two views remain borrowed. Compute the same candidate-only delta as commit on demand.
+pub struct OperationData<'a, C: BoundedContext, V: ContextValue<C>> {
+    before: &'a dyn ContextModel<C, Guid, V>,
+    candidate: &'a dyn ContextModel<C, Guid, V>,
+}
+
+impl<'a, C: BoundedContext, V: ContextValue<C>> OperationData<'a, C, V> {
+    pub fn commit(before: &'a dyn ContextModel<C, Guid, V>, candidate: &'a dyn ContextModel<C, Guid, V>) -> Self {
+        Self { before, candidate }
+    }
+
+    pub fn before(&self) -> &'a dyn ContextModel<C, Guid, V> { self.before }
+    pub fn candidate(&self) -> &'a dyn ContextModel<C, Guid, V> { self.candidate }
+    pub fn changes(&self) -> Values<V> {
+        crate::model::changed_values(self.before.values(), self.candidate.values())
+    }
+}
+
+/// R is opaque to this API. None represents a null dictionary key, not an empty string.
+pub trait ResultSpecification<C: BoundedContext, V: ContextValue<C>, R> {
+    fn is_satisfied_by(&self, data: &OperationData<'_, C, V>) -> bool;
+    fn reason(&self) -> Option<&str>;
+    fn domain_result(&self) -> R;
+}
+
+pub trait ResultValidator<C: BoundedContext, V: ContextValue<C>, R>: ResultSpecification<C, V, R> {}
+pub trait ResultAssertion<C: BoundedContext, V: ContextValue<C>, R>: ResultSpecification<C, V, R> {}
+
+/// One handle per logical rule instance. Reuse its reference to repeat that instance.
+/// Separate handles are distinct even for a zero-sized rule with the same data address.
+pub struct RegisteredRule<'a, C: BoundedContext, V: ContextValue<C>, R> {
+    rule: &'a dyn ResultSpecification<C, V, R>,
+}
+
+impl<'a, C: BoundedContext, V: ContextValue<C>, R> RegisteredRule<'a, C, V, R> {
+    pub fn new(rule: &'a dyn ResultSpecification<C, V, R>) -> Self { Self { rule } }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValidationError { DuplicateRule, MissingReason, DuplicateReason }
+
+/// A fresh, ordered, case-sensitive dictionary for a small domain rule set.
+/// Linear lookup preserves input order and requires no traits on result values.
+pub struct FailedReasons<R> {
+    entries: Vec<(String, R)>,
+}
+
+impl<R> FailedReasons<R> {
+    pub fn get(&self, reason: &str) -> Option<&R> {
+        for (key, value) in &self.entries {
+            if key == reason { return Some(value); }
+        }
+        None
+    }
+    pub fn entries(&self) -> &[(String, R)] { &self.entries }
+    pub fn into_entries(self) -> Vec<(String, R)> { self.entries }
+}
+
+/// Only failed specifications are retained. The model pair need not outlive evaluation.
+pub struct ValidationReport<'a, C: BoundedContext, V: ContextValue<C>, R> {
+    failed: Vec<&'a dyn ResultSpecification<C, V, R>>,
+}
+
+pub type OutcomeReport<'a, C, V> = ValidationReport<'a, C, V, Outcome>;
+
+impl<'a, C: BoundedContext, V: ContextValue<C>, R> ValidationReport<'a, C, V, R> {
+    pub fn evaluate(data: &OperationData<'_, C, V>, rules: &[&RegisteredRule<'a, C, V, R>])
+        -> Result<Self, ValidationError> {
+        let mut failed = Vec::new();
+        for (index, current) in rules.iter().enumerate() {
+            // ToDictionary runs its value selector before detecting a duplicate key.
+            let passed = current.rule.is_satisfied_by(data);
+            for previous in &rules[..index] {
+                if std::ptr::eq(*previous, *current) { return Err(ValidationError::DuplicateRule); }
+            }
+            if !passed { failed.push(current.rule); }
+        }
+        Ok(Self { failed })
+    }
+
+    pub fn result(&self) -> bool { self.failed.is_empty() }
+
+    pub fn failed_reasons(&self) -> Result<FailedReasons<R>, ValidationError> {
+        let mut reasons = FailedReasons { entries: Vec::new() };
+        for rule in &self.failed {
+            // Getter order, including for a null or duplicate key, is observable.
+            let key = rule.reason();
+            let value = rule.domain_result();
+            let key = key.ok_or(ValidationError::MissingReason)?;
+            if reasons.get(key).is_some() { return Err(ValidationError::DuplicateReason); }
+            reasons.entries.push((key.to_string(), value));
+        }
+        Ok(reasons)
+    }
+}

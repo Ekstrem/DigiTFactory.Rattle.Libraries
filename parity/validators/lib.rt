@@ -6,3 +6,5 @@ pub mod rules;
 // The implementations in rules use aliases for both types.
 pub struct NamedValidator;
 pub struct SubjectAssertion;
+
+pub mod extras;

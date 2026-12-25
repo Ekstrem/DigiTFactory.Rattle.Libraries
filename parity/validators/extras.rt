@@ -1,0 +1,102 @@
+use dtf_seedworks::{BoundedContext, Context, ContextModel, ContextValue, EntityValidator, Guid,
+    ModelValidator, OperationData, OperationValidator, ResultAssertion, ResultSpecification,
+    ResultValidator as CommandRole, ValueObject};
+
+pub struct Ledger;
+impl BoundedContext for Ledger {
+    fn description() -> Context { Context { name: "Ledger", microservice_version: 1 } }
+}
+#[derive(Clone, PartialEq)]
+pub enum Amount { Units(i32) }
+impl ValueObject for Amount { fn context() -> Context { Ledger::description() } }
+impl ContextValue<Ledger> for Amount {}
+
+pub struct RevisionValidator;
+impl ResultSpecification<Ledger, Amount, i32> for RevisionValidator {
+    fn is_satisfied_by(&self, data: &OperationData<'_, Ledger, Amount>) -> bool {
+        data.before().version() < data.candidate().version()
+    }
+    fn reason(&self) -> Option<&str> { Some("stale") }
+    fn domain_result(&self) -> i32 { -7 }
+}
+impl CommandRole<Ledger, Amount, i32> for RevisionValidator {}
+
+pub struct PresentAssertion;
+impl ResultSpecification<Ledger, Amount, i32> for PresentAssertion {
+    fn is_satisfied_by(&self, data: &OperationData<'_, Ledger, Amount>) -> bool { !data.changes().is_empty() }
+    fn reason(&self) -> Option<&str> { Some("unchanged") }
+    fn domain_result(&self) -> i32 { 42 }
+}
+impl ResultAssertion<Ledger, Amount, i32> for PresentAssertion {}
+
+pub struct EntryValidator;
+impl ModelValidator<Ledger, Amount> for EntryValidator {
+    fn validate_model(&self, model: &dyn ContextModel<Ledger, Guid, Amount>) -> bool { model.version() > 0 }
+}
+impl EntityValidator<Ledger, Amount> for EntryValidator {}
+
+pub struct AdjustValidator;
+impl ModelValidator<Ledger, Amount> for AdjustValidator {
+    fn validate_model(&self, model: &dyn ContextModel<Ledger, Guid, Amount>) -> bool { model.version() >= 0 }
+}
+impl OperationValidator<Ledger, Amount> for AdjustValidator { fn name(&self) -> &str { "Adjust" } }
+
+pub struct PlainModelValidator;
+impl ModelValidator<Ledger, Amount> for PlainModelValidator {
+    fn validate_model(&self, _: &dyn ContextModel<Ledger, Guid, Amount>) -> bool { true }
+}
+
+pub struct BareResultValidator;
+impl ResultSpecification<Ledger, Amount, i32> for BareResultValidator {
+    fn is_satisfied_by(&self, _: &OperationData<'_, Ledger, Amount>) -> bool { true }
+    fn reason(&self) -> Option<&str> { None }
+    fn domain_result(&self) -> i32 { 0 }
+}
+
+pub struct SwappedValidator;
+impl ResultSpecification<Ledger, Amount, i32> for SwappedValidator {
+    fn is_satisfied_by(&self, _: &OperationData<'_, Ledger, Amount>) -> bool { true }
+    fn reason(&self) -> Option<&str> { None }
+    fn domain_result(&self) -> i32 { 0 }
+}
+impl ResultAssertion<Ledger, Amount, i32> for SwappedValidator {}
+
+pub struct SwappedAssertion;
+impl ResultSpecification<Ledger, Amount, i32> for SwappedAssertion {
+    fn is_satisfied_by(&self, _: &OperationData<'_, Ledger, Amount>) -> bool { true }
+    fn reason(&self) -> Option<&str> { None }
+    fn domain_result(&self) -> i32 { 0 }
+}
+impl CommandRole<Ledger, Amount, i32> for SwappedAssertion {}
+
+use dtf_seedworks::Outcome;
+
+pub struct SuccessOnFailure;
+impl ResultSpecification<Ledger, Amount, Outcome> for SuccessOnFailure {
+    fn is_satisfied_by(&self, _: &OperationData<'_, Ledger, Amount>) -> bool { false }
+    fn reason(&self) -> Option<&str> { Some("invalid") }
+    fn domain_result(&self) -> Outcome { Outcome::Success }
+}
+
+pub struct ReviewOnFailure;
+impl ResultSpecification<Ledger, Amount, Outcome> for ReviewOnFailure {
+    fn is_satisfied_by(&self, _: &OperationData<'_, Ledger, Amount>) -> bool { false }
+    fn reason(&self) -> Option<&str> { Some("review") }
+    fn domain_result(&self) -> Outcome { Outcome::WithWarnings }
+}
+
+pub struct SettingsAssertion;
+impl ResultSpecification<Ledger, Amount, i32> for SettingsAssertion {
+    fn is_satisfied_by(&self, _: &OperationData<'_, Ledger, Amount>) -> bool { true }
+    fn reason(&self) -> Option<&str> { Some("configuration") }
+    fn domain_result(&self) -> i32 { if std::env::var("LEDGER_STRICT").is_ok() { -1 } else { 1 } }
+}
+impl ResultAssertion<Ledger, Amount, i32> for SettingsAssertion {}
+
+pub struct InputValidator(Amount);
+impl ResultSpecification<Ledger, Amount, i32> for InputValidator {
+    fn is_satisfied_by(&self, _: &OperationData<'_, Ledger, Amount>) -> bool { self.0 != Amount::Units(0) }
+    fn reason(&self) -> Option<&str> { Some("zero") }
+    fn domain_result(&self) -> i32 { -7 }
+}
+impl CommandRole<Ledger, Amount, i32> for InputValidator {}

@@ -10,6 +10,7 @@ mod query;
 mod repository;
 mod request;
 mod stages;
+mod validation;
 
 pub use characteristics::{Aggregate, AggregateRoot, AnemicModel, CommandSubject, Entity,
     HasCorrelationToken, HasKey, HasNext, HasParent, HasPrevious, HasVersion, ReadModel, VersionedReadModel};
@@ -24,6 +25,9 @@ pub use repository::{Cancellation, EventWriter, ModelRepository, Page, ReadModel
     ReadRepository, Row, StoreError, Version, load, project_delta};
 pub use request::{CommandRequest, QueryRequest, Request, handle_command, handle_query};
 pub use stages::{AggregateOperation, CommandChecks, StateStart, StateChecks};
+pub use validation::{EntityValidator, FailedReasons, ModelValidator, OperationData, OperationValidator,
+    OutcomeReport, RegisteredRule, ResultAssertion, ResultSpecification, ResultValidator,
+    ValidationError, ValidationReport};
 
 /// A handler belongs to a bounded context. A marker alone cannot receive events.
 pub trait DomainEventHandler<C: BoundedContext> {}

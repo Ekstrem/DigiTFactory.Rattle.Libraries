@@ -21,16 +21,34 @@ CONTEXT_VALUE = 'dtf_seedworks::ContextValue'
 SPECIFICATION = 'dtf_seedworks::BusinessOperationSpecification'
 VALIDATOR = 'dtf_seedworks::BusinessOperationValidator'
 ASSERTION = 'dtf_seedworks::BusinessOperationAssertion'
+RESULT_SPECIFICATION = 'dtf_seedworks::ResultSpecification'
+RESULT_VALIDATOR = 'dtf_seedworks::ResultValidator'
+RESULT_ASSERTION = 'dtf_seedworks::ResultAssertion'
+MODEL_VALIDATOR = 'dtf_seedworks::ModelValidator'
+ENTITY_VALIDATOR = 'dtf_seedworks::EntityValidator'
+OPERATION_VALIDATOR = 'dtf_seedworks::OperationValidator'
+# Only business roles may register with AggregateOperation. Naming is broader.
 ROLES = {'command': VALIDATOR, 'state': ASSERTION}
+VALIDATORS = (VALIDATOR, RESULT_VALIDATOR, ENTITY_VALIDATOR, OPERATION_VALIDATOR)
+ASSERTIONS = (ASSERTION, RESULT_ASSERTION)
+PURE_PORTS = {SPECIFICATION, RESULT_SPECIFICATION, OPERATION_VALIDATOR}
+SUCCESS_VALUES = {
+    (SPECIFICATION, 'failure'): {'dtf_seedworks::Outcome::Success', 'dtf_seedworks::Check::Pass',
+                                 'dtf_seedworks::SpecificationFailure::Success'},
+    (RESULT_SPECIFICATION, 'domain_result'): {'dtf_seedworks::Outcome::Success'},
+}
 # Nominal edges only. The compiler checks the arguments, including agreement on C.
 SUPERS = {AGGREGATE: (MODEL,), ROOT: (VALUE,), 'dtf_seedworks::Entity': (VALUE,),
           CONTEXT_MODEL: (MODEL,), CONTEXT_AGGREGATE: (AGGREGATE, CONTEXT_MODEL),
           CONTEXT_ROOT: (ROOT, CONTEXT_VALUE), CONTEXT_VALUE: (VALUE,),
           'dtf_seedworks::HasComplexKey': ('dtf_seedworks::HasKey', 'dtf_seedworks::HasVersion'),
-          VALIDATOR: (SPECIFICATION,), ASSERTION: (SPECIFICATION,)}
+          VALIDATOR: (SPECIFICATION,), ASSERTION: (SPECIFICATION,),
+          RESULT_VALIDATOR: (RESULT_SPECIFICATION,), RESULT_ASSERTION: (RESULT_SPECIFICATION,),
+          ENTITY_VALIDATOR: (MODEL_VALIDATOR,), OPERATION_VALIDATOR: (MODEL_VALIDATOR,)}
 MARKERS = {name.split('::')[-1] for name in set(SUPERS).union(*SUPERS.values())}
 GUID = 'dtf_seedworks::Guid'
-EXPORTS = MARKERS | {'Guid', 'AggregateResult', 'SpecificationFailure', 'Outcome', 'Check', 'KeyedEvent'}
+EXPORTS = MARKERS | {'Guid', 'AggregateOperation', 'AggregateResult', 'SpecificationFailure', 'Outcome', 'Check',
+                     'KeyedEvent', 'ValidationReport', 'OutcomeReport'}
 IMPLEMENTATION = {'implementation', 'Implementation'}
 TYPES = ('struct_item', 'enum_item', 'trait_item')
 ITEMS = (*TYPES, 'impl_item', 'type_item', 'mod_item', 'use_declaration', 'function_item', 'extern_crate_declaration')
@@ -42,7 +60,8 @@ class Specification:
     name: str
     file: Path
     at: object
-    roles: set
+    roles: set  # AggregateOperation stages only; empty for standalone checks.
+    accepts_input: bool
     methods: list
     issues: set
 
@@ -63,10 +82,11 @@ class TypeInfo:
     prefix: str = 'crate'
     names: object = None
     specifications: dict = member(default_factory=dict)
+    standalone: dict = member(default_factory=dict)
     registrations: set = member(default_factory=set)
     declared: list = member(default_factory=list)
 
-    def specification(self, arg):
+    def rule_name(self, arg):
         """Resolve unit, tuple and named forms, or explicit local type annotations."""
         node = bare(arg)
         while node and node.type == 'identifier':
@@ -80,8 +100,7 @@ class TypeInfo:
             if ty := field(decl, 'type'):
                 while ty and ty.type == 'reference_type':
                     ty = field(ty, 'type')
-                full = self.names.expression(ty, self.prefix, typed=True)
-                return self.specifications.get(full)
+                return self.names.expression(ty, self.prefix)
             if decl.type != 'let_declaration':
                 return None
             node = bare(field(decl, 'value'))
@@ -95,8 +114,7 @@ class TypeInfo:
             node = field(node, 'name')
         if not node or node.type not in ('identifier', 'type_identifier', 'scoped_type_identifier', 'scoped_identifier'):
             return None
-        full = self.names.expression(node, self.prefix)
-        return self.specifications.get(full)
+        return self.names.expression(node, self.prefix)
 
     def returns_result(self, source, fn):
         if fn in self.returns:
@@ -183,7 +201,8 @@ class _Names:
     @staticmethod
     def nominal(node):
         # A marker implemented on &T or on a wrapper does not belong to T.
-        if node is None or node.type not in ('type_identifier', 'scoped_type_identifier', 'generic_type'):
+        if node is None or node.type not in ('type_identifier', 'scoped_type_identifier', 'generic_type',
+                                             'identifier', 'scoped_identifier', 'generic_type_with_turbofish'):
             return ''
         raw = path(node)
         if text(node).startswith('::'):
@@ -197,29 +216,34 @@ class _Names:
     def resolve(self, scope, node):
         return self.qualify(scope, self.nominal(node))
 
-    def expression(self, node, prefix, *, typed=False):
+    def expression(self, node, prefix):
         # A local declaration or parameter can hide a unit or tuple constructor.
-        raw = self.nominal(node) if typed else path(node)
-        if not raw:
-            return ''
+        raw = self.nominal(node)
+        if not raw or raw.startswith('::'):
+            return raw.removeprefix('::')
         head, _, tail = raw.partition('::')
         scope = join(prefix, module(node))
         for parent in parents(node):
             if parent.type == 'mod_item':
                 break
-            if params := field(parent, 'type_parameters'):
-                if any(path(field(p, 'name')) == head for p in children(params)):
-                    return ''
             if parent.type != 'block':
                 continue
+            seed_glob = False
             for item in children(parent):
                 if item.type == 'use_declaration':
-                    for alias, full in uses(field(item, 'argument')):
+                    arg = field(item, 'argument')
+                    for alias, full in uses(arg):
+                        if text(arg).startswith('::'):
+                            full = '::' + full
                         if alias == head:
                             return self.qualify(scope, join(full, tail))
+                        if alias == '*' and head in EXPORTS and self.qualify(scope, full) == 'dtf_seedworks':
+                            seed_glob = True
                 elif item.type in (*TYPES, 'type_item', 'const_item', 'static_item', 'function_item', 'mod_item'):
                     if path(field(item, 'name')) == head:
                         return ''
+            if seed_glob:
+                return join('dtf_seedworks', raw)
         return self.qualify(scope, raw)
 
     def qualify(self, scope, raw):
@@ -313,8 +337,7 @@ class Traits(_Names):
         return set(roots) | {self._local_name(name) for name in self.bases if not self.ancestors(name).isdisjoint(roots)}
 
     def file_name(self, node):
-        raw = path(node) if node.type in ('identifier', 'scoped_identifier') else self.nominal(node)
-        return self._local_name(self.qualify(self._scope(node), raw))
+        return self._local_name(self.resolve(self._scope(node), node))
 
     def file_marker(self, node, resolved, known):
         # A local declaration or imported lookalike can hide a marked name.
@@ -402,10 +425,11 @@ def _exposure(names, scope, item):
 def _inspect(entries, sources, result, modules):
     names = Traits(entries)
     ancestors = names.ancestors
-    specs = {}
+    specs, standalone, purity = {}, {}, {}
     for file, prefix in modules.items():
         info = result[file]
         info.names, info.prefix, info.specifications = names, prefix, specs
+        info.standalone = standalone
     declarations, surfaces, functions = [], [], []
     methods = defaultdict(list)
     for file, scope, item in entries:
@@ -433,7 +457,11 @@ def _inspect(entries, sources, result, modules):
 
     members = defaultdict(list)
     for file, scope, fn, owner, interface in functions:
-        if owner and interface in ('', SPECIFICATION):
+        # OperationValidator inherits its actual validation method from ModelValidator.
+        # An entity-only validator does not introduce a specification purity obligation.
+        if owner and (not interface or interface in PURE_PORTS
+                      or not ancestors(interface).isdisjoint((RESULT_SPECIFICATION, OPERATION_VALIDATOR))
+                      or (interface == MODEL_VALIDATOR and OPERATION_VALIDATOR in ancestors(owner))):
             members[owner].append((sources[file], fn, interface))
 
     for file, name, at, item in declarations:
@@ -442,24 +470,31 @@ def _inspect(entries, sources, result, modules):
         traits = ancestors(name)
         findings = result[file].diagnostics
         if kind != 'trait_item':
-            if SPECIFICATION in traits:
+            if SPECIFICATION not in traits and (RESULT_SPECIFICATION in traits or MODEL_VALIDATOR in traits):
+                # Recognize a wrong registration without admitting it to the business index.
+                standalone[name] = at
+            if not traits.isdisjoint(PURE_PORTS):
                 roles = {stage for stage, marker in ROLES.items() if marker in traits}
+                accepts_input = (traits.isdisjoint(ASSERTIONS)
+                                 and not traits.isdisjoint((VALIDATOR, RESULT_VALIDATOR, OPERATION_VALIDATOR)))
                 issues = set()
                 scope = name.rpartition('::')[0]
                 if kind == 'enum_item' and len([n for n in children(field(item, 'body')) if n.type == 'enum_variant']) > 1:
                     issues.add('state in enum variants')
                 for label, _, ty, public in _fields(field(item, 'body'), restricted=True):
                     vo = names.resolve(scope, ty)
-                    if roles != {'command'}:
+                    if not accepts_input:
                         issues.add(f'state in field {label}')
                     elif public or kind == 'enum_item':
                         issues.add(f'exposed input {label}')
                     elif vo != 'dtf_serialization::Scalar' and vo not in names.value_impls:
                         issues.add(f'input {label} has no verified owned ValueObject type')
-                if name in specs:
+                if name in purity:
                     raise ValueError(f'{file}: ambiguous specification declaration {name}')
-                spec = Specification(name, file, at, roles, members[name], issues)
-                specs[name] = spec
+                spec = Specification(name, file, at, roles, accepts_input, members[name], issues)
+                purity[name] = spec
+                if SPECIFICATION in traits:
+                    specs[name] = spec
                 result[file].declared.append(spec)
             if _public(item) and IMPLEMENTATION.intersection(name.split('::')[1:-1]):
                 findings.append(diagnostic('QG020', f'{rule}: implementation type must not be public',
@@ -480,39 +515,40 @@ def _inspect(entries, sources, result, modules):
                     findings.append(diagnostic('QG' + code, f'{rule} requires {contract}',
                                                rule=rule, required=contract, **position(at)))
         if kind == 'trait_item' and rule.endswith('AnemicModel'):
-            code, need = '010', MODEL
+            code, needs = '010', (MODEL,)
         elif kind == 'trait_item' and rule.endswith('Root'):
-            code, need = '013', ROOT
+            code, needs = '013', (ROOT,)
         elif kind != 'trait_item' and rule.endswith(('ValueObject', 'Value')):
-            code, need = '014', VALUE
+            code, needs = '014', (VALUE,)
         elif kind != 'trait_item' and rule.endswith(('Validator', 'Assertion')):
-            code, need = '016', VALIDATOR if rule.endswith('Validator') else ASSERTION
+            code, needs = '016', VALIDATORS if rule.endswith('Validator') else ASSERTIONS
         else:
             continue
         # A supertrait is an obligation, not the concrete impl required by
         # QG014. QG015 still guards all values, including derived markers.
-        verified = name in names.value_impls if need == VALUE else need in traits
+        verified = name in names.value_impls if code == '014' else not traits.isdisjoint(needs)
         if not verified:
+            need = ' or '.join(needs)
             findings.append(diagnostic('QG' + code, f'{rule} requires {need}',
                                        rule=rule, required=need, **position(at)))
 
     for file, scope, fn, owner, interface in functions:
         info = result[file]
-        if interface == SPECIFICATION and path(field(fn, 'name')) == 'failure':
+        method = path(field(fn, 'name'))
+        if forbidden := SUCCESS_VALUES.get((interface, method)):
             for value in construction.returned(fn):
                 if (value.type in ('identifier', 'scoped_identifier') and not binding(value)
-                        and names.expression(value, result[file].prefix) in (
-                            'dtf_seedworks::Outcome::Success', 'dtf_seedworks::Check::Pass',
-                            'dtf_seedworks::SpecificationFailure::Success')):
-                    info.diagnostics.append(diagnostic('QG018', f'{owner}: failure cannot report success',
-                                                       operation=owner, rule='failure', **position(value)))
-        if owner in specs and not interface and not _receiver(fn) and _returns_owner(names, scope, fn, owner):
+                        and not (value.type == 'identifier' and pattern_binding(value))
+                        and names.expression(value, info.prefix) in forbidden):
+                    info.diagnostics.append(diagnostic('QG018', f'{owner}: {method} cannot report success',
+                                                       operation=owner, rule=method, **position(value)))
+        if owner in purity and not interface and not _receiver(fn) and _returns_owner(names, scope, fn, owner):
             for param in children(field(fn, 'parameters')):
                 if param.type != 'parameter':
                     continue
                 vo = names.resolve(scope, field(param, 'type'))
-                if specs[owner].roles != {'command'} or (vo != 'dtf_serialization::Scalar' and vo not in names.value_impls):
-                    specs[owner].issues.add(f'invalid input to {path(field(fn, "name"))}')
+                if not purity[owner].accepts_input or (vo != 'dtf_serialization::Scalar' and vo not in names.value_impls):
+                    purity[owner].issues.add(f'invalid input to {method}')
         info.returns[fn] = names.resolve(scope, field(fn, 'return_type')) == construction.RESULT
         invalid = not info.returns[fn] or _async(fn)
         if not owner and _public(fn) and invalid:
@@ -532,9 +568,9 @@ def _inspect(entries, sources, result, modules):
 
     for file, scope, item, owner in surfaces:
         traits = ancestors(owner)
-        if owner in specs and item.type == 'impl_item':
+        if owner in purity and item.type == 'impl_item':
             for label, _, reason in _exposure(names, scope, item):
-                specs[owner].issues.add(f'{reason}: {label}')
+                purity[owner].issues.add(f'{reason}: {label}')
         codes = []
         if AGGREGATE in traits or IMPLEMENTATION.intersection(file.absolute().parent.parts):
             codes.append('006')

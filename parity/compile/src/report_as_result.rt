@@ -1,0 +1,12 @@
+#![dialect(Rust)]
+use dtf_seedworks::*;
+struct Counts;
+impl BoundedContext for Counts { fn description() -> Context { Context { name: "Counts", microservice_version: 1 } } }
+#[derive(Clone, PartialEq)]
+struct Total(i32);
+impl ValueObject for Total { fn context() -> Context { Counts::description() } }
+impl ContextValue<Counts> for Total {}
+fn accept(_: AggregateResult<Total>) {}
+fn probe(report: ValidationReport<'_, Counts, Total, Outcome>) {
+    accept(report); // reject
+}

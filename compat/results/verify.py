@@ -1,4 +1,4 @@
-"""Compare SeedWorks decisions and typed keys with independent, finite tables."""
+"""Compare SeedWorks decisions, typed keys and validation with independent, finite tables."""
 
 from collections import Counter
 from itertools import product, zip_longest
@@ -50,6 +50,24 @@ def verify_keys(label, rows):
             raise ValueError(f'{label} keys row {i}: expected {wanted!r}, got {actual!r}')
 
 
+VALIDATION_ROWS = (
+    'empty|true|0',
+    'passed|true|ab|0',
+    'mixed|false|abc|a=-7|c=42',
+    'again|abc|2|2',
+    'duplicate-rule|aa|rejected',
+    'duplicate-reason|ab|rejected',
+    'outcome|false|warning=WithWarnings|stop=Exception',
+    'unary|Set|true|false|false|true',
+)
+
+
+def verify_validation(label, rows):
+    for i, (actual, wanted) in enumerate(zip_longest(rows, VALIDATION_ROWS), 1):
+        if actual != wanted:
+            raise ValueError(f'{label} validation row {i}: expected {wanted!r}, got {actual!r}')
+
+
 def main():
     dll = Path(__file__).parent / 'dotnet/bin/Release/net10.0/Reference.dll'
     commands = (('SeedWorks', ['dotnet', dll]), ('Rattle', ['bazel-bin/compat/results/decisions']))
@@ -61,6 +79,9 @@ def main():
     for label, command in commands:
         verify_keys(label, subprocess.check_output([*command, '--keys'], timeout=30, encoding='utf-8').splitlines())
     print('SeedWorks keys OK: .NET and Rattle; generic key, typed aggregate, distinct AggregateId, 8 interactions')
+    for label, command in commands:
+        verify_validation(label, subprocess.check_output([*command, '--validation'], timeout=30, encoding='utf-8').splitlines())
+    print('SeedWorks validation OK: .NET and Rattle; eager predicates, deferred reasons, duplicate rules and reasons, unary roles')
 
 
 if __name__ == '__main__':

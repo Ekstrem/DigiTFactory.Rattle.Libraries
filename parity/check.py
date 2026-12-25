@@ -205,6 +205,53 @@ def context_controls(workflow, partial, probes, types):
         require(all(fragment in text for fragment in required), f'Missing SeedWorks context control: {path}')
 
 
+def validation_controls(partial, probes, rules):
+    groups = [
+        (probes, 'compile', '016', ['validation_codes', 'validate_entity', 'validate_start'],
+         ['operation_as_entity', 'entity_as_operation', 'foreign_operation', 'result_as_assertion',
+          'assertion_as_result', 'wrong_rule_output', 'typed_as_staged']),
+        (probes, 'compile', '023', [], ['report_as_result']),
+        (rules, 'analyze', '016', ['result_validator', 'result_assertion', 'entity_validator', 'operation_validator'],
+         ['unary_missing_role', 'result_missing_role', 'result_reversed_validator', 'result_reversed_assertion']),
+        (rules, 'analyze', '024', ['result_input'], ['result_environment']),
+    ]
+    for table, prefix, gate, accepted, rejected in groups:
+        for kind, keys in [('допуск', accepted), ('отказ', rejected)]:
+            for key in keys:
+                require(key in table and table[key][:2] == ((gate,), kind) and
+                        partial.get(gate, [])[1:].count(f'{prefix}::{key}') == 1,
+                        f'Missing standalone validation control: {key}')
+    require({k: kind for k, (numbers, kind, _) in rules.items() if '018' in numbers} ==
+            {'result_review': 'допуск', 'result_success': 'отказ'}, 'Wrong standalone Outcome controls')
+    for path, required in {
+        'compat/results/dotnet/Program.cs': ['if (args is ["--validation"])', 'Validation.Print(Old, Next);'],
+        'compat/results/dotnet/Validation.cs': ['BusinessOperationValidator<ResultContext, Model, T>(data, rules)',
+            'IBusinessOperationValidator<ResultContext, Model, int>', 'IBusinessOperationAssertion<ResultContext, Model, int>',
+            'new Checks<int>(trace.Input, a, b, c)', 'var again = mixed.GetFailedValidatorsReasons();',
+            'Rejection<ArgumentException>(() => new Checks<int>(trace.Input, a, a, b))',
+            'Rejection<ArgumentException>(() => duplicate.GetFailedValidatorsReasons())',
+            'Rejection<ArgumentNullException>(() => invalid.GetFailedValidatorsReasons())',
+            'new Checks<DomainOperationResultEnum>(trace.Input, warning, stop)', 'string Test(IValidator<ResultContext> validator)',
+            'IBusinessEntityValidator<ResultContext> entity = new Entity(next);'],
+        'compat/results/src/main.rt': ['if mode == "--validation"', 'validation::print_validation();'],
+        'compat/results/src/validation.rt': ['ValidationReport::evaluate(data, &[&first, &second, &third])',
+            'let again = report.failed_reasons().unwrap();', 'ValidationReport::evaluate(data, &[&first, &first, &second])',
+            'Err(ValidationError::DuplicateRule)', 'Err(ValidationError::DuplicateReason)', 'Err(ValidationError::MissingReason)',
+            'OutcomeReport::evaluate(data,', 'test(&operation, &old)', 'test(&entity, &next)'],
+        'compat/results/verify.py': ["verify_validation(label, subprocess.check_output([*command, '--validation']",
+            'zip_longest(rows, VALIDATION_ROWS)', 'SeedWorks validation OK: .NET and Rattle; eager predicates, deferred reasons, duplicate rules and reasons, unary roles'],
+        'compat/results/test_verify.py': ['def test_' + name + '(self):' for name in (
+            'every_validation_field_and_row_is_required', 'validation_order_repeated_reads_and_unary_roles',
+            'main_requires_both_validation_probes')],
+        'analyzers/test_validators.py': ['def test_result_and_model_roles_follow_aliases_globs_and_supertraits(',
+            'def test_standalone_checks_do_not_register_or_warn_in_the_business_pipeline('],
+        'analyzers/test_handler_logic.py': ['def test_validation_report_evaluation_is_logic_not_model_construction('],
+        'analyzers/test_invariants.py': ['def test_standalone_validation_is_a_domain_decision_outside_domain('],
+    }.items():
+        text = (ROOT / path).read_text(encoding='utf-8')
+        require(all(fragment in text for fragment in required), f'Missing SeedWorks validation witness: {path}')
+
+
 def report(cases, gates, diagnostics):
     evidence = json.loads((HERE / 'evidence.json').read_text(encoding='utf-8'))
     mapped, partial = evidence['tests'], evidence['partial_gates']
@@ -629,11 +676,12 @@ def report(cases, gates, diagnostics):
             'Missing behavior tests for factory and result contracts')
     require({'compile::replace_amount', 'compile::mutate_model'} <= set(partial['011'][1:]),
             'Missing public and private model API controls')
-    require(Counter(kind for _, kind, _ in rules.values()) == {'допуск': 10, 'отказ': 15},
+    require(Counter(kind for _, kind, _ in rules.values()) == {'допуск': 16, 'отказ': 21},
             'Missing compiled specification clients')
     for key, (numbers, _, _) in rules.items():
         for number in numbers:
-            require('analyze::' + key in partial.get(number, [])[1:], f'Missing specification witness: {key}')
+            if number != '018':  # QG-018 is generated separately, checked in validation_controls.
+                require('analyze::' + key in partial.get(number, [])[1:], f'Missing specification witness: {key}')
     require(Counter(kind for _, kind, _ in modules.values()) == {'допуск': 9, 'предупреждение': 6} and
             Counter(partial.get('022', [])[1:]) == Counter('analyze::' + k for k in modules),
             'Missing or substituted domain module witnesses')
@@ -723,6 +771,7 @@ def report(cases, gates, diagnostics):
     for source in ('src/main.rt', 'dotnet/Program.cs', 'dotnet/Reference.csproj', 'verify.py', 'test_verify.py'):
         require((ROOT / 'compat/results' / source).is_file(), f'Missing decision control: {source}')
     context_controls(workflow, partial, probes, types)
+    validation_controls(partial, probes, rules)
     require({k: kind for k, (numbers, kind, _) in probes.items() if '018' in numbers} == {
         'typed_rules': 'допуск', 'warning_validator': 'допуск', 'success_for_rejection': 'отказ',
         'success_for_typed_failure': 'отказ', 'pass_for_assertion_failure': 'отказ'}, 'Wrong QG-018 controls')
@@ -771,6 +820,15 @@ def report(cases, gates, diagnostics):
             'typed_root_and_model_keep_the_same_context_and_metadata', 'keyed_event_retains_both_identifiers_and_the_original_decision',
             'keyed_event_checks_wire_name_and_version_even_with_explicit_markers',
             'interaction_codes_match_the_declared_order_and_reject_unknown_values')), '',
+        '[Независимая проверка правил](../seedworks/src/validation.rt): `--validation`: 8 строк на реализацию. '
+        '[Исходный класс](../compat/results/dotnet/Validation.cs) и [клиент Rattle](../compat/results/src/validation.rt) '
+        'сверяют порядок предикатов, повторное чтение свойств, дубли регистрации и причины, null, произвольный код, '
+        'Outcome и две унарные роли. Это не решение о публикации события. ' + ', '.join(link('seedworks::' + key) for key in (
+            'operation_data_uses_the_same_delta_as_the_decision', 'validation_runs_every_predicate_before_reading_failed_properties',
+            'validation_distinguishes_empty_case_and_unicode_keys_in_insertion_order',
+            'validation_rejects_repeated_handle_after_its_predicate_even_on_pass',
+            'validation_stops_materialization_at_null_or_repeated_reason', 'validation_distinguishes_handles_for_zero_sized_rules',
+            'validation_treats_the_result_as_payload_not_a_decision', 'unary_roles_validate_only_the_supplied_snapshot')), '',
         'CI требует **146 исходных случаев через VSTest**: [105 Roslyn](../compat/analyzers/verify.py), '
         '[5 PostgreSQL и 3 InMemory](../compat/postgres/verify.py), [15 Employee, 4 Testing, 8 VO и 6 EventBus.Serialization]'
         '(../compat/original/verify.py). Сверяются полные имена с аргументами в представлении xUnit, уникальные исполнения '
@@ -901,7 +959,7 @@ def report(cases, gates, diagnostics):
         'Сигнатура не доказывает, что реализация фабрики сохранила состояние.', '',
         f'[Типизированные спецификации](validators/__init__.py): {len(rules)} клиентов. '
         '[44 компиляции Roslyn](../compat/analyzers/SpecificationControls.cs) проверяют 85 диагностик QG-016/018/024. '
-        'В Rattle роль определяется маркером стадии, а `failure` не может вернуть успех. '
+        'В Rattle `failure` не может вернуть успех. Отдельные [роли отчёта и снимка](validators/extras.rt) не регистрируются в цепочке. '
         '[Анализатор](../analyzers/test_validators.py) находит повтор типа даже у разных экземпляров. '
         'QG025W — дополнительное предупреждение при сканировании контекста, а не новый дескриптор Roslyn.', '',
         f'[Модули домена](layout/__init__.py): {len(modules)} клиентов, девять допусков и шесть предупреждений. '
@@ -988,12 +1046,14 @@ def report(cases, gates, diagnostics):
             status = 'Частично: ' + note + '. ' + ', '.join(link(name, number) for name in names)
         elif number in ('018', '021'):
             if number == '018':
-                note = ('у типизированного отказа только Exception или WithWarnings в обеих ролях. '
+                note = ('у типизированного отказа AggregateOperation только Exception или WithWarnings в обеих ролях. '
+                        'Вне цепочки AST видит прямой Outcome::Success в domain_result, но не выводит смысл произвольного TResults. '
                         'Pass функционального правила означает выполнение условия. Проверяются порядок, пропуск state, '
                         'приоритет блокировок и все причины. Не доказывается истинность предиката')
                 controls = [link('compile::typed_rules', number), link('joint::success_for_typed_failure', number),
                             link('compile::warning_validator', number), link('compile::success_for_rejection', number),
-                            link('compile::pass_for_assertion_failure', number)]
+                            link('compile::pass_for_assertion_failure', number), link('analyze::result_review', number),
+                            link('analyze::result_success', number)]
                 tests = ['seedworks::typed_command_block_collects_other_command_errors_and_skips_assertions',
                          'seedworks::typed_state_failure_runs_all_assertions_and_suppresses_warnings',
                          'seedworks::command_warning_when_state_valid_should_be_publishable',

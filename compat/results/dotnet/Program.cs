@@ -154,6 +154,11 @@ static class Program
             Keys.Print();
             return;
         }
+        if (args is ["--validation"])
+        {
+            Validation.Print(Old, Next);
+            return;
+        }
         if (args.Length != 0)
         {
             if (args[0] != "--surface" || args.Length != 7) throw new ArgumentException("Expected six source assemblies");

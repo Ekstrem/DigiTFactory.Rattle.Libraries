@@ -191,3 +191,54 @@ pub fn keyed_result(result: &AggregateResult<Total>, aggregate_id: String) -> Op
 pub fn stream_revision(event: &DomainEvent<Scalar>) -> VersionedKey<Guid, i64> {
     VersionedKey::capture(event)
 }
+
+use dtf_seedworks::{EntityValidator, FailedReasons, ModelValidator, OperationData, OperationValidator,
+    RegisteredRule, ResultAssertion, ResultSpecification, ResultValidator, ValidationError, ValidationReport};
+
+struct RevisionValidator;
+impl ResultSpecification<Counts, Total, i32> for RevisionValidator {
+    fn is_satisfied_by(&self, data: &OperationData<'_, Counts, Total>) -> bool {
+        data.candidate().version() > data.before().version()
+    }
+    fn reason(&self) -> Option<&str> { Some("stale") }
+    fn domain_result(&self) -> i32 { -7 }
+}
+impl ResultValidator<Counts, Total, i32> for RevisionValidator {}
+
+struct ChangedAssertion;
+impl ResultSpecification<Counts, Total, i32> for ChangedAssertion {
+    fn is_satisfied_by(&self, data: &OperationData<'_, Counts, Total>) -> bool { !data.changes().is_empty() }
+    fn reason(&self) -> Option<&str> { Some("unchanged") }
+    fn domain_result(&self) -> i32 { 42 }
+}
+impl ResultAssertion<Counts, Total, i32> for ChangedAssertion {}
+
+pub fn validation_codes(old: &Model<Total>, next: &Model<Total>) -> Result<FailedReasons<i32>, ValidationError> {
+    let data = OperationData::<Counts, Total>::commit(old, next);
+    let revision = RegisteredRule::new(&RevisionValidator);
+    let changed = RegisteredRule::new(&ChangedAssertion);
+    let report = ValidationReport::evaluate(&data, &[&revision, &changed])?;
+    report.failed_reasons()
+}
+
+struct ExistingValidator;
+impl ModelValidator<Counts, Total> for ExistingValidator {
+    fn validate_model(&self, model: &dyn ContextModel<Counts, Guid, Total>) -> bool { model.version() > 0 }
+}
+impl EntityValidator<Counts, Total> for ExistingValidator {}
+
+pub fn validate_entity(snapshot: &Model<Total>) -> bool {
+    let check: &dyn EntityValidator<Counts, Total> = &ExistingValidator;
+    check.validate_model(snapshot)
+}
+
+struct StartValidator;
+impl ModelValidator<Counts, Total> for StartValidator {
+    fn validate_model(&self, model: &dyn ContextModel<Counts, Guid, Total>) -> bool { model.version() == 0 }
+}
+impl OperationValidator<Counts, Total> for StartValidator { fn name(&self) -> &str { "Start" } }
+
+pub fn validate_start(snapshot: &Model<Total>) -> bool {
+    let check: &dyn OperationValidator<Counts, Total> = &StartValidator;
+    check.name() == "Start" && check.validate_model(snapshot)
+}

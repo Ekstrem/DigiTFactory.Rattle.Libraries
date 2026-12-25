@@ -2,9 +2,9 @@ from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
-from verify import KEY_ROWS, main, reference, verify, verify_keys
+from verify import KEY_ROWS, VALIDATION_ROWS, main, reference, verify, verify_keys, verify_validation
 
 
 class Decisions(unittest.TestCase):
@@ -73,21 +73,66 @@ class Keys(unittest.TestCase):
     def test_main_requires_both_key_probes(self):
         decisions = '\n'.join(reference())
         keys = '\n'.join(KEY_ROWS)
-        dll = Path(__file__).parent / 'dotnet/bin/Release/net10.0/Reference.dll'
-        dotnet, rattle = ['dotnet', dll], ['bazel-bin/compat/results/decisions']
-        with patch('verify.subprocess.check_output', side_effect=[decisions, decisions, keys, keys]) as run, \
-                redirect_stdout(StringIO()) as output:
-            main()
-        self.assertEqual([call.args[0] for call in run.call_args_list],
-                         [dotnet, rattle, dotnet + ['--keys'], rattle + ['--keys']])
-        self.assertEqual(output.getvalue().splitlines()[-1],
-                         'SeedWorks keys OK: .NET and Rattle; generic key, typed aggregate, distinct AggregateId, 8 interactions')
         wrong = keys.replace('no-token', 'token')
         for net, rt in ((wrong, keys), (keys, wrong), (wrong, wrong)):
             with patch('verify.subprocess.check_output', side_effect=[decisions, decisions, net, rt]), \
                     redirect_stdout(StringIO()) as output, self.assertRaises(ValueError):
                 main()
             self.assertNotIn('SeedWorks keys OK', output.getvalue())
+
+
+class Validation(unittest.TestCase):
+    def test_every_validation_field_and_row_is_required(self):
+        rows = list(VALIDATION_ROWS)
+        self.assertEqual(len(set(rows)), 8)
+        verify_validation('peer', rows)
+        for i, row in enumerate(rows):
+            fields = row.split('|')
+            for col in range(len(fields)):
+                changed = fields.copy()
+                changed[col] = 'unexpected'
+                with self.subTest(row=i, col=col), self.assertRaises(ValueError):
+                    verify_validation('peer', rows[:i] + ['|'.join(changed)] + rows[i + 1:])
+            for wrong in (rows[:i] + rows[i + 1:], rows + [row], rows[:i] + [rows[i - 1]] + rows[i + 1:]):
+                with self.assertRaises(ValueError):
+                    verify_validation('peer', wrong)
+        for wrong in (rows[::-1], rows + [''], [rows[0] + ' '] + rows[1:]):
+            with self.assertRaises(ValueError):
+                verify_validation('peer', wrong)
+
+    def test_validation_order_repeated_reads_and_unary_roles(self):
+        for i, changed in ((0, 'empty|True|0'), (2, 'mixed|false|abc|c=42|a=-7'),
+                           (3, 'again|abcabc|2|2'), (3, 'again|abc|1|1'),
+                           (4, 'duplicate-rule|aab|rejected'), (5, 'duplicate-reason|aa|rejected'),
+                           (6, 'outcome|false|warning=Exception|stop=WithWarnings'),
+                           (7, 'unary|Set|false|true|true|false')):
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                verify_validation('peer', VALIDATION_ROWS[:i] + (changed,) + VALIDATION_ROWS[i + 1:])
+
+    def test_main_requires_both_validation_probes(self):
+        decisions = '\n'.join(reference())
+        keys = '\n'.join(KEY_ROWS)
+        validation = '\n'.join(VALIDATION_ROWS)
+        dll = Path(__file__).parent / 'dotnet/bin/Release/net10.0/Reference.dll'
+        dotnet, rattle = ['dotnet', dll], ['bazel-bin/compat/results/decisions']
+        initial = [decisions, decisions, keys, keys]
+        with patch('verify.subprocess.check_output', side_effect=initial + [validation, validation]) as run, \
+                redirect_stdout(StringIO()) as output:
+            main()
+        self.assertEqual(run.call_args_list, [call(command + args, timeout=30, encoding='utf-8')
+                                              for args in ([], ['--keys'], ['--validation'])
+                                              for command in (dotnet, rattle)])
+        self.assertEqual(output.getvalue().splitlines(), [
+            'Decision matrix OK: .NET and Rattle; 81 cases; 1 success, 15 warnings, 65 exceptions; 16 publishable',
+            'SeedWorks keys OK: .NET and Rattle; generic key, typed aggregate, distinct AggregateId, 8 interactions',
+            'SeedWorks validation OK: .NET and Rattle; eager predicates, deferred reasons, duplicate rules and reasons, unary roles',
+        ])
+        wrong = validation.replace('a=-7', 'a=7')
+        for net, rt in ((wrong, validation), (validation, wrong), (wrong, wrong)):
+            with patch('verify.subprocess.check_output', side_effect=initial + [net, rt]), \
+                    redirect_stdout(StringIO()) as output, self.assertRaises(ValueError):
+                main()
+            self.assertNotIn('SeedWorks validation OK', output.getvalue())
 
 
 if __name__ == '__main__':

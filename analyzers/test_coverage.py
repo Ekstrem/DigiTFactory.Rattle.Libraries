@@ -55,6 +55,17 @@ class CoverageTests(unittest.TestCase):
                          {None: [HAPPY, ORDER], 'positive': [BLOCK], 'advance_validator': [ADVANCE]})
         self.assertFalse(self.scan()['executed'])
 
+    def test_standalone_validator_roles_are_not_business_coverage_obligations(self):
+        extra = '''mod checks { use dtf_seedworks::*;
+            struct LimitValidator; impl ResultValidator<C,V,R> for LimitValidator {}
+            struct LimitAssertion; impl ResultAssertion<C,V,R> for LimitAssertion {}
+            struct RowValidator; impl EntityValidator<C,V> for RowValidator {}
+            struct PostValidator; impl OperationValidator<C,V> for PostValidator {}
+        }'''
+        report = self.scan(code=self.code + extra)
+        self.assertFalse(report['diagnostics'])
+        self.assertEqual(report['operations']['record']['invariants'], ['positive'])
+
     def test_typed_rule_requires_its_real_reason_and_one_matching_executed_test(self):
         target = self.domain / 'AdvanceValidator.rt'
         src = (SRC / self.domain.name / target.name).read_text(encoding='utf-8')

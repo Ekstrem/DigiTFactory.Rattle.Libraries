@@ -131,6 +131,72 @@ class Logic(unittest.TestCase):
         self.assertEqual(hits('use dtf_seedworks::*; struct Rule; impl BusinessOperationSpecification<V> for Rule{}'
                               'impl Rule{fn failure(&self)->u8{0}} fn entry(){Rule.failure();}'), [])
 
+    def test_validation_report_evaluation_is_logic_not_model_construction(self):
+        for report, args in [('ValidationReport', 'C,V,R'), ('OutcomeReport', 'C,V')]:
+            for src in ('use dtf_seedworks::*; fn entry(){let check=RegisteredRule::new(&rule); '
+                        + report + '::evaluate(&data,&[&check]);}',
+                        'use dtf_seedworks as sw; use sw::' + report + ' as Report; '
+                        'fn entry(){Report::evaluate(&data,&rules);}',
+                        'use dtf_seedworks as sw; use sw::*; fn entry(){let eval=' + report +
+                        '::<' + args + '>::evaluate; eval(&data,&rules);}'):
+                with self.subTest(src=src):
+                    issue, = inspect(src)
+                    self.assertEqual((issue['id'], issue['reasons']), ('QG203', [report + '::evaluate']))
+                    self.assertEqual(hits(src.replace('dtf_seedworks', 'foreign')), [])
+        self.assertEqual(hits('use dtf_seedworks::*; fn entry(){let old=Model::empty(id); '
+                              'ValidationReport::evaluate(&data,&rules);}'),
+                         [('QG203', 'handler-logic'), ('QG213', 'Model::empty')])
+
+    def test_validation_methods_require_their_own_port_or_supertrait(self):
+        for marker, method in [('ResultSpecification<C,V,R>', 'is_satisfied_by'),
+                               ('ResultValidator<C,V,R>', 'is_satisfied_by'),
+                               ('ResultAssertion<C,V,R>', 'is_satisfied_by'),
+                               ('ModelValidator<C,V>', 'validate_model'),
+                               ('EntityValidator<C,V>', 'validate_model'),
+                               ('OperationValidator<C,V>', 'validate_model')]:
+            with self.subTest(marker=marker):
+                src = ('use dtf_seedworks as sw; use sw::*; trait Gate: ' + marker + ' {} '
+                       'trait Rule where Self: Gate {} struct Local; impl Rule for Local {} '
+                       'fn entry<T: Rule>(r: &T){r.' + method + '(data); Local.' + method + '(data);}')
+                issue, = inspect(src)
+                self.assertEqual((issue['id'], issue['reasons']), ('QG203', ['Local::' + method, 'Rule::' + method]))
+                self.assertEqual(hits(src.replace('dtf_seedworks', 'foreign')), [])
+        self.assertEqual(inspect('use dtf_seedworks::ResultSpecification as Spec; '
+                                 'fn entry(r:&dyn Spec<C,V,R>){let a=r; a.is_satisfied_by(data);}')[0]['reasons'],
+                         ['ResultSpecification::is_satisfied_by'])
+        self.assertEqual(inspect('use dtf_seedworks::*; fn entry(){'
+                                 '<Gate as ModelValidator<C,V>>::validate_model(&g,model);}')[0]['reasons'],
+                         ['ModelValidator::validate_model', 'Validator'])
+
+    def test_multiple_validation_bounds_do_not_hide_context_model_construction(self):
+        logic, construction = inspect('''use dtf_seedworks::*;
+            trait Gate: ModelValidator<C,V> {} trait Rule: ResultSpecification<C,V,R> {}
+            fn entry<T: Gate + ContextModel<C,K,V> + Rule>(r: &T) {
+                r.is_satisfied_by(data); T::create(); r.validate_model(model);
+            }''')
+        self.assertEqual((logic['id'], logic['reasons']), ('QG203', ['Gate::validate_model', 'Rule::is_satisfied_by']))
+        self.assertEqual((construction['id'], construction['rule']), ('QG213', 'ContextModel::create'))
+
+    def test_no_validation_logic_from_shadows_accessors_or_unrelated_methods(self):
+        calls = 'fn entry(){ValidationReport::evaluate(&data,&rules); ResultSpecification::is_satisfied_by(r,data);}'
+        for prefix in ('use foreign as dtf_seedworks; use dtf_seedworks::*;',
+                       'mod dtf_seedworks {} use dtf_seedworks::*;', 'use crate::dtf_seedworks::*;',
+                       'use dtf_seedworks::*; use other::{ValidationReport, ResultSpecification};',
+                       'use dtf_seedworks::*; struct ValidationReport; trait ResultSpecification {}'):
+            self.assertEqual(hits(prefix + calls), [])
+        generic = calls.replace('entry()', 'entry<ValidationReport,ResultSpecification>()')
+        self.assertEqual(hits('use dtf_seedworks::*;' + generic), [])
+        self.assertEqual(hits('use dtf_seedworks::*; fn entry(){struct OutcomeReport; OutcomeReport::evaluate();}'), [])
+        self.assertEqual(hits('''use dtf_seedworks::*;
+            struct Check; impl ResultSpecification<C,V,R> for Check {}
+            impl Check { fn is_satisfied_by(&self, x: X) {} }
+            struct Rule; impl ModelValidator<C,V> for Rule {}
+            impl Rule { fn validate_model(&self, x: X) {} }
+            fn entry(c: &Check, r: &Rule, report: &ValidationReport<C,V,R>) {
+                c.is_satisfied_by(x); c.reason(); c.domain_result(); c.failure(); c.validate_model(x);
+                r.validate_model(x); r.is_satisfied_by(x); report.evaluate();
+            }'''), [])
+
     def test_all_typed_stages_and_method_owner_shadows(self):
         out = inspect('use dtf_seedworks::AggregateOperation as Start; fn entry(){'
                       'let stage=Start::commit(old,next).validator(rule);stage.assertion(a).finish();}')

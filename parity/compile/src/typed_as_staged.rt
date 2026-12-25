@@ -1,0 +1,18 @@
+#![dialect(Rust)]
+use dtf_seedworks::*;
+struct Counts;
+impl BoundedContext for Counts { fn description() -> Context { Context { name: "Counts", microservice_version: 1 } } }
+#[derive(Clone, PartialEq)]
+struct Total(i32);
+impl ValueObject for Total { fn context() -> Context { Counts::description() } }
+impl ContextValue<Counts> for Total {}
+struct Diagnostic;
+impl ResultSpecification<Counts, Total, Outcome> for Diagnostic {
+    fn is_satisfied_by(&self, _: &OperationData<'_, Counts, Total>) -> bool { false }
+    fn reason(&self) -> Option<&str> { Some("review") }
+    fn domain_result(&self) -> Outcome { Outcome::Success }
+}
+impl ResultValidator<Counts, Total, Outcome> for Diagnostic {}
+fn probe(old: &Model<Total>, next: &Model<Total>) {
+    let _ = AggregateOperation::commit(old, next).validator(&Diagnostic); // reject
+}

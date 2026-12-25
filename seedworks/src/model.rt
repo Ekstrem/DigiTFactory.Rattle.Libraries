@@ -104,9 +104,13 @@ impl<V: Clone> Model<V> {
 
 // BusinessOperationData.GetValueObjects: only keys in the candidate can appear.
 pub(crate) fn changes<V: ValueObject>(old: &Model<V>, next: &Model<V>) -> Values<V> {
+    changed_values(old.values(), next.values())
+}
+
+pub(crate) fn changed_values<V: ValueObject>(old: &Values<V>, next: &Values<V>) -> Values<V> {
     let mut delta = Values::new();
-    for (key, value) in next.values() {
-        let changed = match old.values().get(key) {
+    for (key, value) in next {
+        let changed = match old.get(key) {
             Some(previous) => previous != value,
             None => value.is_some(),
         };

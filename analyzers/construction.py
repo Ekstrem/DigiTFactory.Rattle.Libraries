@@ -20,13 +20,17 @@ def arguments(call):
     return children(field(call, 'arguments'))
 
 
-def root_kind(source, call):
+def root_kind(source, call, types=None):
     if call is None or call.type != 'call_expression':
         return None
     fun, _ = follow(field(call, 'function'))
     if fun is None or binding(fun) is not None:
         return None
     name = source.resolve(fun)
+    # Domain scans can distinguish `use sw::*` (sw = SeedWorks) from a
+    # lookalike renamed to dtf_seedworks. Keep flat function resolution separate.
+    if types is not None and name != FLAT and path(field(fun, 'name')) == 'commit':
+        name = types.names.expression(fun, types.prefix)
     if name in (FLAT, STAGED) and name not in source.functions and 'dtf_seedworks' not in source.types:
         return name
     return None
@@ -39,10 +43,10 @@ def method(call):
     return '', None
 
 
-def direct_root(source, expr):
+def direct_root(source, expr, types=None):
     node = bare(expr)
     while node is not None and node.type == 'call_expression':
-        if root_kind(source, node):
+        if root_kind(source, node, types):
             return node
         name, node = method(node)
         if not name:
@@ -229,10 +233,10 @@ def diagnostics(source, domain_project, hidden, types, notice=None):
         for expr in returned(node):
             if expr in notice.delegated:
                 continue
-            root = direct_root(source, expr)
+            root = direct_root(source, expr, types)
             if root is not None:
                 # Stage errors are QG017, not a second helper/factory diagnostic.
-                steps = list(chain(root)) if root_kind(source, root) == STAGED else []
+                steps = list(chain(root)) if root_kind(source, root, types) == STAGED else []
                 if root != expr and (not steps or steps[-1][2] != expr):
                     yield problem('017', expr, operation, 'unexpected transformation after Commit terminal')
                 continue
@@ -241,8 +245,8 @@ def diagnostics(source, domain_project, hidden, types, notice=None):
                 # inner steps for QG024/025, without a second QG017 at the same return.
                 if expr.type == 'call_expression':
                     for arg in arguments(expr):
-                        nested = direct_root(source, arg)
-                        if root_kind(source, nested) == STAGED:
+                        nested = direct_root(source, arg, types)
+                        if root_kind(source, nested, types) == STAGED:
                             hidden.add(nested)
                 yield problem('017', expr, operation, 'missing direct Commit; helper cannot hide the terminal')
             if expr.type != 'struct_expression' or not result_type(source, field(expr, 'name')):

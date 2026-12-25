@@ -70,6 +70,21 @@ class Boundaries(unittest.TestCase):
         self.assertEqual([i['path'] for i in result['diagnostics']], sorted(set(files) - {'A.Domain/spec.rt'}))
         self.assertEqual(len(scan(files)['diagnostics']), len(files))
 
+    def test_standalone_validation_is_a_domain_decision_outside_domain(self):
+        # Neutral local names exercise port identity, not QG607's independent *Specification heuristic.
+        code = '''use dtf_seedworks as sw; use sw::*;
+            trait Gate: ModelValidator<C,V> {} trait Rule: ResultSpecification<C,V,R> {}
+            fn handle(r: &impl Rule, g: &dyn Gate) {
+                ValidationReport::evaluate(&data,&rules); OutcomeReport::evaluate(&data,&rules);
+                r.is_satisfied_by(&data); g.validate_model(model);
+            }'''
+        report = scan({'A.Domain/check.rt': code, 'A.Application/handle.rt': code,
+                       'A.Api/foreign.rt': code.replace('dtf_seedworks', 'foreign')}, 'A')
+        self.assertEqual([(i['path'], i['id'], i['rule'], i['detail']) for i in report['diagnostics']], [
+            ('A.Application/handle.rt', 'QG607', 'domain-decision', method) for method in (
+                'ValidationReport::evaluate', 'OutcomeReport::evaluate',
+                'Rule::is_satisfied_by', 'Gate::validate_model')])
+
     def test_product_and_inline_exclusions(self):
         body = '#[cfg(test)] mod samples { ' + DECISION + ' } #[test] fn unit(){dtf_seedworks::Check::Warn(x);} fn main(){}'
         result = scan({'lib.rt': body, 'tests.rt': DECISION, 'A.Domain.Tests/lib.rt': DECISION,

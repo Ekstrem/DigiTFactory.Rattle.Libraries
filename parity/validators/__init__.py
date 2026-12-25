@@ -16,6 +16,18 @@ ORIGINS = {
     },
 }
 CASES = {
+    'result_validator': ('extras', 'pub struct RevisionValidator;', ('016',), False),
+    'result_assertion': ('extras', 'pub struct PresentAssertion;', ('016',), False),
+    'entity_validator': ('extras', 'pub struct EntryValidator;', ('016',), False),
+    'operation_validator': ('extras', 'pub struct AdjustValidator;', ('016',), False),
+    'unary_missing_role': ('extras', 'pub struct PlainModelValidator;', ('016',), True),
+    'result_missing_role': ('extras', 'pub struct BareResultValidator;', ('016',), True),
+    'result_reversed_validator': ('extras', 'pub struct SwappedValidator;', ('016',), True),
+    'result_reversed_assertion': ('extras', 'pub struct SwappedAssertion;', ('016',), True),
+    'result_success': ('extras', 'fn domain_result(&self) -> Outcome { Outcome::Success }', ('018',), True),
+    'result_review': ('extras', 'fn domain_result(&self) -> Outcome { Outcome::WithWarnings }', ('018',), False),
+    'result_environment': ('extras', 'pub struct SettingsAssertion;', ('024',), True),
+    'result_input': ('extras', 'pub struct InputValidator(', ('024',), False),
     'validator_split': ('lib', 'pub struct NamedValidator;', ('016',), False),
     'assertion_env_failure': ('lib', 'pub struct SubjectAssertion;', ('024',), True),
     'validator_missing': ('rules', 'pub struct MissingValidator;', ('016',), True),
@@ -49,7 +61,7 @@ def inventory():
     if files != {p.relative_to(SRC).as_posix() for p in SRC.rglob('*.rt')}:
         raise ValueError('Unregistered or missing validator sources')
     sources = {f: (SRC / f).read_text(encoding='utf-8').splitlines() for f in files}
-    if 'pub mod rules;' not in sources['lib.rt']:
+    if any(f'pub mod {module};' not in sources['lib.rt'] for module in ('rules', 'extras')):
         raise ValueError('Missing validator module')
     result = {}
     for key, (module, needle, gates, reject) in CASES.items():
