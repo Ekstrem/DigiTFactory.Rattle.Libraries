@@ -1,0 +1,14 @@
+use dtf_seedworks::{BoundedContext, Context, ValueObject};
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Status { Active, Closed }
+
+impl BoundedContext for Status {
+    fn description() -> Context { Context { name: "Ledger", microservice_version: 1 } }
+}
+
+impl super::ILedger for Status {}
+
+impl ValueObject for Status {
+    fn context() -> Context { Self::description() }
+}

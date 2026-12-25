@@ -126,6 +126,14 @@ class CoverageTests(unittest.TestCase):
         self.missing(['record:verify_invariants(positive)', 'record:verify_invariants(second)'], code=changed)
         self.missing(['record:verify_invariants(positive)'], code=self.code.replace('Check::Block', 'Check::Warn'))
 
+    def test_explicit_local_imports_are_not_external_gates_or_operations(self):
+        for prefix in ('crate', 'self', 'super'):
+            for crate in ('journal_domain', 'dtf_testing'):
+                changed = self.only.replace('use ' + crate, 'use ' + prefix + '::' + crate)
+                with self.subTest(prefix=prefix, crate=crate):
+                    self.assertNotEqual(changed, self.only)
+                    self.missing(['record:verify', 'record:verify_invariants(positive)'], changed)
+
     def test_adding_a_business_method_or_check_cannot_silently_pass(self):
         method = self.code[self.code.index('pub fn record'):].replace('record(', 'reverse(')
         self.missing(['reverse:verify', 'reverse:verify_invariants(positive)'], code=self.code + method)

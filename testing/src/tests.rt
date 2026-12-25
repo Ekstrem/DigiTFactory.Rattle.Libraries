@@ -668,3 +668,134 @@ fn event_contract_rejects_empty_changed_or_nonadvancing_keys() {
     let invalid = change(&Model::empty([2; 16]), -1, 3);
     assert_eq!(AggregateCoverage::verify_event(&change(invalid.candidate(), 42, 4)), Err(CoverageFailure::WrongVersion));
 }
+
+use crate::{CoverageFailure, TransitionFailure, TransitionTrace};
+
+fn trace_state(model: &Model<Field>) -> Option<&'static str> {
+    if model.values().is_empty() { return Some("empty"); }
+    match model.values().get(&"n".to_string()) {
+        Some(Some(Field::Number(n))) if *n > 0 => Some("set"),
+        Some(None) => Some("cleared"),
+        _ => None,
+    }
+}
+
+#[test]
+fn trace_requires_nonempty_identity_and_exact_initial_state() {
+    let id = [1; 16];
+    assert_eq!(TransitionTrace::new([0; 16], trace_state, "empty").err(),
+               Some(TransitionFailure::Coverage(CoverageFailure::EmptyId)));
+    for label in ["", "Empty", "empty ", "set"] {
+        assert_eq!(TransitionTrace::new(id, trace_state, label).err(), Some(TransitionFailure::WrongInitial));
+    }
+    assert_eq!(TransitionTrace::<Field>::new(id, |_| Some(" "), " ").err(), Some(TransitionFailure::WrongInitial));
+    assert_eq!(TransitionTrace::<Field>::new(id, |_| None, "empty").err(), Some(TransitionFailure::WrongInitial));
+    let trace = TransitionTrace::new(id, trace_state, "empty").unwrap();
+    assert_eq!(trace.current(), &Model::empty(id));
+}
+
+#[test]
+fn trace_replays_successive_deltas_and_keeps_rejected_state() {
+    let mut trace = TransitionTrace::new([2; 16], trace_state, "empty").unwrap();
+    let first = change(trace.current(), 42, 7);
+    trace.accept(&first, "empty", "set").unwrap();
+    for version in [41, 42, 93] {
+        let denied = change(trace.current(), version, -1);
+        trace.reject(&denied, "set", "invalid").unwrap();
+        assert_eq!(trace.current(), first.candidate());
+    }
+    let flag = trace.current().candidate(Command { correlation_token: [6; 16], subject: "next".to_string(),
+                                                  ..command(50) }).with("flag", Some(Field::Flag(true)));
+    let second = commit(trace.current(), &flag, Rules::skip(), Rules::skip());
+    assert_eq!(second.changes().len(), 1);
+    trace.accept(&second, "set", "set").unwrap();
+    assert_eq!(trace.current(), &flag);
+    let cleared = flag.candidate(command(75)).with("n", None);
+    let third = commit(trace.current(), &cleared, Rules::skip(), Rules::skip());
+    trace.accept(&third, "set", "cleared").unwrap();
+    assert_eq!(trace.current(), &cleared);
+    let same = cleared.candidate(command(90));
+    let fourth = commit(trace.current(), &same, Rules::skip(), Rules::skip());
+    assert!(fourth.changes().is_empty());
+    trace.accept(&fourth, "cleared", "cleared").unwrap();
+    assert_eq!(trace.current(), &same);
+}
+
+#[test]
+fn trace_rejects_foreign_streams_and_substituted_base_models() {
+    let mut trace = TransitionTrace::new([3; 16], trace_state, "empty").unwrap();
+    let first = change(trace.current(), 42, 7);
+    trace.accept(&first, "empty", "set").unwrap();
+    let old = first.candidate();
+    let next = old.candidate(command(50));
+    let other = Model::new([4; 16], command(42), old.values().clone());
+    let foreign = other.candidate(command(50));
+    let deny = |_: &Model<Field>, _: &Model<Field>| Check::Block("invalid".to_string());
+    for (before, after) in [(old, &foreign), (&other, &next), (&other, &foreign)] {
+        let ok = commit(before, after, Rules::skip(), Rules::skip());
+        let blocked = commit(before, after, Rules::one(&deny), Rules::skip());
+        let wrong = TransitionFailure::Coverage(CoverageFailure::WrongStream);
+        assert_eq!(trace.accept(&ok, "set", "set"), Err(wrong));
+        assert_eq!(trace.reject(&blocked, "set", "invalid"), Err(wrong));
+    }
+    for base in [old.candidate(Command { subject: "other".to_string(), ..command(42) }),
+                 old.candidate(Command { name: "other".to_string(), ..command(42) }),
+                 old.candidate(Command { correlation_token: [7; 16], ..command(42) }),
+                 old.clone().with("n", Some(Field::Number(8))), old.candidate(command(41))] {
+        let ok = change(&base, 50, 9);
+        let blocked = change(&base, 50, -1);
+        assert_eq!(trace.accept(&ok, "set", "set"), Err(TransitionFailure::WrongBase));
+        assert_eq!(trace.reject(&blocked, "set", "invalid"), Err(TransitionFailure::WrongBase));
+        assert_eq!(trace.current(), old);
+    }
+}
+
+#[test]
+fn trace_checks_both_states_and_strict_decisions_before_advancing() {
+    let id = [4; 16];
+    let old = Model::empty(id);
+    let mut trace = TransitionTrace::new(id, trace_state, "empty").unwrap();
+    let ok = change(&old, 42, 1);
+    let blocked = change(&old, 42, -1);
+    let warning = change(&old, 42, 0);
+    assert_eq!(trace.accept(&ok, "Empty", "set"), Err(TransitionFailure::WrongSource));
+    assert_eq!(trace.reject(&blocked, "set", "invalid"), Err(TransitionFailure::WrongSource));
+    assert_eq!(trace.accept(&ok, "empty", "set "), Err(TransitionFailure::WrongTarget));
+    let unknown = old.candidate(command(42)).with("flag", Some(Field::Flag(false)));
+    let unclassified = commit(&old, &unknown, Rules::skip(), Rules::skip());
+    assert_eq!(trace.accept(&unclassified, "empty", "set"), Err(TransitionFailure::WrongTarget));
+    for result in [&blocked, &warning] {
+        assert_eq!(trace.accept(result, "empty", "set"), Err(TransitionFailure::Coverage(CoverageFailure::ExpectedSuccess)));
+    }
+    for result in [&ok, &warning] {
+        assert_eq!(trace.reject(result, "empty", "zero"), Err(TransitionFailure::Coverage(CoverageFailure::ExpectedRejection)));
+    }
+    let deny = |_: &Model<Field>, _: &Model<Field>| Check::Block("invalid".to_string());
+    let duplicate = commit(&old, ok.candidate(), Rules::one(&deny).and(&deny), Rules::skip());
+    let wrong = TransitionFailure::Coverage(CoverageFailure::WrongReason);
+    assert_eq!(trace.reject(&duplicate, "empty", "invalid"), Err(wrong));
+    assert_eq!(trace.reject(&blocked, "empty", "Invalid"), Err(wrong));
+    assert_eq!(trace.current(), &old);
+    trace.accept(&ok, "empty", "set").unwrap();
+    let same_version = change(trace.current(), 42, 3);
+    assert_eq!(trace.accept(&same_version, "set", "set"), Err(TransitionFailure::Coverage(CoverageFailure::WrongVersion)));
+    assert_eq!(trace.current(), ok.candidate());
+}
+
+#[test]
+fn trace_detects_omitted_deletions_and_new_null_keys() {
+    let id = [5; 16];
+    let mut trace = TransitionTrace::new(id, trace_state, "empty").unwrap();
+    let full = trace.current().candidate(command(42)).with("n", Some(Field::Number(7))).with("flag", Some(Field::Flag(true)));
+    let first = commit(trace.current(), &full, Rules::skip(), Rules::skip());
+    trace.accept(&first, "empty", "set").unwrap();
+    // Both candidates still classify as set, but the event omits the change to the key set.
+    let removed = Model::empty(id).candidate(command(50)).with("n", Some(Field::Number(8)));
+    let added_null = full.candidate(command(50)).with("new", None);
+    for candidate in [&removed, &added_null] {
+        let result = commit(trace.current(), candidate, Rules::skip(), Rules::skip());
+        crate::AggregateCoverage::verify(&result).unwrap();
+        assert_eq!(trace.accept(&result, "set", "set"), Err(TransitionFailure::IncompleteDelta));
+        assert_eq!(trace.current(), &full);
+    }
+}

@@ -1,0 +1,22 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "dtf_ledger_domain_tests",
+    root = "lib.rt",
+    srcs = glob(["*.rt"]),
+    deps = [
+        "@rattle//library/std",
+        "//seedworks:dtf_seedworks",
+        "//testing:dtf_testing",
+        "//parity/transitions/BC-Ledger/src/Ledger.Domain:ledger_domain",
+    ],
+    testonly = True,
+)
+
+rattle_test(
+    name = "domain_test",
+    crate = ":dtf_ledger_domain_tests",
+    testonly = True,
+    proved = False,
+    size = "small",
+)

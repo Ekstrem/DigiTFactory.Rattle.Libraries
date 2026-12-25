@@ -46,6 +46,14 @@ class HelpLinks(unittest.TestCase):
         self.assertEqual(catalog.descriptor('QG210W').help_uri, catalog.descriptor('QG210').help_uri)
         self.assertNotEqual(catalog.descriptor('QG210W').severity, catalog.descriptor('QG210').severity)
 
+    def test_domain_profile_diagnostics_are_not_roslyn_descriptors(self):
+        for code, severity in (('QG019', 'error'), ('QG022', 'warning'), ('QG605', 'error')):
+            item = catalog.descriptor(code)
+            self.assertEqual((item.assembly, item.severity), (None, severity))
+            bad = dict(catalog.DESCRIPTORS, **{code: replace(item, severity='other')})
+            with patch.object(catalog, 'DESCRIPTORS', bad), self.assertRaisesRegex(ValueError, 'external gate'):
+                descriptors.verify_catalog(self.gates, self.ids, check.REV)
+
     def test_renderer_rejects_unknown_suffices_and_forged_metadata(self):
         for code in ('QG703', 'QG-210', 'QG210E', 'QG210W1', 'QG210w', 'QG0210', 'QG１２３'):
             with self.assertRaises(ValueError):

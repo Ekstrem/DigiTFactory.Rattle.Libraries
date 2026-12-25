@@ -1,0 +1,10 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "layout_clients",
+    root = "src/Example.Domain/lib.rt",
+    srcs = glob(["src/Example.Domain/*.rt"]),
+    deps = ["@rattle//library/std"],
+    testonly = True,
+    tags = ["manual"],
+)

@@ -1,0 +1,4 @@
+#![dialect(Rust)]
+
+#[cfg(test)]
+mod tests;

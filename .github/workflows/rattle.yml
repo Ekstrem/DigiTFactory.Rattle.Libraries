@@ -92,7 +92,7 @@ jobs:
         working-directory: dtf
         run: |
           ../bazel build --output_groups=code //parity/specifications:specification_clients //parity/shape:all //parity/compile:accepted //parity/identity/... //parity/suites:all //parity/decisions:decision_clients //parity/resilience:resilience_clients //parity/completion:completion_clients \
-            //parity/markers:marker_clients //parity/mutability:mutability_clients //parity/aggregates:dtf_aggregate_clients //parity/factories:factory_clients //parity/validators:validator_clients
+            //parity/markers:marker_clients //parity/mutability:mutability_clients //parity/aggregates:dtf_aggregate_clients //parity/factories:factory_clients //parity/validators:validator_clients //parity/layout:layout_clients
           /usr/bin/python3.12 -m venv "$RUNNER_TEMP/analysis"
           py="$RUNNER_TEMP/analysis/bin/python"
           "$py" -m pip install --only-binary=:all: --require-hashes -r analyzers/requirements.txt
@@ -104,24 +104,29 @@ jobs:
           "$py" -m analyzers.dependencies "$service" "$RUNNER_TEMP/journal.jsonl" --json
           "$py" -m analyzers.test_dependencies "$service" "$RUNNER_TEMP/journal.jsonl"
           "$py" -m analyzers --require-context --require-operations "$service/src/Journal.Domain"
+          "$py" -m analyzers.layout "$service/src/Journal.Domain"
+          "$py" -m analyzers.layout parity/transitions/BC-Ledger/src/Ledger.Domain
+          "$py" -m analyzers --require-context --require-operations parity/transitions/BC-Ledger/src/Ledger.Domain
+          "$py" -m analyzers parity/transitions/BC-Ledger/src
           "$py" -m analyzers --require-controller "$service/src/Journal.Api"
           "$py" -m analyzers.health --require-app "$service/src/Journal.Api"
           "$py" -m analyzers "$service/src"
           "$py" -m analyzers.testing --require-owner "$service/src/Journal.IntegrationTests"
           "$py" -m unittest -v analyzers.test_domain analyzers.test_crosscutting analyzers.test_materialization analyzers.test_identity analyzers.test_structure analyzers.test_testing analyzers.test_suites analyzers.test_construction analyzers.test_publication analyzers.test_catalog analyzers.test_dependencies analyzers.test_naming analyzers.test_coverage analyzers.test_resilience analyzers.test_completion \
-            analyzers.test_domain_types analyzers.test_factories analyzers.test_validators
+            analyzers.test_domain_types analyzers.test_factories analyzers.test_validators analyzers.test_layout analyzers.test_transitions
       - name: Run native Rattle tests without proofs
         working-directory: dtf
         shell: bash
         run: |
           set -euo pipefail
           ../bazel test --color=no --curses=no --keep_going --test_output=all //seedworks:seedworks_test //eventbus:eventbus_test //testing:testing_test //serialization:serialization_test //transport:transport_test //crosscutting:crosscutting_test \
-            //parity/aggregates:factory_test //parity/identity/BC-Journal/src/Journal.Domain.Tests:domain_test \
+            //parity/aggregates:factory_test //parity/transitions/BC-Ledger/src/Ledger.Domain.Tests:domain_test //parity/identity/BC-Journal/src/Journal.Domain.Tests:domain_test \
             //parity/identity/BC-Journal/src/Journal.IntegrationTests:integration_test 2>&1 | tee "$RUNNER_TEMP/native.log"
           python3 parity/native.py "$RUNNER_TEMP/native.log"
           py="$RUNNER_TEMP/analysis/bin/python"
           service=parity/identity/BC-Journal
           "$py" -m analyzers.coverage "$service/src/Journal.Domain.Tests" --domain-crate journal_domain --test-crate dtf_journal_domain_tests --log "$RUNNER_TEMP/native.log"
+          "$py" -m analyzers.coverage parity/transitions/BC-Ledger/src/Ledger.Domain.Tests --domain-crate ledger_domain --transitions --test-crate dtf_ledger_domain_tests --log "$RUNNER_TEMP/native.log"
           ../bazel test --color=no --curses=no --nocache_test_results --test_output=all //parity/naming:naming_tests 2>&1 | tee "$RUNNER_TEMP/naming.log"
           "$py" parity/naming/verify.py "$RUNNER_TEMP/naming.log"
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0

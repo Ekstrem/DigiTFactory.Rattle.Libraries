@@ -5,7 +5,7 @@ from collections.abc import Iterator
 from tree_sitter import Node
 
 from .catalog import diagnostic
-from .syntax import Source, children, field, path, position
+from .syntax import COMMENTS, Source, children, field, path, position
 
 
 def _is_test(item):
@@ -39,6 +39,16 @@ def test_functions(source: Source) -> Iterator[Node]:
     expansion, module loading, or inference about which tests actually ran.
     """
     yield from _module_tests(source.tree.root_node)
+
+
+def bare_test(fn):
+    """Among explicit tests only, exclude extra attributes such as should_panic or cfg."""
+    prev = fn.prev_named_sibling
+    count = 0
+    while prev and (prev.type == 'attribute_item' or prev.type in COMMENTS):
+        count += prev.type == 'attribute_item'
+        prev = prev.prev_named_sibling
+    return count == 1
 
 
 def diagnostics(source):

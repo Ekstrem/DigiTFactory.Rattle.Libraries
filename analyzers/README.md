@@ -16,6 +16,7 @@ python -m analyzers.structure parity/identity/BC-Journal
   python -m analyzers.dependencies parity/identity/BC-Journal .tools/journal.jsonl --json &&
   python -m analyzers.test_dependencies parity/identity/BC-Journal .tools/journal.jsonl
 python -m analyzers --require-context --require-operations parity/identity/BC-Journal/src/Journal.Domain
+python -m analyzers.layout parity/identity/BC-Journal/src/Journal.Domain
 python -m analyzers --require-controller parity/identity/BC-Journal/src/Journal.Api
 python -m analyzers parity/identity/BC-Journal/src
 python -m analyzers.testing --require-owner --json parity/identity/BC-Journal/src/Journal.IntegrationTests
@@ -23,7 +24,7 @@ python -m analyzers.coverage parity/identity/BC-Journal/src/Journal.Domain.Tests
 python -m analyzers --suite resilience parity/resilience/src/accepted.rt
 python -m analyzers.health --require-app parity/identity/BC-Journal/src/Journal.Api
 python -m analyzers --suite naming parity/naming/lib.rt
-python -m unittest -v analyzers.test_domain analyzers.test_crosscutting analyzers.test_materialization analyzers.test_identity analyzers.test_structure analyzers.test_testing analyzers.test_suites analyzers.test_construction analyzers.test_publication analyzers.test_catalog analyzers.test_dependencies analyzers.test_naming analyzers.test_coverage analyzers.test_resilience analyzers.test_completion analyzers.test_domain_types analyzers.test_factories analyzers.test_validators
+python -m unittest -v analyzers.test_domain analyzers.test_crosscutting analyzers.test_materialization analyzers.test_identity analyzers.test_structure analyzers.test_testing analyzers.test_suites analyzers.test_construction analyzers.test_publication analyzers.test_catalog analyzers.test_dependencies analyzers.test_naming analyzers.test_coverage analyzers.test_resilience analyzers.test_completion analyzers.test_domain_types analyzers.test_factories analyzers.test_validators analyzers.test_layout analyzers.test_transitions
 ```
 
 Для сервиса передай свои файлы или каталоги. Без `--suite` (или `--suite all`) действуют `domain`, `services`, `crosscutting`, `identity`, `naming`, `resilience`. Структура и покрытие проекта — отдельные команды. Проверяй состав домена и API по отдельности: иначе пример из тестов может заполнить пробел в продуктовом слое. Каталог обходится рекурсивно, включая тесты. В тестах самой платформы есть намеренные нарушения. Компилируй клиент независимо. `--json` сохраняет в stdout по каждому файлу списки `operations`, `diagnostics` и `gaps`, при наличии — `excluded`, `contexts`, `descriptions`, `controllers`. Строки и столбцы считаются от единицы, столбцы — в байтах UTF-8. Коды выхода:
@@ -57,6 +58,12 @@ python -m unittest -v analyzers.test_domain analyzers.test_crosscutting analyzer
 
 Поддерживаются прямые пути, обычные импорты и алиасы, `dtf_seedworks::*`, `dtf_crosscutting::routing::*`, простые локальные `type` для контроллеров. Нет раскрытия макросов, полноценного разрешения между файлами, проверки активной конфигурации, HTTP-диспетчеризации и прав. Не используй `--project` на разных проектах одновременно.
 
+## Модули домена
+
+**QG-022** — [отдельное предупреждение](layout.py), не исходный дескриптор Roslyn. Передай `python -m analyzers.layout PATH/src/X.Domain --json`. Если непосредственно над `src` есть `BC-Y`, имя контекста должно совпадать без учёта регистра. Файл корня crate может называться произвольно. На первом уровне разрешены `Abstraction`, `Implementation`, `Specifications` и их полностью строчные варианты. Вложенные модули наследуют ветвь. Наличие всех трёх не требуется. Переэкспорт не меняет места объявления. Проверка не заменяет QG-020 (видимость) и QG-619 (маркер контекста).
+
+Файловый `mod T;` с одним одноимённым `struct`, `enum`, `trait` или `union` в `T.rt` не создаёт лишней ветви. Допустимы `impl`, но не другие модули и свободные функции. Это согласует QG-022 с QG-615. Имя каталога не подменяет имя `mod`. Код 0 и при предупреждении; проверяй `diagnostics`. Для пропущенного модуля, второго корня, неоднозначности, ссылок, вложенного пакета, `cfg`, `cfg_attr`, `path` на уровне модуля или вызова макроса вместо объявления — код 2. Нет анализа активной конфигурации Bazel или раскрытия макросов. [Проверки](test_layout.py): Journal и Ledger без замечаний, [15 клиентов](../parity/layout) в `//parity/layout:layout_clients` с шестью предупреждениями.
+
 ## Имена и покрытие домена
 
 **QG-701** (`--suite naming`) проверяет свободные функции с явным `#[test]` в файле и вложенных модулях. Даже у `#[ignore]` или соседнего `#[cfg]` имя с менее чем двумя `_` даёт одно предупреждение на идентификаторе. Как в Roslyn, слова When и Should не обязательны, `two__` формально проходит. Не выводит смысл имени, не раскрывает макросы и `cfg_attr`, пропускает сгенерированные файлы. [Два намеренных контроля](../parity/naming/lib.rt) в CI компилируются и исполняются отдельно. [Сверка](../parity/naming/verify.py) требует ровно одного предупреждения и совпадения результата с анализом лога. У штатных тестов сравниваются также реестр и дерево объявлений по имени и строке.
@@ -75,6 +82,23 @@ python -m analyzers.coverage "$service/src/Journal.Domain.Tests" --domain-crate 
 * Для типизированного правила нужна ровно одна явная реализация `failure` в `impl BusinessOperationSpecification`, не одноимённый вспомогательный метод. Имя типа без пути преобразуется в `snake_case` независимо от алиаса: для [AdvanceValidator](../parity/identity/BC-Journal/src/Journal.Domain/AdvanceValidator.rt) под именем `Advance` нужен `record_rejects_advance_validator_when_version_does_not_increase` с причиной `"version must advance"`. Совпадение имён разных правил после преобразования — код 2. Для `record` ожидай `invariants: ["advance_validator", "positive"]` и четыре исполненных доменных теста.
 * Проверяй реальный отказ без события с одной причиной. Нужен непустой строковый литерал, уникальный среди правил операции: в возвращаемом `SpecificationFailure::Exception("…".to_string())` или в `Check::Block` именованной функции из файла операции. Допустимы также `into` и `to_owned`. `WithWarnings`, динамическая строка и общая для двух правил причина не засчитываются. Предупреждения проверяй отдельно, не меняй бизнес-результат ради покрытия.
 * Поддержаны прямой вызов из указанного crate или один простой неизменяемый `let`, вызов проверки отдельной инструкцией на верхнем уровне теста. Это строже исходного [поиска по подстроке](../compat/analyzers/TestingControls.cs), но нет полного анализа потока данных, достижимости, замыканий, состава цели и регистрации от макросов. Проверяй JSON `operations` и `witnesses` вместе с канвасом; порядок переходов проверяется отдельным [тестом](../parity/identity/BC-Journal/src/Journal.Domain.Tests/tests.rt), не выводится по именам.
+
+## Переходы домена
+
+**QG-019/605** — режим `--transitions` [проверки покрытия](coverage.py). Для QG-702 и для последовательности учитываются только несгенерированные тесты с единственным атрибутом `#[test]`: например, `#[should_panic]` может дать успех уже на первом неверном шаге. Импорт `use crate::dtf_testing::…` не является ссылкой на внешний crate. В отличие от QG-701, здесь нужен факт исполнения. Для Ledger из корня библиотеки:
+
+```sh
+set -euo pipefail
+mkdir -p .tools
+../bazel test --color=no --curses=no --test_output=all //parity/transitions/BC-Ledger/src/Ledger.Domain.Tests:domain_test 2>&1 | tee .tools/ledger.log
+python -m analyzers.coverage parity/transitions/BC-Ledger/src/Ledger.Domain.Tests --domain-crate ledger_domain --transitions --test-crate dtf_ledger_domain_tests --log .tools/ledger.log --json
+```
+
+1. Выпиши из канваса [таблицу](../parity/transitions/BC-Ledger/src/Ledger.Domain.Tests/transitions.json) в `X.Domain.Tests/transitions.json`. `states` — разные идентификаторы (минимум два), `initial` — начальный, `classifier` — функция домена, `tests` — отдельные тесты жизненного цикла. Каждая публичная операция имеет ровно один прямой `commit`, хотя бы одно правило и два списка `command`/`state` в порядке регистрации. В `transitions` нужен ровно один исход для каждого состояния: `to` либо `reject` с именем правила и уникальной для него строкой `reason` без кавычек, обратной косой черты и управляющих символов. Незнакомые поля и дубли ключей не принимаются. Не делай из пробела канваса запрет.
+2. Начинай [каждый путь](../parity/transitions/BC-Ledger/src/Ledger.Domain.Tests/tests.rt) с `let mut trace = TransitionTrace::new(id, phase, "empty").unwrap();`. Далее только пары инструкций: новое неизменяемое `let` от прямого вызова доменной операции с первым аргументом `trace.current()`, затем `trace.accept(&result, "empty", "active").unwrap();` или `trace.reject(&result, "empty", "active ledger required").unwrap();`. Проверяй разрешённые и запрещённые пары. Успех воспроизводит событие и проверяет восстановленную модель; отказ не продвигает её. Тесты успеха и отказа по каждому инварианту нужны **отдельно**.
+3. В [анализаторе](transitions.py) QG019 означает расхождение таблицы со стадиями, правилами или состояниями, QG605 — неполный или подменённый путь. Для Ledger ожидай `executed=true`, пять тестов, четыре `witnesses` и шесть `transitions.pairs` при пустых `diagnostics`. [Подмены](test_transitions.py) используют копии исходников и синтетические логи; CI отдельно подаёт реальный лог нативного запуска.
+
+Профиль рассчитан на один исход пары при корректных остальных аргументах. Не доказывает корректность классификатора, входов, всех ветвей или самой таблицы. Для разных классов данных, предупреждений, составных отказов и нестандартной регидратации нужны отдельные сценарии. Не своди такой домен к этой таблице ради зачёта.
 
 ## Тесты сервиса (`python -m analyzers.testing PROJECT_DIR`)
 

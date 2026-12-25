@@ -1,0 +1,26 @@
+{
+  "states": ["empty", "active", "closed"],
+  "initial": "empty",
+  "classifier": "phase",
+  "tests": ["ledger_lifecycle_covers_every_pair"],
+  "operations": {
+    "open": {
+      "command": ["fresh_validator"],
+      "state": [],
+      "transitions": {
+        "empty": {"to": "active"},
+        "active": {"reject": "fresh_validator", "reason": "ledger already opened"},
+        "closed": {"reject": "fresh_validator", "reason": "ledger already opened"}
+      }
+    },
+    "close": {
+      "command": [],
+      "state": ["closing_assertion"],
+      "transitions": {
+        "empty": {"reject": "closing_assertion", "reason": "active ledger required"},
+        "active": {"to": "closed"},
+        "closed": {"reject": "closing_assertion", "reason": "active ledger required"}
+      }
+    }
+  }
+}

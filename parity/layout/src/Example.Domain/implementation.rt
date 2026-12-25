@@ -1,0 +1,3 @@
+pub mod totals {
+    pub fn of(value: u32) -> u32 { value }
+}

@@ -1,0 +1,10 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "ledger_domain",
+    root = "ILedger.rt",
+    srcs = glob(["*.rt"]),
+    deps = ["@rattle//library/std", "//seedworks:dtf_seedworks"],
+    testonly = True,
+    visibility = ["//visibility:public"],
+)

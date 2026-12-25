@@ -7,15 +7,15 @@ import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from . import construction, domain, domain_types, naming
+from . import construction, domain, domain_types, naming, transitions
 from .catalog import diagnostic
 from .crosscutting import generated
 from .structure import _linked
-from .syntax import SCOPES, Source, bare, binding, children, field, local, mutable, parents, path, position, qualified, text, walk
+from .syntax import Source, bare, children, external_item, field, local, mutable, parents, path, position, qualified, text, walk
 from .testing import _sources
 
 
-GATES = {'dtf_testing::' + prefix + 'AggregateCoverage::' + method: method
+GATES = {prefix + 'AggregateCoverage::' + method: method
          for prefix in ('', 'coverage::') for method in ('verify', 'verify_invariants')}
 
 
@@ -96,32 +96,26 @@ def _inventory(root):
             if op in operations or not entries[name]:
                 raise ValueError(f'{file}: ambiguous operation or no direct commit for {op}')
             rules = {rule for entry in entries[name] for rule in entry['command'] + entry['state']}
-            reasons = {}
+            reasons, labels = {}, {}
             for rule in sorted(rules):
                 origin, label, literals = _predicate(file, source, types[file], rule)
                 if label in reasons:
                     raise ValueError(f'{file}: {op} has ambiguous predicate names: {label}')
                 reasons[label] = sorted(set(literals))
+                labels[rule] = label
                 attached.add((origin, rule))
+            # Keep each commit separate. Joining mutually exclusive branches would
+            # make a transition appear guarded by rules it never encounters.
+            stages = [{stage: [labels[rule] for rule in entry[stage]] for stage in ('command', 'state')}
+                      for entry in entries[name]]
             operations[op] = {'function': name, 'invariants': sorted(reasons), 'reasons': reasons,
+                              'stages': stages,
                               'path': file.relative_to(root).as_posix(), **position(field(fn, 'name'))}
     if not operations:
         raise ValueError(f'{root}: no public AggregateResult operations')
     unused = sorted(('unregistered specification: ' if name.startswith('crate::') else 'unregistered Check: ')
                     + f'{p.relative_to(root).as_posix()}:{name}' for p, name in declared - attached)
     return operations, unused
-
-
-def _shadowed(target):
-    first = path(target).partition('::')[0]
-    for scope in parents(target):
-        if scope.type in SCOPES and any(
-                c.type in ('function_item', 'struct_item', 'type_item', 'enum_item', 'trait_item', 'mod_item')
-                and path(field(c, 'name')) == first for c in children(scope)):
-            return True
-        if scope.type == 'mod_item':
-            break
-    return False
 
 
 def _direct_result(source, arg, body, domain_crate):
@@ -135,11 +129,7 @@ def _direct_result(source, arg, body, domain_crate):
     if expr is None or expr.type != 'call_expression':
         return None
     fn = bare(field(expr, 'function'))
-    full = source.resolve(fn)
-    if (binding(fn) or _shadowed(fn) or domain_crate in source.types or full in source.functions
-            or not full.startswith(domain_crate + '::')):
-        return None
-    return full[len(domain_crate) + 2:]
+    return external_item(source, fn, domain_crate)
 
 
 def _checks(source, fn, operations, domain_crate):
@@ -164,9 +154,9 @@ def _checks(source, fn, operations, domain_crate):
         if method not in ('unwrap', 'expect') or call is None or call.type != 'call_expression':
             continue
         target = bare(field(call, 'function'))
-        gate = GATES.get(source.resolve(target))
+        gate = GATES.get(external_item(source, target, 'dtf_testing'))
         args = construction.arguments(call)
-        if not gate or not args or binding(target) or _shadowed(target):
+        if not gate or not args:
             continue
         function = _direct_result(source, args[0], body, domain_crate)
         if not function:
@@ -197,7 +187,7 @@ def _executed(log, test_crate, tests):
                          f'missing={sorted(Counter(tests) - passed)}, extra={sorted(passed - Counter(tests))}')
 
 
-def analyze(root, domain_crate, test_crate=None, log=None):
+def analyze(root, domain_crate, test_crate=None, log=None, *, check_transitions=False):
     if not re.fullmatch(r'\w+(?:\.\w+)*\.Domain\.Tests', root.name):
         raise ValueError('Expected the X.Domain.Tests directory')
     if not domain_crate.isidentifier() or (log is None) != (test_crate is None) or (
@@ -205,14 +195,16 @@ def analyze(root, domain_crate, test_crate=None, log=None):
         raise ValueError('Expected a domain crate name and either both --test-crate and --log or neither')
     operations, unused = _inventory(root.with_name(root.name.removesuffix('.Tests')))
     evidence = defaultdict(list)
-    tests = set()
+    tests, traces = set(), {}
     for file, source in _project(root):
         for fn in naming.test_functions(source):
             name = path(field(fn, 'name'))
             if name in tests:
                 raise ValueError(f'Ambiguous test name: {name}')
             tests.add(name)
-            if not generated(source):
+            if not generated(source) and naming.bare_test(fn):
+                if check_transitions:
+                    traces[name] = (file.relative_to(root).as_posix(), source, fn)
                 for key, at in _checks(source, fn, operations, domain_crate):
                     evidence[key].append({'test': name, 'path': file.relative_to(root).as_posix(), **at})
     if log is not None:
@@ -230,8 +222,12 @@ def analyze(root, domain_crate, test_crate=None, log=None):
     missing.extend(unused)
     issues = [diagnostic('QG702', root.name + ': missing coverage: ' + ', '.join(missing),
                          project=root.name, missing=missing)] if missing else []
-    return {'project': root.name, 'operations': operations, 'tests': sorted(tests), 'executed': log is not None,
-            'witnesses': witnesses, 'diagnostics': issues}
+    report = {'project': root.name, 'operations': operations, 'tests': sorted(tests), 'executed': log is not None,
+              'witnesses': witnesses, 'diagnostics': issues}
+    if check_transitions:
+        report['transitions'], findings = transitions.inspect(root, domain_crate, operations, traces)
+        issues.extend(findings)
+    return report
 
 
 def main(argv=None):
@@ -240,11 +236,12 @@ def main(argv=None):
     parser.add_argument('--domain-crate', required=True)
     parser.add_argument('--test-crate')
     parser.add_argument('--log', type=Path, help='fresh --test_output=all output after successful bazel test')
+    parser.add_argument('--transitions', action='store_true', help='also require transitions.json and lifecycle tests')
     parser.add_argument('--json', action='store_true')
     args = parser.parse_args(argv)
     try:
         log = args.log.read_text(encoding='utf-8') if args.log else None
-        report = analyze(args.root, args.domain_crate, args.test_crate, log)
+        report = analyze(args.root, args.domain_crate, args.test_crate, log, check_transitions=args.transitions)
     except (OSError, ValueError) as exc:
         print(f'{args.root}: {exc}', file=sys.stderr)
         return 2
@@ -257,6 +254,10 @@ def main(argv=None):
         kind = 'executed' if report['executed'] else 'syntax only'
         print(f'{report["project"]}: QG702 {kind}: {len(report["operations"])} operations, '
               f'{len(report["witnesses"]) - len(report["operations"])} invariant checks, {len(report["tests"])} tests')
+        if args.transitions:
+            matrix = report['transitions']
+            print(f'{report["project"]}: QG019/QG605 {kind}: {len(matrix["states"])} states, '
+                  f'{len(matrix["pairs"])} pairs, {len(matrix["traces"])} lifecycle tests')
     return int(bool(report['diagnostics']))
 
 

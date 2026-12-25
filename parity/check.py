@@ -16,6 +16,7 @@ import decisions
 import descriptors
 import factories
 import identity
+import layout
 import markers
 import mutability
 import resilience
@@ -125,9 +126,9 @@ def report(cases, gates, diagnostics):
     delivery = completion.inventory()
     types, members = markers.inventory(), mutability.inventory()
     models, results = factories.inventory(), aggregates.inventory()
-    rules = validators.inventory()
+    rules, modules = validators.inventory(), layout.inventory()
     for group in (shape_probes(), identity.inventory(), suites.inventory(), decisions.inventory(),
-                  resilience.inventory(), delivery, types, members, models, results, rules):
+                  resilience.inventory(), delivery, types, members, models, results, rules, modules):
         require(not (clients.keys() & group.keys()), 'Duplicate analyzer clients')
         clients.update(group)
     identity_gates = {}
@@ -188,6 +189,12 @@ def report(cases, gates, diagnostics):
             '//parity/aggregates:dtf_aggregate_clients', '//parity/aggregates:factory_test',
             '//parity/factories:factory_clients', 'analyzers.test_factories',
             '//parity/validators:validator_clients', 'analyzers.test_validators',
+            '//parity/layout:layout_clients', 'analyzers.test_layout', 'analyzers.test_transitions',
+            '-m analyzers.layout "$service/src/Journal.Domain"', '-m analyzers.layout parity/transitions/BC-Ledger/src/Ledger.Domain',
+            '-m analyzers --require-context --require-operations parity/transitions/BC-Ledger/src/Ledger.Domain',
+            '//parity/transitions/BC-Ledger/src/Ledger.Domain.Tests:domain_test',
+            '-m analyzers.coverage parity/transitions/BC-Ledger/src/Ledger.Domain.Tests --domain-crate ledger_domain '
+            '--transitions --test-crate dtf_ledger_domain_tests --log "$RUNNER_TEMP/native.log"',
             '-m analyzers.health --require-app "$service/src/Journal.Api"',
             'analyzers.test_coverage', 'analyzers.test_naming', '-m analyzers.coverage ', '--domain-crate journal_domain',
             '--test-crate dtf_journal_domain_tests --log "$RUNNER_TEMP/native.log"', '//parity/naming:naming_tests',
@@ -211,6 +218,17 @@ def report(cases, gates, diagnostics):
     for key, (numbers, _, _) in rules.items():
         for number in numbers:
             require('analyze::' + key in partial.get(number, [])[1:], f'Missing specification witness: {key}')
+    require(Counter(kind for _, kind, _ in modules.values()) == {'допуск': 9, 'предупреждение': 6} and
+            Counter(partial.get('022', [])[1:]) == Counter('analyze::' + k for k in modules),
+            'Missing or substituted domain module witnesses')
+    lifecycle = 'ledger_domain_tests::ledger_lifecycle_covers_every_pair'
+    isolated = {key for key in native if key.startswith('ledger_domain_tests::')} - {lifecycle}
+    trace_checks = {key for key in native if key.startswith('testing::trace_')}
+    require(len(isolated) == 4 and len(trace_checks) == 5 and
+            Counter(partial.get('019', [])[1:]) == Counter(trace_checks | {lifecycle}) and
+            isolated | {lifecycle} <= set(partial.get('605', [])[1:]) and isolated <= set(partial.get('702', [])[1:]) and
+            (HERE / 'transitions/BC-Ledger/src/Ledger.Domain.Tests/transitions.json').is_file(),
+            'Missing or substituted transition witnesses')
     for number, required in {
         '016': ['compile::typed_rules', 'joint::assertion_as_validator', 'joint::validator_as_assertion'],
         '018': ['compile::typed_rules', 'joint::success_for_typed_failure',
@@ -295,12 +313,20 @@ def report(cases, gates, diagnostics):
         'В Rattle роль определяется маркером стадии, а `failure` не может вернуть успех. '
         '[Анализатор](../analyzers/test_validators.py) находит повтор типа даже у разных экземпляров. '
         'QG025W — дополнительное предупреждение при сканировании контекста, а не новый дескриптор Roslyn.', '',
+        f'[Модули домена](layout/__init__.py): {len(modules)} клиентов, девять допусков и шесть предупреждений. '
+        '[Проверка](../analyzers/layout.py) сопоставляет первые сегменты явных модулей, а не подстроки путей. '
+        '[Подмены](../analyzers/test_layout.py) не входят в число компилируемых клиентов.', '',
+        '[Контракт Ledger](transitions/BC-Ledger/src/Ledger.Domain.Tests/transitions.json): три состояния, две операции. '
+        '[Сверка](../analyzers/transitions.py) требует всех шести пар и совпадения стадий. '
+        '[TransitionTrace](../testing/src/transitions.rt) применяет дельту только при успехе. '
+        '[Контрпримеры](../analyzers/test_transitions.py) проверяют также подмену источника и причины. '
+        'Ledger — два тестовых пакета, не полноценный сервис и не дополнительные сценарии .NET.', '',
         f'Отдельно [компиляционные проверки](contracts.py): число примеров клиента — {len(probes)}. '
         'В строках «компилятор» допуск означает компиляцию корректного API, отказ — ожидаемую причину '
         'в отмеченной строке. Это проверка конкретных ограничений типов, не перенос Roslyn один к одному. '
         'У плоского commit проверяется число аргументов, у типизированной цепочки — доступность метода на конкретной стадии.', '',
         f'[Статический анализ](../analyzers/README.md): число примеров — {len(clients)}. Все обязаны компилироваться Rattle. '
-        'Допуск и отказ здесь проверяет анализатор по точным диагностикам и матрицам стадий. Отдельно у '
+        'Допуск, отказ или предупреждение здесь проверяет анализатор по точным диагностикам и матрицам стадий. Отдельно у '
         f'{len(joint)} отрицательных клиентов компилятора требуются [диагностики до сборки](../analyzers/test_construction.py), '
         'в том числе повтор правила перед WithoutValidation и различие между агрегатом и декоратором.', '',
         '[Каталог диагностик](../analyzers/catalog.py): проверяются каноническая ссылка и её наличие в тексте '
@@ -393,7 +419,7 @@ def report(cases, gates, diagnostics):
                     'set -euo pipefail', 'python3 parity/native.py "$RUNNER_TEMP/native.log"', 'bash postgres/live.sh',
                     'parity/test_native.py', 'parity/test_live.py')) and 'exact=True' in
                     (HERE / 'native.py').read_text(encoding='utf-8'), 'Missing QG-604 controls')
-            status = ('Проверяется в Rattle: [сборка и тесты](../.github/workflows/rattle.yml) семи библиотек и Journal. '
+            status = ('Проверяется в Rattle: [сборка и тесты](../.github/workflows/rattle.yml) семи библиотек, Journal и Ledger. '
                       'Ровно по одному успешному результату на [штатный тест](native.py) и [сценарий PostgreSQL](live.py). '
                       '[Подмены](test_native.py), [проверки live](test_live.py). Не зачёт VSTest .NET или внешних сервисов')
         elif number == '701':

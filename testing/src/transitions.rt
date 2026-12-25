@@ -1,0 +1,72 @@
+//! QG-019/605: follow one stream from its empty model, using replacement deltas.
+use crate::{AggregateCoverage, CoverageFailure};
+use dtf_seedworks::{AggregateResult, Guid, Model, ValueObject};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransitionFailure {
+    Coverage(CoverageFailure),
+    WrongInitial,
+    WrongBase,
+    WrongSource,
+    IncompleteDelta,
+    WrongTarget,
+}
+
+/// Supply a pure state classifier independent of the operation under test.
+/// Only a clean success with a replayable event can advance the trace.
+pub struct TransitionTrace<V> {
+    current: Model<V>,
+    classify: fn(&Model<V>) -> Option<&'static str>,
+}
+
+impl<V: ValueObject> TransitionTrace<V> {
+    pub fn new(id: Guid, classify: fn(&Model<V>) -> Option<&'static str>, initial: &str)
+        -> Result<Self, TransitionFailure>
+    {
+        if id == [0; 16] {
+            return Err(TransitionFailure::Coverage(CoverageFailure::EmptyId));
+        }
+        let current = Model::empty(id);
+        if initial.trim().is_empty() || classify(&current) != Some(initial) {
+            return Err(TransitionFailure::WrongInitial);
+        }
+        Ok(Self { current, classify })
+    }
+
+    pub fn current(&self) -> &Model<V> { &self.current }
+
+    fn check_source(&self, result: &AggregateResult<V>, from: &str) -> Result<(), TransitionFailure> {
+        let id = self.current.key().id;
+        if result.before().key().id != id || result.candidate().key().id != id {
+            return Err(TransitionFailure::Coverage(CoverageFailure::WrongStream));
+        }
+        if result.before() != &self.current { return Err(TransitionFailure::WrongBase); }
+        if from.trim().is_empty() || (self.classify)(&self.current) != Some(from) {
+            return Err(TransitionFailure::WrongSource);
+        }
+        Ok(())
+    }
+
+    pub fn accept(&mut self, result: &AggregateResult<V>, from: &str, to: &str) -> Result<(), TransitionFailure> {
+        self.check_source(result, from)?;
+        AggregateCoverage::verify(result).map_err(TransitionFailure::Coverage)?;
+        let event = result.event().ok_or(TransitionFailure::Coverage(CoverageFailure::ExpectedSuccess))?;
+        let mut values = self.current.values().clone();
+        for (key, value) in event.changes() {
+            values.insert(key.clone(), value.clone());
+        }
+        let restored = Model::new(event.id(), event.command().clone(), values);
+        if &restored != result.candidate() { return Err(TransitionFailure::IncompleteDelta); }
+        if to.trim().is_empty() || (self.classify)(&restored) != Some(to) {
+            return Err(TransitionFailure::WrongTarget);
+        }
+        self.current = restored;
+        Ok(())
+    }
+
+    /// The version itself may have caused the rejection. Never replay a rejected candidate.
+    pub fn reject(&mut self, result: &AggregateResult<V>, from: &str, reason: &str) -> Result<(), TransitionFailure> {
+        self.check_source(result, from)?;
+        AggregateCoverage::verify_invariants(result, reason).map_err(TransitionFailure::Coverage)
+    }
+}

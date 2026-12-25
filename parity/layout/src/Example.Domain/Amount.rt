@@ -1,0 +1,6 @@
+pub struct Amount(u32);
+
+impl Amount {
+    pub fn create_instance(value: u32) -> Self { Self(value) }
+    pub fn raw(&self) -> u32 { self.0 }
+}

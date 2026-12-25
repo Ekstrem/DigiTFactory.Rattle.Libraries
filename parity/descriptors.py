@@ -28,6 +28,10 @@ def verify_catalog(gates, diagnostics, revision):
         if (code != item.id or number not in gates or (item.assembly is None and number in diagnostics
                 and not (code == 'QG025W' and item.severity == 'warning'))):
             raise ValueError(f'Invalid catalog key: {code}')
+        if code in ('QG019', 'QG022', 'QG605'):
+            expected = 'warning' if gates[number][2] == '🟡' else 'error'
+            if item.assembly is not None or item.severity != expected:
+                raise ValueError(f'Invalid external gate severity: {code}')
         path = f'/{gates[number][0]}#qg-{number}'
         canonical = 'https://github.com/Ekstrem/DigiTFactory.Libraries/blob/master' + path
         pinned = 'https://github.com/Ekstrem/DigiTFactory.Libraries/blob/' + revision + path

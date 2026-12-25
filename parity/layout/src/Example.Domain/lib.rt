@@ -1,0 +1,33 @@
+#![dialect(Rust)]
+
+//! Compile-only domain clients. Unexpected module prefixes are warnings, not type errors.
+pub struct Root;
+
+#[allow(non_snake_case)]
+pub mod Abstraction { pub trait Command {} }
+pub mod abstraction { pub trait Query {} }
+#[allow(non_snake_case)]
+pub mod Implementation { pub struct Engine; }
+mod implementation;
+#[allow(non_snake_case)]
+pub mod Specifications { pub enum Limit { Any } }
+pub mod specifications { pub struct Rule; }
+
+#[allow(non_snake_case)]
+mod Amount;
+pub use Amount::Amount as Total;
+pub fn count(value: Total) -> u32 { implementation::totals::of(value.raw()) }
+
+pub mod implementations { pub struct Handler; }
+pub mod specification { pub struct Guard; }
+#[allow(non_snake_case)]
+pub mod SPECIFICATIONS { pub struct Check; }
+mod queries {
+    pub mod specifications { pub struct Filter; }
+}
+pub use queries::specifications::Filter;
+
+#[allow(non_snake_case)]
+pub mod Price;
+#[allow(non_snake_case)]
+pub mod Batch;

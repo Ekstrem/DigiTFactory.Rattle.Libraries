@@ -1,0 +1,43 @@
+#![dialect(Rust)]
+
+//! Test-only lifecycle: empty --Open--> active --Close--> closed.
+use dtf_seedworks::{AggregateOperation, AggregateResult, BoundedContext, Command, Model};
+
+mod Status;
+pub use Status::Status as Field;
+mod FreshValidator;
+use FreshValidator::FreshValidator as Fresh;
+mod ClosingAssertion;
+use ClosingAssertion::ClosingAssertion as Closing;
+
+pub trait ILedger: BoundedContext {}
+
+/// A malformed snapshot is not the absence of a ledger.
+pub fn phase(model: &Model<Field>) -> Option<&'static str> {
+    let key = model.key();
+    if key.id == [0; 16] || key.version < 0 { return None; }
+    if key.version == 0 {
+        return if model == &Model::empty(key.id) { Some("empty") } else { None };
+    }
+    if model.values().len() != 1 { return None; }
+    match model.values().get(&"Status".to_string()) {
+        Some(Some(Field::Active)) if model.command().name == "Open" => Some("active"),
+        Some(Some(Field::Closed)) if model.command().name == "Close" => Some("closed"),
+        _ => None,
+    }
+}
+
+pub fn open(old: &Model<Field>, metadata: Command) -> AggregateResult<Field> {
+    let next = old.candidate(metadata).with("Status", Some(Field::Active));
+    AggregateOperation::commit(old, &next)
+        .validator(&Fresh)
+        .without_state_assertions()
+}
+
+pub fn close(old: &Model<Field>, metadata: Command) -> AggregateResult<Field> {
+    let next = old.candidate(metadata).with("Status", Some(Field::Closed));
+    AggregateOperation::commit(old, &next)
+        .without_command_validation()
+        .assertion(&Closing)
+        .finish()
+}

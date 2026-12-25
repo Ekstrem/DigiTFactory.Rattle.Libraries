@@ -1,0 +1,17 @@
+use super::{Field, phase};
+use dtf_seedworks::{BusinessOperationAssertion, BusinessOperationSpecification, Model, SpecificationFailure};
+
+pub(crate) struct ClosingAssertion;
+
+impl BusinessOperationSpecification<Field> for ClosingAssertion {
+    fn is_satisfied_by(&self, before: &Model<Field>, candidate: &Model<Field>) -> bool {
+        phase(before) == Some("active") && phase(candidate) == Some("closed")
+            && candidate.key().version > before.key().version
+    }
+
+    fn failure(&self) -> SpecificationFailure {
+        SpecificationFailure::Exception("active ledger required".to_string())
+    }
+}
+
+impl BusinessOperationAssertion<Field> for ClosingAssertion {}

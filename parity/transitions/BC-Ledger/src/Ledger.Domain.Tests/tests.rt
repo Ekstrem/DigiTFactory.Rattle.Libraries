@@ -1,0 +1,106 @@
+use dtf_seedworks::{Command, Context, Model, Outcome};
+use dtf_testing::AggregateCoverage;
+use dtf_testing::TransitionTrace;
+use ledger_domain::Field;
+use ledger_domain::{phase, open, close};
+
+fn metadata(name: &str, version: i64) -> Command {
+    Command { correlation_token: [version as u8; 16], name: name.to_string(), subject: "tester".to_string(), version }
+}
+
+#[test]
+fn open_when_empty_records_active_status() {
+    let old = Model::empty([7; 16]);
+    let result = open(&old, metadata("Open", 42));
+    AggregateCoverage::verify(&result).unwrap();
+    assert_eq!(result.before(), &old);
+    assert_eq!(phase(&old), Some("empty"));
+    assert_eq!(phase(result.candidate()), Some("active"));
+    let event = result.event().unwrap();
+    assert_eq!(event.context(), Context { name: "Ledger", microservice_version: 1 });
+    assert_eq!(event.id(), [7; 16]);
+    assert_eq!(event.command(), &metadata("Open", 42));
+    assert_eq!(event.acted_on_key().version, 0);
+    assert_eq!(event.recorded_key().version, 42);
+    assert_eq!(event.changes(), result.candidate().values());
+    assert_eq!(event.changes().get(&"Status".to_string()), Some(&Some(Field::Active)));
+}
+
+#[test]
+fn open_rejects_fresh_validator_when_active() {
+    let old = Model::empty([7; 16]).candidate(metadata("Open", 42)).with("Status", Some(Field::Active));
+    let result = open(&old, metadata("Open", 57));
+    AggregateCoverage::verify_invariants(&result, "ledger already opened").unwrap();
+    assert_eq!(result.outcome(), Outcome::Exception);
+    assert_eq!(result.before(), &old);
+    assert_eq!(result.before().key().version, 42);
+    assert_eq!(result.candidate().key().version, 57);
+    assert_eq!(phase(&old), Some("active"));
+    assert_eq!(phase(result.candidate()), Some("active"));
+    assert!(result.changes().is_empty());
+    assert!(result.event().is_none());
+    // Neither a missing status on a recorded model nor a non-empty initial model is fresh.
+    let missing = Model::empty([7; 16]).candidate(metadata("Open", 42));
+    let inconsistent = Model::empty([7; 16]).with("Status", Some(Field::Active));
+    assert_eq!(phase(&missing), None);
+    assert_eq!(phase(&inconsistent), None);
+    assert!(open(&missing, metadata("Open", 57)).event().is_none());
+    assert!(open(&inconsistent, metadata("Open", 57)).event().is_none());
+}
+
+#[test]
+fn close_when_active_records_closed_status() {
+    let old = Model::empty([7; 16]).candidate(metadata("Open", 42)).with("Status", Some(Field::Active));
+    let result = close(&old, metadata("Close", 93));
+    AggregateCoverage::verify(&result).unwrap();
+    assert_eq!(result.before(), &old);
+    assert_eq!(phase(&old), Some("active"));
+    assert_eq!(phase(result.candidate()), Some("closed"));
+    let event = result.event().unwrap();
+    assert_eq!(event.context(), Context { name: "Ledger", microservice_version: 1 });
+    assert_eq!(event.id(), [7; 16]);
+    assert_eq!(event.command(), &metadata("Close", 93));
+    assert_eq!(event.acted_on_key().version, 42);
+    assert_eq!(event.recorded_key().version, 93);
+    assert_eq!(event.changes().len(), 1);
+    assert_eq!(event.changes().get(&"Status".to_string()), Some(&Some(Field::Closed)));
+}
+
+#[test]
+fn close_rejects_closing_assertion_when_empty() {
+    let old = Model::empty([7; 16]);
+    let result = close(&old, metadata("Close", 12));
+    AggregateCoverage::verify_invariants(&result, "active ledger required").unwrap();
+    assert_eq!(result.outcome(), Outcome::Exception);
+    assert_eq!(result.before(), &old);
+    assert_eq!(result.before().key().version, 0);
+    assert_eq!(result.candidate().key().version, 12);
+    assert_eq!(phase(&old), Some("empty"));
+    assert_eq!(phase(result.candidate()), Some("closed"));
+    assert_eq!(result.changes().get(&"Status".to_string()), Some(&Some(Field::Closed)));
+    assert!(result.event().is_none());
+    let active = old.candidate(metadata("Open", 42)).with("Status", Some(Field::Active));
+    let wrong = close(&active, metadata("Open", 93));
+    assert_eq!(phase(wrong.candidate()), None);
+    assert!(wrong.event().is_none());
+    assert!(close(&active, metadata("Close", 42)).event().is_none());
+    assert_eq!(phase(&active.clone().with("Status", None)), None);
+    assert_eq!(phase(&active.with("Unknown", Some(Field::Active))), None);
+}
+
+#[test]
+fn ledger_lifecycle_covers_every_pair() {
+    let mut trace = TransitionTrace::new([7; 16], phase, "empty").unwrap();
+    let premature = close(trace.current(), metadata("Close", 12));
+    trace.reject(&premature, "empty", "active ledger required").unwrap();
+    let opened = open(trace.current(), metadata("Open", 42));
+    trace.accept(&opened, "empty", "active").unwrap();
+    let duplicate = open(trace.current(), metadata("Open", 57));
+    trace.reject(&duplicate, "active", "ledger already opened").unwrap();
+    let closed = close(trace.current(), metadata("Close", 93));
+    trace.accept(&closed, "active", "closed").unwrap();
+    let repeated = close(trace.current(), metadata("Close", 121));
+    trace.reject(&repeated, "closed", "active ledger required").unwrap();
+    let reopened = open(trace.current(), metadata("Open", 177));
+    trace.reject(&reopened, "closed", "ledger already opened").unwrap();
+}

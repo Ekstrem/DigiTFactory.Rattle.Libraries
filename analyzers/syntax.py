@@ -87,6 +87,27 @@ def mutable(node):
     return node is not None and any(child.type == 'mutable_specifier' for child in children(node))
 
 
+def external_item(source, node, crate):
+    """Explicit external item for test witnesses, without erasing a local crate:: prefix."""
+    name = path(node)
+    first, sep, tail = name.partition('::')
+    for scope in parents(node):
+        if scope.type == 'mod_item':
+            break
+        if scope.type not in SCOPES:
+            continue
+        if any(c.type in ('function_item', 'struct_item', 'type_item', 'enum_item', 'trait_item', 'mod_item')
+               and path(field(c, 'name')) == first for c in children(scope)):
+            return ''
+        if first in source.imports.get(scope, {}):
+            name = source.imports[scope][first] + sep + tail
+            break
+    if (binding(node) or crate in source.types or name in source.functions or not name.startswith(crate + '::')
+            or source.resolve(node) != name):
+        return ''
+    return name[len(crate) + 2:]
+
+
 def binding(node):
     """Find a visible simple local binding, never a later declaration or a sibling block."""
     name = path(node)

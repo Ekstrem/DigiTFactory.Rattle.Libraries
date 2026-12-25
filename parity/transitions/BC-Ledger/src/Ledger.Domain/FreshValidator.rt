@@ -1,0 +1,16 @@
+use super::{Field, phase};
+use dtf_seedworks::{BusinessOperationSpecification, BusinessOperationValidator, Model, SpecificationFailure};
+
+pub(crate) struct FreshValidator;
+
+impl BusinessOperationSpecification<Field> for FreshValidator {
+    fn is_satisfied_by(&self, before: &Model<Field>, candidate: &Model<Field>) -> bool {
+        phase(before) == Some("empty") && phase(candidate) == Some("active")
+    }
+
+    fn failure(&self) -> SpecificationFailure {
+        SpecificationFailure::Exception("ledger already opened".to_string())
+    }
+}
+
+impl BusinessOperationValidator<Field> for FreshValidator {}
