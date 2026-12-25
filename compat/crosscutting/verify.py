@@ -1,4 +1,4 @@
-"""Check every original .NET 10 Fact directly. --vstest additionally requires an unmodified TRX run."""
+"""Check the loopback HTTP control and every .NET 10 Fact. --vstest also requires an unmodified TRX run."""
 
 import os
 import subprocess
@@ -10,6 +10,7 @@ from xml.etree import ElementTree as ET
 
 
 REVISION = '86813b39ba50c00189b926cfbf6f0d57c764bc05'
+HTTP_MARKER = 'CrossCutting HTTP OK: typed DI; loopback GET 503 once; POST 201; exact headers and bodies'
 SUITE = 'DigiTFactory.Libraries.CrossCutting.Tests'
 TESTS = tuple(f'{SUITE}.{name}' for name in (
     'HealthCheckExtensionsTests.AddDependencyHealthCheck_RegistersNamedCheckAndRunsProbe',
@@ -33,6 +34,13 @@ def check_trx(path):
         raise ValueError('TRX counters disagree with the expected passing tests')
 
 
+def http(binary):
+    result = subprocess.run(['dotnet', binary, '--http'], check=True, text=True, stdout=subprocess.PIPE, timeout=30)
+    if result.stdout.splitlines() != [HTTP_MARKER]:
+        raise ValueError(f'Expected exactly one HTTP control marker, got {result.stdout!r}')
+    print(HTTP_MARKER)
+
+
 def direct(binary):
     env = dict(os.environ, DOTNET_ThreadPool_ForceMinWorkerThreads='1', DOTNET_ThreadPool_ForceMaxWorkerThreads='1')
     result = subprocess.run(['dotnet', binary, '--facts'], env=env, check=True, text=True, stdout=subprocess.PIPE,
@@ -53,6 +61,7 @@ def main(source, vstest=False):
                     '-p:WarningsAsErrors=NU1603'], check=True, timeout=180)
     binary = peer.parent / 'bin/Release/net10.0/Reference.dll'
     subprocess.run(['dotnet', binary], check=True, timeout=30)
+    http(binary)
     for index in range(2):
         direct(binary)
         print(f'CrossCutting source OK: {len(TESTS)} original Fact methods, direct invocation; pass {index+1}/2')

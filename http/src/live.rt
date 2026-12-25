@@ -1,0 +1,152 @@
+#![dialect(Rust)]
+
+//! One process, local ephemeral peer and CA. No production trust material.
+use dtf_crosscutting::http::{Error as RequestError, Method, Options, Response};
+use dtf_crosscutting::resilience::{ConfigError as PolicyError, Failure, Fault};
+use dtf_http::{Client, ConfigError, ContentType, Error, Trust};
+use dtf_seedworks::Cancellation;
+use std::io::Read;
+use std::net::TcpStream;
+use std::time::Duration;
+
+fn options() -> Options {
+    Options { retries: 1, timeout: Duration::from_secs(5), ..Options::default() }
+}
+
+fn open(origin: &str, ca: &[u8]) -> Client {
+    dtf_http::resilient(origin, Trust::Pem(ca.to_vec()), options()).unwrap()
+}
+
+fn failed(fault: Fault<Error>) -> Result<Response, RequestError<Error>> {
+    Err(RequestError::Request(Failure::Dependency(fault)))
+}
+
+fn configuration(origin: &str, ca: &[u8]) {
+    assert_eq!(dtf_http::resilient("http://localhost", Trust::System, options()).err(), Some(ConfigError::HttpsRequired));
+    for bad in ["https://user@localhost", "https://localhost/a", "https://localhost:0", "https://localhost?x"] {
+        assert_eq!(dtf_http::resilient(bad, Trust::System, options()).err(), Some(ConfigError::Policy(PolicyError::Origin)));
+    }
+    assert_eq!(dtf_http::resilient(origin, Trust::Pem(Vec::new()), options()).err(), Some(ConfigError::Trust));
+    for value in ["", "=", "a b", "a=b", "abc\r\nX-Test: bad", "a\0b"] {
+        let result = dtf_http::configured(origin, Trust::System, options(), ContentType::Binary, Some(value));
+        assert_eq!(result.err(), Some(ConfigError::Bearer));
+    }
+    let mut client = open(origin, ca);
+    let ct = Cancellation::new();
+    for bad in ["//localhost", "https://localhost", "/bad#fragment", "a\r\nb", "\\host"] {
+        assert_eq!(client.once(Method::Get, bad, &[], &ct), Err(RequestError::InvalidPath));
+    }
+    let oversized = "a".repeat(8193);
+    assert_eq!(client.once(Method::Get, &oversized, &[], &ct), Err(RequestError::InvalidPath));
+    assert_eq!(client.replayable(Method::Get, &oversized, &[], &ct), Err(RequestError::InvalidPath));
+    assert_eq!(client.once(Method::Post, "/oversized", &vec![0; 1048577], &ct), failed(Fault::Permanent(Error::Request)));
+    assert_eq!(client.once(Method::Get, "/get", b"wrong", &ct), failed(Fault::Permanent(Error::Request)));
+    ct.cancel();
+    assert_eq!(client.once(Method::Post, "/never", b"data", &ct), Err(RequestError::Request(Failure::Cancelled)));
+}
+
+fn certificate_and_breaker(origin: &str, ca: &[u8]) {
+    let ct = Cancellation::new();
+    let mut untrusted = dtf_http::resilient(origin, Trust::System, options()).unwrap();
+    assert_eq!(untrusted.replayable(Method::Get, "/untrusted", &[], &ct), failed(Fault::Permanent(Error::Certificate)));
+    let other = origin.replace("127.0.0.1", "localhost");
+    let mut mismatch = open(&other, ca);
+    for _ in 0..10 {
+        assert_eq!(mismatch.once(Method::Get, "/mismatch", &[], &ct), failed(Fault::Permanent(Error::Certificate)));
+    }
+    assert_eq!(mismatch.once(Method::Get, "/blocked", &[], &ct), Err(RequestError::Request(Failure::BrokenCircuit)));
+}
+
+fn typed_exchange(origin: &str, ca: &[u8]) {
+    let ct = Cancellation::new();
+    let mut lookup = open(origin, ca);
+    let unavailable = lookup.replayable(Method::Get, "/health", &[], &ct).unwrap();
+    assert_eq!((unavailable.status, unavailable.body), (503, b"busy".to_vec()));
+    let mut writer = dtf_http::configured(origin, Trust::Pem(ca.to_vec()), options(), ContentType::Binary,
+        Some("synthetic.token.example")).unwrap();
+    let payload = [0, 127, 128, 255];
+    let created = writer.once(Method::Post, "/echo?case=2", &payload, &ct).unwrap();
+    assert_eq!((created.status, created.body), (201, payload.to_vec()));
+    let redirect = writer.once(Method::Get, "/redirect", &[], &ct).unwrap();
+    assert_eq!((redirect.status, redirect.body), (307, b"stay".to_vec()));
+    let head = lookup.once(Method::Head, "head", &[], &ct).unwrap();
+    assert_eq!((head.status, head.body), (200, Vec::new()));
+}
+
+fn methods_and_limits(origin: &str, ca: &[u8]) {
+    let mut client = dtf_http::configured(origin, Trust::Pem(ca.to_vec()), options(), ContentType::Json, None).unwrap();
+    let ct = Cancellation::new();
+    for method in [Method::Put, Method::Patch, Method::Delete] {
+        let body = r#"{"key":"Тест"}"#.as_bytes();
+        let response = client.once(method, "/json/%2F?q=%25", body, &ct).unwrap();
+        assert_eq!((response.status, response.body), (200, body.to_vec()));
+    }
+    let exact = client.once(Method::Get, "/exact", &[], &ct).unwrap();
+    assert_eq!(exact.status, 200);
+    assert_eq!(exact.body.len(), 1048576);
+    assert!(exact.body.iter().all(|b| *b == 97));
+    let over = client.replayable(Method::Get, "/limit", &[], &ct);
+    assert_eq!(over, failed(Fault::Indeterminate(Error::ResponseLimit)));
+}
+
+fn retry_before_request(origin: &str, ca: &[u8], control: &str) {
+    let mut client = open(origin, ca);
+    let ct = Cancellation::new();
+    assert_eq!(client.once(Method::Post, "/never", b"data", &ct), failed(Fault::Transient(Error::Connect)));
+    let mut barrier = open(control, ca);
+    assert_eq!(barrier.once(Method::Get, "/separator", &[], &ct).unwrap().status, 204);
+    let response = client.replayable(Method::Get, "/retry", &[], &ct).unwrap();
+    assert_eq!((response.status, response.body), (200, b"recovered".to_vec()));
+}
+
+fn incomplete_and_timeout(origin: &str, ca: &[u8]) {
+    let ct = Cancellation::new();
+    let mut client = open(origin, ca);
+    let reply = client.replayable(Method::Post, "/incomplete", b"data", &ct);
+    assert_eq!(reply, failed(Fault::Indeterminate(Error::Incomplete)));
+    let quick = Options { timeout: Duration::from_millis(750), ..options() };
+    let mut bounded = dtf_http::resilient(origin, Trust::Pem(ca.to_vec()), quick).unwrap();
+    let late = bounded.replayable(Method::Post, "/deadline", b"data", &ct);
+    assert_eq!(late, failed(Fault::Indeterminate(Error::Deadline)));
+}
+
+fn cancel_after_submission(origin: &str, ca: &[u8], signal: u16) {
+    let mut client = open(origin, ca);
+    let ct = Cancellation::new();
+    let token = ct.clone();
+    // Independent loopback barrier: the peer acknowledges the request body before cancellation.
+    let waiter = std::thread::spawn(move || {
+        let mut stream = TcpStream::connect(("127.0.0.1", signal)).unwrap();
+        let mut ack = [0u8; 1];
+        stream.read_exact(&mut ack).unwrap();
+        assert_eq!(ack[0], 1);
+        token.cancel();
+    });
+    let result = client.replayable(Method::Post, "/cancel", b"data", &ct);
+    waiter.join().unwrap();
+    assert_eq!(result, failed(Fault::Indeterminate(Error::Cancelled)));
+    assert_eq!(client.once(Method::Get, "/after", &[], &Cancellation::new()).unwrap().status, 204);
+}
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let ca = std::fs::read(args.next().unwrap().as_str()).unwrap();
+    let origin = format!("https://127.0.0.1:{}", args.next().unwrap().parse::<u16>().unwrap());
+    let flaky = format!("https://127.0.0.1:{}", args.next().unwrap().parse::<u16>().unwrap());
+    let signal = args.next().unwrap().parse::<u16>().unwrap();
+    assert!(args.next().is_none());
+    configuration(&origin, &ca);
+    println!("ok http::configuration");
+    certificate_and_breaker(&origin, &ca);
+    println!("ok http::certificate_and_breaker");
+    typed_exchange(&origin, &ca);
+    println!("ok http::typed_exchange");
+    methods_and_limits(&origin, &ca);
+    println!("ok http::methods_and_limits");
+    retry_before_request(&flaky, &ca, &origin);
+    println!("ok http::retry_before_request");
+    incomplete_and_timeout(&origin, &ca);
+    println!("ok http::incomplete_and_timeout");
+    cancel_after_submission(&origin, &ca, signal);
+    println!("ok http::cancel_after_submission");
+}

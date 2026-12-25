@@ -37,11 +37,11 @@ jobs:
     env:
       LIBRARIES: //seedworks:dtf_seedworks //eventbus:dtf_eventbus //testing:dtf_testing //serialization:dtf_serialization //transport:dtf_transport //crosscutting:dtf_crosscutting
     steps:
-      - name: Install system headers for the hosted JWT check
+      - name: Install system headers for hosted JWT and HTTPS checks
         run: |
           sudo apt-get -o Acquire::Retries=3 update -qq
-          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends libjose-dev
-          dpkg-query -W libjose-dev libjansson-dev libssl-dev
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends libjose-dev libcurl4-openssl-dev
+          dpkg-query -W libjose-dev libjansson-dev libssl-dev libcurl4-openssl-dev
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: dtf
@@ -60,6 +60,7 @@ jobs:
           python3 parity/test_contracts.py -v
           python3 parity/test_live.py -v
           python3 parity/test_bearer.py -v
+          python3 parity/test_https_peer.py -v
           python3 parity/test_descriptors.py ../source-dotnet -v
           python3 parity/test_package.py -v
           python3 compat/crosscutting/test_verify.py -v
@@ -114,6 +115,7 @@ jobs:
           "$py" -m pip install --only-binary=:all: --require-hashes -r analyzers/requirements.txt
           "$py" -m analyzers --suite domain --require-operations parity/compile/src/accepted.rt
           "$py" -m analyzers --suite services parity/compile/src/accepted.rt
+          "$py" -m analyzers --suite resilience --json http/src/live.rt
           "$py" -m analyzers.invariants parity/invariants/src/clean --command Adjust
           "$py" -m analyzers.interfaces parity/interfaces/src/clean --context Counts --deny-warnings
           "$py" -m analyzers.stores postgres/src/liveprogram.rt --event deliver --read open_view
@@ -223,7 +225,13 @@ jobs:
           ulimit -c 0
           ../bazel build //bearer:live
           python3 parity/bearer.py bazel-bin/bearer/live
-      - name: Run all six original CrossCutting Fact bodies directly and check concurrent cancellation
+      - name: Exercise the HTTPS client on loopback with an ephemeral CA
+        working-directory: dtf
+        run: |
+          ulimit -c 0
+          ../bazel build //http:live
+          python3 parity/https_peer.py bazel-bin/http/live
+      - name: Check typed HTTP, concurrent cancellation and six original CrossCutting Fact bodies
         working-directory: dtf
         run: |
           echo '::warning::CrossCutting uses direct Fact invocation. Standard VSTest timeout callback failed at line 53 (runs 51669493082 and 51670114739).'
@@ -234,12 +242,13 @@ jobs:
       - name: Verify 105 original Roslyn cases and read all 59 descriptors from their assemblies
         working-directory: dtf
         run: python3 compat/analyzers/verify.py ../source-dotnet
-      - name: Compile all eight libraries from the isolated ZIP without analyzer files
+      - name: Compile all nine libraries from the isolated ZIP without analyzer files
         working-directory: packaged
         run: |
           ../bazel --batch build --output_groups=code $LIBRARIES
           ../bazel --batch build //postgres:live
           ../bazel --batch build //bearer:live
+          ../bazel --batch build //http:live
       - name: Check proofs separately
         if: inputs.proofs
         working-directory: dtf

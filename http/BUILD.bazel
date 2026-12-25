@@ -1,0 +1,28 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+cc_library(
+    name = "dtf_curl_adapter",
+    srcs = ["curl.c"],
+    copts = ["-Wall", "-Wextra", "-Werror"],
+    linkopts = ["-lcurl", "-pthread"],
+)
+
+rattle_library(
+    name = "dtf_http",
+    srcs = ["src/lib.rt"],
+    deps = ["@rattle//library/std", "//seedworks:dtf_seedworks", "//crosscutting:dtf_crosscutting"],
+    cc_deps = [":dtf_curl_adapter"],
+    visibility = ["//visibility:public"],
+)
+
+rattle_binary(
+    name = "live",
+    root = "src/live.rt",
+    srcs = ["src/live.rt"],
+    deps = ["@rattle//library/std", ":dtf_http", "//seedworks:dtf_seedworks", "//crosscutting:dtf_crosscutting"],
+    cc_deps = [],
+    foreign_stack = 1048576,
+    proved = False,
+    tags = ["manual"],
+)

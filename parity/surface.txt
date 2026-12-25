@@ -60,6 +60,6 @@ ReadRepository.Postgres.Extensions|ServiceCollectionExtensions|Замена|post
 ReadRepository.Postgres|PostgresReadModelStore`2 PostgresReadRepository`2|Профиль|postgres/read:ReadStore postgres/columns:ColumnStore seedworks/query:RowQuery|Guid, версия и до 126 полей пяти типов с NULL. Нет неверсионных EF-моделей, произвольных типов или полного IQueryable.
 CrossCutting.Health|HealthCheckExtensions|Профиль|crosscutting/health:HealthChecks|Синхронные пробы, теги и причина; не ASP.NET middleware.
 CrossCutting.Resilience|ResiliencePolicies|Профиль|crosscutting/resilience:Pipeline|Кооперативная отмена и повторы только для воспроизводимых операций.
-CrossCutting.Resilience|ResilientHttpClientExtensions|Профиль|crosscutting/http:Transport crosscutting/http:Client|Порт и политики, нет штатного HTTP/TLS-адаптера и произвольных заголовков.
+CrossCutting.Resilience|ResilientHttpClientExtensions|Профиль|crosscutting/http:Transport crosscutting/http:Client http/lib:resilient http/lib:configured|Синхронный HTTPS через libcurl, политики, фиксированный origin, Bearer и тип тела. Нет общего набора заголовков, пула DI и асинхронного HttpClient.
 Testing|AggregateCoverage|Замена|testing/coverage:AggregateCoverage|Явные проверки и AST с журналом тестов, не CLR reflection по Assembly.
 Testing|ProjectionCoverage|Профиль|testing/lib:ProjectionCheck|Сравнение версий и восстановленной проекции, синхронный вызов.

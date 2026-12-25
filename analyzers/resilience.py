@@ -8,10 +8,14 @@ import re
 
 from .catalog import diagnostic
 from .syntax import (SCOPES, Source, bare, binding, children, constraints, field, join,
-                     local, parents, path, position, qualified, text, walk)
+                     local, module, parents, path, pattern_binding, position, qualified, text, walk)
 
 
 TRANSPORT = 'dtf_crosscutting::http::Transport'
+HTTPS = 'dtf_http::Client'
+HTTPS_FACTORIES = {'dtf_http::resilient': 3, 'dtf_http::configured': 5}
+CURL = {'curl_easy_perform': 1, 'curl_multi_perform': 2}
+HTTP_FFI = {'dtf_http_' + name for name in ('init', 'start', 'step', 'size', 'copy', 'close')}
 PIPELINE = 'dtf_crosscutting::resilience::Pipeline'
 RETRY = 'dtf_crosscutting::resilience::Retry'
 SLEEP = 'std::thread::sleep'
@@ -22,8 +26,11 @@ PROVIDER = 'dtf_eventbus::AggregateProvider'
 WRITER = 'dtf_seedworks::EventWriter'
 ROUTES = 'dtf_crosscutting::routing::Routes'
 HEALTH = 'dtf_crosscutting::health::HealthChecks'
-GLOBS = {name.rpartition('::')[2]: name.rpartition('::')[0]
-         for name in (TRANSPORT, PIPELINE, RETRY, SLEEP, POSTGRES, COMPLETION, QUEUE, PROVIDER, WRITER, ROUTES, HEALTH)}
+GLOBS = {}
+for _name in (TRANSPORT, PIPELINE, RETRY, SLEEP, POSTGRES, COMPLETION, QUEUE, PROVIDER, WRITER, ROUTES, HEALTH,
+              HTTPS, *HTTPS_FACTORIES, 'dtf_crosscutting::http::Client', 'dtf_crosscutting::http::resilient'):
+    _prefix, _, _item = _name.rpartition('::')
+    GLOBS.setdefault(_item, set()).add(_prefix)
 DECLARATIONS = {'function_item', 'type_item', 'struct_item', 'enum_item', 'trait_item', 'mod_item'}
 LOOPS = {'loop_expression', 'for_expression', 'while_expression'}
 
@@ -35,26 +42,46 @@ def _resolve(source, node):
         return ''
     first, _, tail = name.partition('::')
     resolved = source.resolve(node)
+    origin = first
     for scope in parents(node):
         if scope.type not in SCOPES:
             continue
         if first in source.imports.get(scope, {}):
+            origin = source.imports[scope][first].partition('::')[0]
             break
         # A local declaration wins over an outer use or a glob.
         item = next((c for c in children(scope) if c.type in DECLARATIONS and path(field(c, 'name')) == first), None)
         if item:
+            if item.type == 'function_item' and scope.type == 'block':
+                return ''  # A block-local fn has no module-qualified identity.
             resolved = join(qualified(item), tail)
             break
-        if GLOBS.get(first) in source.globs.get(scope, ()):
-            resolved = join(GLOBS[first], name)
+        matches = GLOBS.get(first, set()).intersection(source.globs.get(scope, ()))
+        if matches:
+            if len(matches) != 1:  # e.g. two different Client types
+                return ''
+            resolved = join(matches.pop(), name)
             break
         if scope.parent is not None and scope.parent.type == 'mod_item':
             break
     # Do not mistake a local std/dtf_crosscutting imitation for the library.
     root = resolved.partition('::')[0]
-    if root in ('std', 'dtf_crosscutting', 'dtf_postgres', 'dtf_eventbus', 'dtf_seedworks') and root in source.types:
+    if (root in ('std', 'dtf_crosscutting', 'dtf_postgres', 'dtf_eventbus', 'dtf_seedworks', 'dtf_http')
+            and (root in source.types or origin in ('crate', 'self', 'super'))):
         return ''
     return resolved
+
+
+def _foreign_name(item):
+    """An explicit link_name replaces the identifier in an extern block."""
+    sibling = item.prev_named_sibling
+    while sibling and sibling.type in ('attribute_item', 'line_comment', 'block_comment'):
+        if sibling.type == 'attribute_item':
+            attr = children(sibling)[0]
+            if path(children(attr)[0]) == 'link_name':
+                return text(field(attr, 'value')).strip('"')
+        sibling = sibling.prev_named_sibling
+    return path(field(item, 'name'))
 
 
 class FileTypes:
@@ -63,6 +90,7 @@ class FileTypes:
         self.aliases = {}
         self.block_aliases = {}
         self.constant_names = set()
+        self.foreign = {}
         self.structs = {}
         self.writes = {}
         impls = []
@@ -73,6 +101,9 @@ class FileTypes:
                 self.aliases[qualified(item)] = field(item, 'type')
             elif item.type == 'const_item':
                 self.constant_names.add(qualified(item))
+            elif (item.type == 'function_signature_item' and item.parent.type == 'declaration_list'
+                  and item.parent.parent.type == 'foreign_mod_item'):
+                self.foreign[qualified(item)] = _foreign_name(item)
             elif item.type == 'struct_item':
                 self.structs[qualified(item)] = item
             elif item.type == 'impl_item':
@@ -148,6 +179,34 @@ class FileTypes:
             node = bare(field(decl, 'value'))
         return node
 
+    def free_function(self, target):
+        if not target or target.type not in ('identifier', 'scoped_identifier'):
+            return ''
+        if target.type == 'identifier' and (binding(target) or pattern_binding(target)):
+            return ''
+        name = _resolve(self.source, target)
+        fn = self.source.functions.get(name)
+        if (fn and fn.parent.type != 'block') or name in self.source.globals or name in self.constant_names:
+            return ''
+        return name
+
+    def raw_http(self, target, arity):
+        """Client profile: native entry points, not methods with similar names."""
+        name = self.free_function(target)
+        if not name:
+            return ''
+        symbol = self.foreign.get(join(module(target), name), self.foreign.get(name))
+        if symbol is None:
+            # Only the six concrete shim names are recognized without a declaration.
+            if name in HTTP_FFI:
+                return name
+            symbol = name if 'curl_sys' in self.source.types else name.removeprefix('curl_sys::')
+        elif symbol.startswith('dtf_http_'):
+            return symbol  # An explicit extern declaration, including a renamed import.
+        if CURL.get(symbol) == arity:
+            return symbol
+        return ''
+
     def receiver_type(self, node, depth=0):
         node = bare(node)
         if not node or depth >= 32:
@@ -162,9 +221,11 @@ class FileTypes:
             return self.receiver_type(children(node)[0], depth + 1)
         if node.type == 'block' and children(node):
             return self.receiver_type(children(node)[-1], depth + 1)
-        inner = self.unwrapped(node)
+        inner = self.success(node)
         if inner and inner.type == 'call_expression':
             fun = self.value(field(inner, 'function'))
+            if HTTPS_FACTORIES.get(self.free_function(fun)) == len(children(field(inner, 'arguments'))):
+                return HTTPS
             if (fun and fun.type == 'scoped_identifier' and path(field(fun, 'name')) == 'start'
                     and self.nominal(field(fun, 'path')) == QUEUE):
                 return QUEUE
@@ -205,18 +266,23 @@ class FileTypes:
             return self.value(field(field(node, 'function'), 'value'))
         return None
 
-    def completion(self, receiver):
-        if self.receiver_type(receiver) == COMPLETION:
-            return True
-        node = self.value(receiver)
-        while node and node.type == 'block' and children(node):
-            node = self.value(children(node)[-1])
+    def success(self, node):
+        """An error-only mapping leaves the success type of a Result unchanged."""
         result = node and self.unwrapped(node)
         for _ in range(16):
             if (not result or result.type != 'call_expression'
                     or text(field(field(result, 'function'), 'field')) not in ('map_err', 'inspect_err')):
                 break
             result = self.value(field(field(result, 'function'), 'value'))
+        return result
+
+    def completion(self, receiver):
+        if self.receiver_type(receiver) == COMPLETION:
+            return True
+        node = self.value(receiver)
+        while node and node.type == 'block' and children(node):
+            node = self.value(children(node)[-1])
+        result = self.success(node)
         if not result:
             return False
         if result.type == 'call_expression':
@@ -245,7 +311,7 @@ class FileTypes:
         retry = self.value(node)
         if not retry or retry.type != 'call_expression':
             return False
-        fun = bare(field(retry, 'function'))
+        fun = self.value(field(retry, 'function'))
         args = children(field(retry, 'arguments'))
         if len(args) != 2 or path(field(fun, 'name')) != 'new' or self.nominal(field(fun, 'path')) != RETRY:
             return False
@@ -261,7 +327,9 @@ class FileTypes:
             node = self.value(receiver)
             if not node or node.type != 'call_expression':
                 return False
-            fun = bare(field(node, 'function'))
+            fun = self.value(field(node, 'function'))
+            if not fun:
+                return False
             args = children(field(node, 'arguments'))
             if fun.type == 'scoped_identifier' and self.nominal(field(fun, 'path')) == PIPELINE:
                 method = path(field(fun, 'name'))
@@ -318,8 +386,14 @@ def diagnostics(source: Source, file=None):
     for call in source.calls:
         fun = bare(field(call, 'function'))
         args = children(field(call, 'arguments'))
+        target = file.value(fun)
+        raw = file.raw_http(target, len(args))
+        if raw:
+            at = field(fun, 'name') or fun
+            yield diagnostic('QG609', f'Direct {raw} bypasses dtf_http::resilient / dtf_http::configured.',
+                             rule=raw, **position(at))
+            continue
         if len(args) <= 1:
-            target = file.value(fun)
             if target is not None and target.type == 'scoped_identifier' and len(args) == 1:
                 owner = file.nominal(field(target, 'path'))
                 method = path(field(target, 'name'))
@@ -339,31 +413,40 @@ def diagnostics(source: Source, file=None):
                 yield _blocking_shutdown(field(fun, 'field'))
         if len(args) == 1 and path(fun):
             loop = _loop(call)
-            if loop and loop not in reported and _sleep(source, file.value(fun)):
+            if loop and loop not in reported and _sleep(source, target):
                 reported.add(loop)
                 yield diagnostic('QG613', 'Blocking std::thread::sleep in a loop; use a configured Pipeline for retries.',
                                  rule=SLEEP, **position(loop))
             continue
-        at = field(fun, 'field') or field(fun, 'name')
-        method = text(at).removeprefix('r#')
+        method = text(field(fun, 'field') or field(target, 'name')).removeprefix('r#')
         if method not in ('send', 'once', 'replayable'):
             continue
-        if fun.type == 'field_expression' and len(args) == 2:
+        if fun.type == 'field_expression':
             receiver = field(fun, 'value')
-            if method == 'send':
-                owner = file.receiver_type(receiver)
-        elif fun.type == 'scoped_identifier' and len(args) == 3:
+            at, arity = field(fun, 'field'), len(args)
+            owner = None
+        elif target and target.type == 'scoped_identifier' and args:
             receiver = args[0]  # UFCS passes the receiver explicitly.
-            owner = file.nominal(field(fun, 'path'))
-            if method != 'send' and owner != PIPELINE:
-                continue
+            at, arity = field(fun, 'name') or fun, len(args) - 1
+            owner = file.nominal(field(target, 'path'))
         else:
             continue
         if method == 'send':
+            if arity != 2:
+                continue
+            if owner is None:
+                owner = file.receiver_type(receiver)
             if (owner == TRANSPORT or owner in file.adapters) and not file.adapter_body(call):
                 yield diagnostic('QG609', 'Direct Transport::send bypasses http::resilient / http::with_clock.',
                                  rule='Transport::send', **position(at))
-        elif file.empty_pipeline(receiver, method):
+        elif arity == 4 and _async_body(call):
+            if owner is None:
+                owner = file.receiver_type(receiver)
+            if owner == HTTPS:
+                rule = HTTPS + '::' + method
+                yield diagnostic('QG612', f'{rule} blocks an async body; run it on a blocking worker.',
+                                 rule=rule, **position(at))
+        elif arity == 2 and owner in (None, PIPELINE) and file.empty_pipeline(receiver, method):
             rule = 'Pipeline::' + method
             advice = 'a timeout or breaker' if method == 'once' else 'a timeout, breaker or replay-safe retry'
             yield diagnostic('QG611', f'{rule} has no effective policy; configure {advice}.',

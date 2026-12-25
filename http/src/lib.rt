@@ -1,0 +1,142 @@
+#![dialect(Rust)]
+
+//! Blocking HTTPS/1.1 with the shared CrossCutting pipeline. One client per
+//! trusted origin and credential. Never infer replay safety from the HTTP verb.
+use dtf_crosscutting::http::{self, Method, Options, Request, Response, Transport};
+use dtf_crosscutting::resilience::{Attempt, ConfigError as PolicyError, Fault, SystemClock};
+use dtf_seedworks::Cancellation;
+
+const LIMIT: usize = 1024 * 1024;
+
+unsafe extern "C" {
+    fn dtf_http_init() -> i32;
+    fn dtf_http_start(method: i32, json: i32, ms: i32, uri: &[u8], body: &[u8], pem: &[u8], bearer: &[u8]) -> *mut u8;
+    fn dtf_http_step(raw: *mut u8, wait_ms: i32) -> i32;
+    fn dtf_http_size(raw: *mut u8) -> i32;
+    fn dtf_http_copy(raw: *mut u8, out: &mut [u8]) -> i32;
+    fn dtf_http_close(raw: *mut u8);
+}
+
+pub enum Trust { System, Pem(Vec<u8>) }
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ContentType { Binary, Json }
+
+#[derive(Debug, PartialEq)]
+pub enum ConfigError { Policy(PolicyError), HttpsRequired, Trust, Bearer, Backend }
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error { Request, Setup, Certificate, Connect, Deadline, Cancelled, Incomplete, ResponseLimit }
+
+struct Transfer(*mut u8);
+impl Drop for Transfer {
+    fn drop(&mut self) {
+        // Unique handle. Removal, including cancellation, happens before freeing buffers.
+        unsafe { dtf_http_close(self.0); }
+    }
+}
+
+struct Tls { pem: Vec<u8>, bearer: String, content_type: ContentType }
+
+pub struct Client { inner: http::Client<Tls, SystemClock> }
+
+pub fn resilient(origin: &str, trust: Trust, options: Options) -> Result<Client, ConfigError> {
+    configured(origin, trust, options, ContentType::Binary, None)
+}
+
+/// A fixed service credential, never a caller-controlled header or authority.
+/// Trust::Pem supplies a CA bundle, not a certificate pin. libcurl verifies it on use.
+pub fn configured(origin: &str, trust: Trust, options: Options, content_type: ContentType,
+    bearer: Option<&str>) -> Result<Client, ConfigError>
+{
+    if !origin.starts_with("https://") { return Err(ConfigError::HttpsRequired); }
+    if origin.len() > 8192 { return Err(ConfigError::Policy(PolicyError::Origin)); }
+    let pem = match trust {
+        Trust::System => Vec::new(),
+        Trust::Pem(bytes) => {
+            if bytes.is_empty() || bytes.len() > LIMIT || bytes.contains(&0) { return Err(ConfigError::Trust); }
+            bytes
+        }
+    };
+    if let Some(value) = bearer {
+        let token = value.trim_end_matches('=');
+        if token.is_empty() || value.len() > 8192 || !token.bytes().all(|b| b.is_ascii_alphanumeric() ||
+            matches!(b, b'-' | b'.' | b'_' | b'~' | b'+' | b'/')) { return Err(ConfigError::Bearer); }
+    }
+    let tls = Tls { pem, bearer: bearer.unwrap_or("").to_string(), content_type };
+    let inner = http::resilient(origin, tls, options).map_err(ConfigError::Policy)?;
+    if unsafe { dtf_http_init() } != 1 { return Err(ConfigError::Backend); }
+    Ok(Client { inner })
+}
+
+impl Client {
+    pub fn once(&mut self, method: Method, path: &str, body: &[u8], ct: &Cancellation)
+        -> Result<Response, http::Error<Error>>
+    {
+        if path.len() > 8192 { return Err(http::Error::InvalidPath); }
+        self.inner.once(method, path, body, ct)
+    }
+
+    /// Retry a transient connection failure, never an HTTP status or lost reply.
+    pub fn replayable(&mut self, method: Method, path: &str, body: &[u8], ct: &Cancellation)
+        -> Result<Response, http::Error<Error>>
+    {
+        if path.len() > 8192 { return Err(http::Error::InvalidPath); }
+        self.inner.replayable(method, path, body, ct)
+    }
+}
+
+fn budget(attempt: &Attempt) -> i32 {
+    match attempt.remaining() {
+        None => 0,
+        Some(remaining) if remaining.is_zero() => 0,
+        Some(remaining) => remaining.as_millis().max(1).min(i32::MAX as u128) as i32,
+    }
+}
+
+impl Transport for Tls {
+    type Error = Error;
+
+    fn send(&mut self, request: &Request, attempt: &Attempt) -> Result<Response, Fault<Error>> {
+        let method = match request.method {
+            Method::Get => 0, Method::Head => 1, Method::Post => 2,
+            Method::Put => 3, Method::Patch => 4, Method::Delete => 5,
+        };
+        if request.uri.len() > 8192 || request.body.len() > LIMIT || (method < 2 && !request.body.is_empty()) {
+            return Err(Fault::Permanent(Error::Request));
+        }
+        let ms = budget(attempt);
+        if ms == 0 || attempt.is_cancelled() { return Err(Fault::Transient(Error::Deadline)); }
+        let json = if self.content_type == ContentType::Json { 1 } else { 0 };
+        // The adapter copies all borrowed data before returning. No I/O until step().
+        let raw = unsafe { dtf_http_start(method, json, ms, request.uri.as_bytes(), request.body,
+            self.pem.as_slice(), self.bearer.as_bytes()) };
+        if raw.is_null() { return Err(Fault::Permanent(Error::Setup)); }
+        let transfer = Transfer(raw);
+        loop {
+            // Once transfer processing starts, stopping locally cannot undo remote effects.
+            let stopped = attempt.is_cancelled();
+            let left = budget(attempt);
+            if left == 0 { return Err(Fault::Indeterminate(Error::Deadline)); }
+            if stopped { return Err(Fault::Indeterminate(Error::Cancelled)); }
+            let status = unsafe { dtf_http_step(transfer.0, left.min(10)) };
+            match status {
+                0 => continue,
+                -1 => return Err(Fault::Permanent(Error::Certificate)),
+                -2 => return Err(Fault::Transient(Error::Connect)),
+                -4 => return Err(Fault::Indeterminate(Error::ResponseLimit)),
+                -5 => return Err(Fault::Indeterminate(Error::Deadline)),
+                200..=599 => {
+                    let size = unsafe { dtf_http_size(transfer.0) };
+                    if size < 0 || size as usize > LIMIT { return Err(Fault::Indeterminate(Error::Incomplete)); }
+                    let mut body = vec![0u8; size as usize];
+                    if unsafe { dtf_http_copy(transfer.0, body.as_mut_slice()) } != 1 {
+                        return Err(Fault::Indeterminate(Error::Incomplete));
+                    }
+                    return Ok(Response { status: status as u16, body });
+                }
+                _ => return Err(Fault::Indeterminate(Error::Incomplete)),
+            }
+        }
+    }
+}

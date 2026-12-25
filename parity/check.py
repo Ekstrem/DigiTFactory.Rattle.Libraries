@@ -269,6 +269,43 @@ def report(cases, gates, diagnostics):
                 '-m analyzers.bearer bearer/src/livehost.rt --issuer https://issuer.example --audience records '
                 '--path /records --post records.write --get records.read --deny-warnings')),
             'Missing JWT host, authorization or readiness evidence')
+    import https_peer
+    https_src = (ROOT / 'http/src/live.rt').read_text(encoding='utf-8')
+    http_targets = {'609': ('configuration', 'typed_exchange', 'methods_and_limits'),
+                    '611': ('certificate_and_breaker', 'typed_exchange', 'retry_before_request',
+                            'incomplete_and_timeout', 'cancel_after_submission')}
+    http_controls = {}
+    for gate, entries in http_targets.items():
+        require(Counter(k for k in partial[gate][1:] if k.startswith('http::')) ==
+                Counter('http::' + key for key in entries), 'Incomplete HTTPS evidence for ' + gate)
+        for key in entries:
+            sites = list(re.finditer(rf'^fn {key}\(', https_src, re.M))
+            require(len(sites) == 1, 'Missing or duplicate HTTPS test: ' + key)
+            line = https_src.count('\n', 0, sites[0].start()) + 1
+            http_controls['http::' + key] = f'../http/src/live.rt#L{line}'
+    wired_https = re.findall(r'^    (\w+)\(&\w+, &ca(?:, (?:signal|&origin))?\);\n    println!\("ok http::\1"\);$', https_src, re.M)
+    require(len(http_controls) == len(https_peer.CASES) == len(set(wired_https)) == 7
+            and tuple(wired_https) == https_peer.CASES and {'http::' + k for k in wired_https} == http_controls.keys()
+            and len(https_peer.REQUESTS) == 14 and len(https_peer.RECOVERED) == 1
+            and all(cmd in workflow for cmd in ('libcurl4-openssl-dev', 'python3 parity/test_https_peer.py -v',
+                '../bazel build //http:live', '../bazel --batch build //http:live',
+                '-m analyzers --suite resilience --json http/src/live.rt', 'python3 parity/https_peer.py bazel-bin/http/live',
+                'python3 compat/crosscutting/verify.py ../source-dotnet', 'python3 compat/crosscutting/test_verify.py -v')),
+            'Missing or reordered HTTPS scenarios or CI controls')
+    net_http = 'CrossCutting HTTP OK: typed DI; loopback GET 503 once; POST 201; exact headers and bodies'
+    for path, http_checks in [
+            ('compat/crosscutting/Program.cs', ['if (args is ["--http"])', 'await HttpControls.Run();']),
+            ('compat/crosscutting/HttpControls.cs', [net_http, 'services.AddResilientHttpClient<IProbe, Probe>(',
+                'retryCount: 1', 'new TcpListener(IPAddress.Loopback, 0)', 'provider.GetRequiredService<IProbe>()',
+                '"GET /health HTTP/1.1"', '"POST /echo?case=2 HTTP/1.1"', 'body.SequenceEqual(Payload)']),
+            ('compat/crosscutting/verify.py', [net_http, "subprocess.run(['dotnet', binary, '--http']",
+                'if result.stdout.splitlines() != [HTTP_MARKER]:', '\n    http(binary)\n']),
+            ('http/curl.c', ['SET(CURLOPT_SSL_VERIFYPEER, 1L)', 'SET(CURLOPT_SSL_VERIFYHOST, 2L)',
+                'SET(CURLOPT_FOLLOWLOCATION, 0L)', 'SET(CURLOPT_PROTOCOLS_STR, "https")', 'curl_multi_poll(']),
+            ('parity/https_peer.py', ['verify(result.stdout, main, flaky)', 'peer.requests != expected',
+                'peer.connections != len(expected) + rejected', 'main.before_retry != [1]', 'result.check_returncode()'])]:
+        source_text = (ROOT / path).read_text(encoding='utf-8')
+        require(all(fragment in source_text for fragment in http_checks), 'Missing HTTPS control in ' + path)
     for gate, rejected in [('303', 2), ('304', 3)]:
         compiled = {k: outcome for k, (numbers, outcome, _) in probes.items() if gate in numbers}
         require(Counter(compiled.values()) == {'допуск': 1, 'отказ': rejected}
@@ -334,6 +371,12 @@ def report(cases, gates, diagnostics):
             '--contract "$service/trace.json" --log "$RUNNER_TEMP/native.log"' in workflow,
             'Missing Journal trace contract, analyzer or native results')
     for analyzer, controls in [('trace', ['journal_links', 'routes_and_responses', 'delta_and_view', 'native_evidence']),
+                               ('resilience', ['adapter_surface_and_shared_policy_wiring',
+                                               'live_client_and_in_memory_mutations',
+                                               'all_native_entry_points_in_application_code_are_errors',
+                                               'ffi_imports_link_names_and_short_function_pointers',
+                                               'only_concrete_blocking_http_in_async',
+                                               'function_aliases_do_not_hide_raw_send_or_an_empty_pipeline']),
                                ('stores', ['compiled_clients', 'live_program', 'cli', 'custom_reader_needs_platform_factory_and_actual_writer',
                                            'queryable_operations_require_the_opened_store_and_extended_port',
                                            'column_operations_use_one_library_store', 'column_factories_reject_substitutions',
@@ -654,6 +697,9 @@ def report(cases, gates, diagnostics):
         if name.startswith('bearer::'):
             require(gate == '408' and name in auth, f'Missing JWT HTTP scenario: {name}')
             return f'[`{name}`]({auth[name]})'
+        if name.startswith('http::'):
+            require(name.removeprefix('http::') in http_targets.get(gate, ()), f'Missing HTTPS scenario: {name}')
+            return f'[`{name}`]({http_controls[name]})'
         if name.startswith('postgres::'):
             require(name in postgres, f'Missing PostgreSQL scenario: {name}')
             return f'[`{name}`]({postgres[name]})'
@@ -755,6 +801,11 @@ def report(cases, gates, diagnostics):
         'В CI [шесть исходных Fact вызываются напрямую](../compat/crosscutting/verify.py), не через VSTest. '
         '[VSTest: 5/6](https://github.com/Ekstrem/DigiTFactory.Rattle.Libraries/actions/runs/51669493082), '
         'таймаут при ожидании уведомления об отмене на строке 53. Повторить с `--vstest`.', '',
+        f'QG-609/611: {len(http_controls)} сценариев [HTTPS](../http/src/live.rt) через [libcurl](../http/curl.c). '
+        f'[Сервер](https_peer.py) сверяет {len(https_peer.REQUESTS) + len(https_peer.RECOVERED)} запросов, '
+        'отказы сертификата, повторы до запроса и отсутствие повтора после неполного ответа, таймаута и отмены. '
+        'С [исходной .NET-фабрикой](../compat/crosscutting/HttpControls.cs) сопоставляются GET 503 без повтора '
+        'и POST 201 с бинарным телом. У .NET здесь loopback HTTP без TLS, не проверка равенства всех обработчиков.', '',
         '[Устойчивость](resilience/__init__.py): 22 компилируемых клиента QG-609–614. '
         '[20 контрольных компиляций Roslyn](../compat/analyzers/ResilienceControls.cs) проверяют исходные шесть анализаторов '
         'на BCL и синтаксических примерах EF, DI и регистрации health checks. Это не дополнительные xUnit. '
@@ -946,7 +997,7 @@ def report(cases, gates, diagnostics):
                     (HERE / 'test_package.py').read_text(encoding='utf-8') and all(cmd in workflow for cmd in
                     ('parity/test_package.py', 'parity/runtime.py', '-m analyzers.package ', 'check_library_package.py',
                      'working-directory: packaged')), 'Missing QG-617 controls')
-            status = ('Частично: [ZIP восьми библиотек](runtime.py), [контроль путей](../analyzers/package.py), '
+            status = ('Частично: [ZIP девяти библиотек](runtime.py), [контроль путей](../analyzers/package.py), '
                       '[вставка анализатора](test_package.py) и сборка распакованного модуля в CI. Не публикация и не независимый релиз инструментов')
         elif number == '618':
             checks = (ROOT / 'analyzers/test_structure.py').read_text(encoding='utf-8')
@@ -960,8 +1011,8 @@ def report(cases, gates, diagnostics):
                     'set -euo pipefail', 'python3 parity/native.py "$RUNNER_TEMP/native.log"', 'bash postgres/live.sh',
                     'parity/test_native.py', 'parity/test_live.py')) and 'exact=True' in
                     (HERE / 'native.py').read_text(encoding='utf-8'), 'Missing QG-604 controls')
-            status = ('Проверяется в Rattle: [сборка и тесты](../.github/workflows/rattle.yml) восьми библиотек, Journal и Ledger. '
-                      'Ровно по одному успешному результату на [штатный тест](native.py), [сценарий PostgreSQL](live.py) и [случай JWT](bearer.py). '
+            status = ('Проверяется в Rattle: [сборка и тесты](../.github/workflows/rattle.yml) девяти библиотек, Journal и Ledger. '
+                      'Ровно по одному успешному результату на [штатный тест](native.py), [сценарий PostgreSQL](live.py), [сценарий HTTPS](https_peer.py) и [случай JWT](bearer.py). '
                       '[Подмены](test_native.py), [проверки live](test_live.py). Не зачёт VSTest .NET или внешних сервисов')
         elif number == '701':
             require((ROOT / 'analyzers/naming.py').is_file() and (HERE / 'naming/verify.py').is_file()

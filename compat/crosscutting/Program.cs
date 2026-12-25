@@ -29,6 +29,11 @@ if (args is ["--facts"])
     }
     return;
 }
+if (args is ["--http"])
+{
+    await HttpControls.Run();
+    return;
+}
 if (args.Length != 0) throw new ArgumentException("Unexpected mode");
 
 // Additional concurrent check, not a substitute for any of the six unmodified xUnit tests.

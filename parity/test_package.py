@@ -63,7 +63,7 @@ class PackageTests(unittest.TestCase):
         data, _ = runtime.build()
         with ZipFile(io.BytesIO(data)) as archive:
             names = {f.filename for f in archive.infolist() if not f.is_dir()}
-        for name in ('MODULE.bazel', 'postgres/pq.c', 'bearer/verify.c', *(f'{lib}/src/lib.rt' for lib in runtime.LIBRARIES)):
+        for name in ('MODULE.bazel', 'postgres/pq.c', 'bearer/verify.c', 'http/curl.c', *(f'{lib}/src/lib.rt' for lib in runtime.LIBRARIES)):
             with self.assertRaises(ValueError):
                 runtime.manifest(names - {name})
         for name in ('seedworks/src/tool.py', 'other/src/lib.rt', 'compat/analyzers/Program.cs'):

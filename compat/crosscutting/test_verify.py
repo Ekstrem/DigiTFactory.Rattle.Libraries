@@ -66,12 +66,50 @@ class CrossCuttingControls(unittest.TestCase):
                 verify.main(Path('source-dotnet'))
             run.assert_not_called()
 
+    def test_http_is_separate_from_deadline_and_both_fact_passes(self):
+        facts = Mock(stdout='\n'.join('ok fact ' + t for t in verify.TESTS))
+        outputs = [None, None, Mock(stdout=verify.HTTP_MARKER + '\n'), facts, facts]
+        with patch.object(verify.subprocess, 'check_output', return_value=verify.REVISION), \
+                patch.object(verify.subprocess, 'run', side_effect=outputs) as run, patch('builtins.print') as log:
+            verify.main(Path('source-dotnet'))
+        build, deadline, http, first, second = run.call_args_list
+        binary = Path(verify.__file__).resolve().parent / 'bin/Release/net10.0/Reference.dll'
+        self.assertIn('-p:WarningsAsErrors=NU1603', build.args[0])
+        self.assertEqual(deadline.args[0], ['dotnet', binary])
+        self.assertEqual(http.args[0], ['dotnet', binary, '--http'])
+        for call in first, second:
+            self.assertEqual(call.args[0], ['dotnet', binary, '--facts'])
+            self.assertEqual(call.kwargs['env']['DOTNET_ThreadPool_ForceMaxWorkerThreads'], '1')
+        log.assert_any_call(verify.HTTP_MARKER)
+
+    def test_http_marker_is_mandatory_in_default_run(self):
+        marker = verify.HTTP_MARKER
+        for bad in ['', marker + '\n' + marker, marker + ' ', marker.replace('503', '200'),
+                    'ok fact ' + verify.TESTS[0], marker + '\nunexpected']:
+            with self.subTest(output=bad), \
+                    patch.object(verify.subprocess, 'check_output', return_value=verify.REVISION), \
+                    patch.object(verify.subprocess, 'run', return_value=Mock(stdout=bad)) as run, \
+                    self.assertRaisesRegex(ValueError, 'HTTP control marker'):
+                verify.main(Path('source-dotnet'))
+            self.assertEqual([call.args[0][-1] for call in run.call_args_list].count('--http'), 1)
+
+    def test_http_failure_or_timeout_is_not_retried(self):
+        for error in [verify.subprocess.CalledProcessError(1, 'dotnet', output=verify.HTTP_MARKER),
+                      verify.subprocess.TimeoutExpired('dotnet', 30)]:
+            with self.subTest(error=error), patch.object(verify.subprocess, 'run', side_effect=error) as run, \
+                    self.assertRaises(type(error)):
+                verify.http('reference')
+            run.assert_called_once_with(['dotnet', 'reference', '--http'], check=True, text=True,
+                                        stdout=verify.subprocess.PIPE, timeout=30)
+
     def test_bad_first_or_second_run_is_never_retried_or_ignored(self):
         for fail_at in (1, 2):
             calls = []
 
             def execute(args, check, timeout, **kwargs):
                 self.assertTrue(check)
+                if args[-1] == '--http':
+                    return Mock(stdout=verify.HTTP_MARKER + '\n')
                 if args[-1] == '--facts':
                     self.assertEqual(kwargs['env']['DOTNET_ThreadPool_ForceMaxWorkerThreads'], '1')
                     calls.append(args)

@@ -10,8 +10,8 @@ from native import ROOT
 from analyzers.package import analyze
 
 
-LIBRARIES = ('seedworks', 'eventbus', 'serialization', 'transport', 'testing', 'crosscutting', 'postgres', 'bearer')
-ADAPTERS = {'postgres/pq.c', 'bearer/verify.c'}
+LIBRARIES = ('seedworks', 'eventbus', 'serialization', 'transport', 'testing', 'crosscutting', 'postgres', 'bearer', 'http')
+ADAPTERS = {'postgres/pq.c', 'bearer/verify.c', 'http/curl.c'}
 MODULE = {'MODULE.bazel', '.bazelrc', '.bazelversion', 'LICENSE'}
 
 

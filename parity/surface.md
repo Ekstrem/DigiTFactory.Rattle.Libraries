@@ -161,7 +161,7 @@
 |---|---|---|---|
 | [`Health.HealthCheckExtensions`](https://github.com/Ekstrem/DigiTFactory.Libraries/blob/86813b39ba50c00189b926cfbf6f0d57c764bc05/CrossCutting/Health/HealthCheckExtensions.cs#L10) | Профиль | [`HealthChecks`](../crosscutting/src/health.rt#L30) | Синхронные пробы, теги и причина; не ASP.NET middleware. |
 | [`Resilience.ResiliencePolicies`](https://github.com/Ekstrem/DigiTFactory.Libraries/blob/86813b39ba50c00189b926cfbf6f0d57c764bc05/CrossCutting/Resilience/ResiliencePolicies.cs#L13) | Профиль | [`Pipeline`](../crosscutting/src/resilience.rt#L127) | Кооперативная отмена и повторы только для воспроизводимых операций. |
-| [`Resilience.ResilientHttpClientExtensions`](https://github.com/Ekstrem/DigiTFactory.Libraries/blob/86813b39ba50c00189b926cfbf6f0d57c764bc05/CrossCutting/Resilience/ResilientHttpClientExtensions.cs#L13) | Профиль | [`Transport`](../crosscutting/src/http.rt#L18), [`Client`](../crosscutting/src/http.rt#L39) | Порт и политики, нет штатного HTTP/TLS-адаптера и произвольных заголовков. |
+| [`Resilience.ResilientHttpClientExtensions`](https://github.com/Ekstrem/DigiTFactory.Libraries/blob/86813b39ba50c00189b926cfbf6f0d57c764bc05/CrossCutting/Resilience/ResilientHttpClientExtensions.cs#L13) | Профиль | [`Transport`](../crosscutting/src/http.rt#L18), [`Client`](../crosscutting/src/http.rt#L39), [`resilient`](../http/src/lib.rt#L43), [`configured`](../http/src/lib.rt#L49) | Синхронный HTTPS через libcurl, политики, фиксированный origin, Bearer и тип тела. Нет общего набора заголовков, пула DI и асинхронного HttpClient. |
 
 ## Testing (2)
 
