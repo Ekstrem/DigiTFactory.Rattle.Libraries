@@ -189,6 +189,11 @@ def local(node):
 
 def pattern_binding(node, stop=None):
     """Does a pattern before `stop` hide this name? A match guard is not a pattern."""
+    return pattern_declaration(node, stop) is not None
+
+
+def pattern_declaration(node, stop=None):
+    """Return the nearest masking declaration, not just a pattern with a matching spelling."""
     name = path(node)
 
     def masks(pattern):
@@ -203,30 +208,33 @@ def pattern_binding(node, stop=None):
                 if item.type != 'let_declaration' or item.end_byte > node.start_byte:
                     continue
                 if item == stop:
-                    return False
+                    return None
                 if masks(field(item, 'pattern')):
-                    return True
+                    return item
         elif scope.type == 'for_expression' and node.start_byte >= field(scope, 'body').start_byte:
             if masks(field(scope, 'pattern')):
-                return True
+                return scope
         elif scope.type == 'match_arm' and masks(field(scope, 'pattern')):
-            return True
+            return scope
         elif scope.type in ('if_expression', 'while_expression'):
             body = field(scope, 'consequence') or field(scope, 'body')
             condition = field(scope, 'condition')
             clauses = children(condition) if condition.type == 'let_chain' else [condition]
             if node.start_byte < body.end_byte:
-                if any(c.type == 'let_condition' and c.end_byte <= node.start_byte and masks(field(c, 'pattern'))
-                       for c in clauses):
-                    return True
+                for clause in reversed(clauses):
+                    if (clause.type == 'let_condition' and clause.end_byte <= node.start_byte
+                            and masks(field(clause, 'pattern'))):
+                        return clause
         elif scope.type == 'closure_expression':
             if stop and stop.parent == field(scope, 'parameters'):
-                return False
-            if any(masks(field(p, 'pattern') or p) for p in children(field(scope, 'parameters'))):
-                return True
+                return None
+            for param in children(field(scope, 'parameters')):
+                if masks(field(param, 'pattern') or param):
+                    return param
         elif scope.type == 'function_item':
-            return any(p != stop and masks(field(p, 'pattern')) for p in children(field(scope, 'parameters')))
-    return False
+            return next((p for p in children(field(scope, 'parameters'))
+                         if p != stop and masks(field(p, 'pattern'))), None)
+    return None
 
 
 def module(node):

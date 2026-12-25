@@ -34,7 +34,7 @@ class PublicTypes(unittest.TestCase):
 
     def test_nonexistent_target_or_mislabeled_gap_fails(self):
         for src, dst in (('seedworks/model:Model', 'seedworks/model:Missing'),
-                         ('|Профиль|seedworks/crud:SingleReadMode|', '|Профиль|-|'), ('|Стенд|', '|Пройдено|'),
+                         ('|Профиль|seedworks/crud:SingleReadMode|', '|Профиль|-|'), ('|Замена|', '|Пройдено|'),
                          ('|Профиль|seedworks/crud:SingleReadMode|', '|Пробел|seedworks/crud:SingleReadMode|')):
             with self.subTest(dst=dst), self.assertRaises(ValueError):
                 surface.report(self.sources, self.reviews.replace(src, dst))
@@ -54,6 +54,19 @@ class PublicTypes(unittest.TestCase):
             prefix = f'SeedWorks.TacticalPatterns.Repository|{name}|{category}|seedworks/crud:{target}'
             row, = [line for line in self.reviews.splitlines() if line.startswith(prefix)]
             self.assertEqual('postgres/crud:Crud' in row.split('|')[3].split(), name != 'SingleReadMode')
+
+    def test_legacy_api_must_not_point_to_test_standins_or_modern_factories(self):
+        for name, category, target in [('Extension', 'Замена', 'validate_command'),
+                                       ('Aggregate`1', 'Профиль', 'NamedAggregate'),
+                                       ('AggregateBusinessOperation`2', 'Замена', 'ModelOperation'),
+                                       ('IAggregateBusinessOperation`1', 'Профиль', 'NamedOperation'),
+                                       ('IBoundedContextScope`1', 'Профиль', 'BoundedContextScope')]:
+            namespace = 'Result' if name == 'Extension' else 'TacticalPatterns'
+            row, = [line.split('|') for line in self.reviews.splitlines()
+                    if line.startswith(f'SeedWorks.{namespace}|{name}|')]
+            self.assertEqual(row[2], category)
+            self.assertEqual(row[3].split()[0], 'seedworks/legacy:' + target)
+            self.assertTrue(all(x.startswith('seedworks/') for x in row[3].split()))
 
     def test_metadata_rejects_repeated_missing_and_foreign_declarations(self):
         self.assertEqual(surface.compare(self.sources, '\n'.join(reversed(self.rows))), (3 * len(self.rows), 0))

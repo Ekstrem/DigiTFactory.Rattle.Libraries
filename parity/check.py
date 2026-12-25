@@ -252,6 +252,55 @@ def validation_controls(partial, probes, rules):
         require(all(fragment in text for fragment in required), f'Missing SeedWorks validation witness: {path}')
 
 
+def legacy_controls(partial, probes, mapped):
+    for gate, positive, negative in [('010', 'legacy_context', ['legacy_foreign_scope']),
+                                     ('016', 'legacy_roles', ['legacy_no_role', 'legacy_wrong_role'])]:
+        for key in [positive, *negative]:
+            kind = 'допуск' if key == positive else 'отказ'
+            require(key in probes and probes[key][:2] == ((gate,), kind)
+                    and partial.get(gate, [])[1:].count('compile::' + key) == 1, 'Missing legacy control: ' + key)
+    for case, witness in {
+        'LegacyValidateCommand_WhenValidatorDeclaresException_ShouldReturnExceptionWithReason':
+            'legacy_validate_command_keeps_reason_and_skips_assertions_on_block',
+        'LegacyResultConstruction_WhenSpecificationsAreEmpty_ShouldThrow':
+            'legacy_empty_specifications_reject_all_three_construction_paths',
+        'AggregateBusinessOperation_WhenModelValidationFails_ShouldReturnExceptionWithReason':
+            'legacy_failed_model_validation_preserves_validator_name_and_unchanged_model',
+        'Test1': 'employee_scope_resolves_create_and_change_second_name',
+    }.items():
+        require(mapped.get(case) == 'testing::' + witness, 'Wrong legacy runtime witness: ' + case)
+    for path, required in {
+        'seedworks/src/lib.rt': ['pub mod legacy;'],
+        'testing/src/tests.rt': ['let runtime = legacy::validate_command(', 'Err(legacy::EmptySpecifications)',
+            'let runtime = legacy::ModelOperation::new(', 'legacy::NamedAggregate::create_instance(&original, &registry)',
+            'same_decision(&scope.handle(name, model).unwrap(), &runtime)'],
+        'compat/results/dotnet/Program.cs': ['if (args is ["--legacy"])', 'Legacy.Print(Old, Next);'],
+        'compat/results/dotnet/Legacy.cs': ['data.ValidateCommand(rules)', 'data.ValidateCommand(a, null!)',
+            'data.ValidateCommand((Spec[])null!)', 'data.ValidateCommand(a, neither)', 'data.ValidateCommand(dual)',
+            'data.ValidateCommand(dual, neither)', 'trace.Calls == "zz"', 'Probe("repeat", c, a, a, c)',
+            'Aggregate<ResultContext>.CreateInstance(old, scope)', 'ReferenceEquals(aggregate.Operations, operations)',
+            'AggregateBusinessOperation<ValidatedOperation, ResultContext>', 'IAggregateBusinessOperation<ResultContext>',
+            'var changed = aggregate.Operations["custom"].Handle(old, command, other);', 'DotNetOnly(data, trace);'],
+        'compat/results/src/main.rt': ['if mode == "--legacy"', 'legacy::print_legacy();'],
+        'compat/results/src/legacy.rt': ['validate_command(old, next, specs)', 'run("repeat", &[State(&c), Command(&a),',
+            'NamedAggregate::create_instance(old, &scope)', 'std::ptr::eq(aggregate.operations(), scope.operations())',
+            'op.handle(model, &unrelated, &other)', 'aggregate.get("custom").unwrap().handle(old, next.command(), &other)'],
+        'compat/results/verify.py': ["verify_legacy(label, subprocess.check_output([*command, '--legacy']",
+            'zip_longest(rows, LEGACY_ROWS)', 'SeedWorks legacy OK: .NET and Rattle; ValidateCommand roles, aggregate scope and operation dispatch'],
+        'compat/results/test_verify.py': ['def test_' + name + '(self):' for name in (
+            'every_legacy_field_and_row_is_required', 'legacy_roles_dispatch_delta_and_publication',
+            'main_requires_both_legacy_probes')],
+        'analyzers/test_construction.py': ['def test_legacy_is_not_a_terminal_or_a_specification_severity_error('],
+        'analyzers/test_coverage.py': ['def test_legacy_execution_cannot_hide_behind_a_green_operation_or_reexport('],
+        'analyzers/test_factories.py': ['def test_legacy_registry_factory_is_not_a_context_aggregate_factory('],
+        'analyzers/test_handler_logic.py': ['def test_legacy_execution_requires_the_actual_module_or_operation_port(',
+            'def test_compiled_legacy_probe_is_not_a_new_command_or_coverage_witness('],
+        'analyzers/test_invariants.py': ['def test_legacy_only_at_execution_sites_in_non_domain_product_code('],
+    }.items():
+        text = (ROOT / path).read_text(encoding='utf-8')
+        require(all(fragment in text for fragment in required), f'Missing legacy operation witness: {path}')
+
+
 def repository_controls(partial, probes, postgres, readers):
     for gate, positive, negative in [('010', 'crud_snapshots', 'foreign_crud_write'),
                                      ('204', 'view_count', 'crud_as_view'),
@@ -825,6 +874,7 @@ def report(cases, gates, diagnostics):
         require((ROOT / 'compat/results' / source).is_file(), f'Missing decision control: {source}')
     context_controls(workflow, partial, probes, types)
     validation_controls(partial, probes, rules)
+    legacy_controls(partial, probes, mapped)
     crud = repository_controls(partial, probes, postgres, readers)
     require({k: kind for k, (numbers, kind, _) in probes.items() if '018' in numbers} == {
         'typed_rules': 'допуск', 'warning_validator': 'допуск', 'success_for_rejection': 'отказ',
@@ -899,9 +949,20 @@ def report(cases, gates, diagnostics):
         '(../compat/original/verify.py). Сверяются полные имена с аргументами в представлении xUnit, уникальные исполнения '
         'и счётчики TRX. Ещё шесть CrossCutting вызываются напрямую дважды; это не 152 успешных результата VSTest. '
         '[Проверки подмен](../compat/original/test_verify.py) не заменяют запуск этих проектов.', '',
-        'Устаревшие сценарии Hive.Employee сопоставлены с [миграционным стендом](../testing/src/migration.rt), '
-        'не с публичными конструкторами результатов. Стенд запрещает подмену исхода и воспроизводит проверку '
-        'неизменённой модели. Test1 проверяет выбор операции по имени, а не сохранение сотрудника.', '',
+        '[Операции совместимости](../seedworks/src/legacy.rt): `--legacy`: 15 строк на реализацию. '
+        '[.NET](../compat/results/dotnet/Legacy.cs) и [Rattle](../compat/results/src/legacy.rt) сверяют порядок, '
+        'повторы, пустой список, выбор операции, проверку прежней модели и передачу команды пользовательской операции. '
+        'CLR может дважды учесть одну спецификацию и потерять другую без роли. В Rattle роль явная. '
+        'Новые команды не должны пользоваться этим API: [QG-023](../analyzers/test_construction.py), '
+        '[QG-203](../analyzers/test_handler_logic.py), [QG-607](../analyzers/test_invariants.py). ' +
+        ', '.join(link('seedworks::legacy_' + key) for key in (
+            'empty_list_is_not_a_rejection_or_an_implicit_skip', 'mixed_list_groups_roles_without_deduplicating_occurrences',
+            'blocked_command_runs_all_validators_but_no_assertions', 'state_errors_displace_command_warnings_in_input_order',
+            'named_aggregate_borrows_the_registry_not_the_factory_model', 'failure_reads_name_once_and_preserves_nonblank_whitespace',
+            'custom_operation_receives_the_callers_scope_and_command')), '',
+        'Четыре старых сценария Hive.Employee проверяют и [стенд](../testing/src/migration.rt), и API SeedWorks. '
+        'Стенд запрещает подмену исхода. Публичные конструкторы результатов не перенесены. '
+        'Test1 проверяет выбор операции по имени, а не сохранение сотрудника.', '',
         'В EventBus.Serialization сравнивается [формат сообщений](../transport/src/lib.rt), а не работа '
         'брокеров. [Межъязыковой тест](../compat/transport.py) использует исходные .NET-сериализаторы Kafka '
         'и Postgres. DTO шины не заменяет запись Event Store.', '',

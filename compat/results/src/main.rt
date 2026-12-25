@@ -2,6 +2,7 @@
 
 //! Differential SeedWorks probe. The counters belong only to this test client.
 mod keys;
+mod legacy;
 mod repository;
 mod validation;
 use std::cell::Cell;
@@ -71,11 +72,15 @@ fn code(outcome: Outcome) -> char {
 
 fn inspect(result: &AggregateResult<Number>) -> String {
     let (old, next) = models();
-    assert_eq!(result.before(), &old);
-    assert_eq!(result.candidate(), &next);
     let mut delta = Values::new();
     delta.insert("n".to_string(), Some(Number(23)));
-    assert_eq!(result.changes(), &delta);
+    inspect_pair(result, &old, &next, &delta)
+}
+
+fn inspect_pair(result: &AggregateResult<Number>, old: &Model<Number>, next: &Model<Number>, delta: &Values<Number>) -> String {
+    assert_eq!(result.before(), old);
+    assert_eq!(result.candidate(), next);
+    assert_eq!(result.changes(), delta);
     let mut reasons = String::new();
     for reason in result.reasons() { reasons.push_str(reason); }
     let payload = match result.decision() {
@@ -96,7 +101,7 @@ fn inspect(result: &AggregateResult<Number>) -> String {
             assert_eq!(event.id(), [1; 16]);
             assert_eq!(event.context(), Number::context());
             assert_eq!(event.command(), next.command());
-            assert_eq!(event.changes(), &delta);
+            assert_eq!(event.changes(), delta);
             assert_eq!(event.outcome(), result.outcome());
             format!("{}:{}:{}:{}", event.version(), event.command().version, code(event.outcome()), event.reason())
         }
@@ -150,6 +155,10 @@ fn main() {
     let mut args = std::env::args().skip(1);
     if let Some(mode) = args.next() {
         assert!(args.next().is_none());
+        if mode == "--legacy" {
+            legacy::print_legacy();
+            return;
+        }
         if mode == "--repository" {
             repository::print_repository();
             return;

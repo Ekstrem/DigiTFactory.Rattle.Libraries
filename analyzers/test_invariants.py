@@ -92,6 +92,22 @@ class Boundaries(unittest.TestCase):
         self.assertEqual(result['files'], ['lib.rt'])
         self.assertEqual(result['diagnostics'], [])
 
+    def test_legacy_only_at_execution_sites_in_non_domain_product_code(self):
+        body = '''use dtf_seedworks::legacy::{self as l, validate_command as check};
+            fn outside(o:&dyn l::NamedOperation<C,V>) {
+                let rules=[l::Specification::State(&rule)]; let run=check; run(a,b,&rules);
+                let op=l::ModelOperation::new(None); scope.register(name,&op); op.handle(m,c,s);
+                let route=l::NamedAggregate::create_instance(m,s); let item=route.get(name).unwrap();
+                item.handle(m,c,s); o.handle(m,c,s);
+            }
+            #[test] fn proof(){check(a,b,c);}'''
+        report = scan({'X.Domain/x.rt': body, 'X.DomainServices/x.rt': body, 'X.Domain.Tests/x.rt': body,
+                       'X.Api/x.rt': body.replace('dtf_seedworks', 'other')}, 'X')
+        self.assertEqual([(i['path'], i['id'], i['line'], i['detail']) for i in report['diagnostics']], [
+            ('X.DomainServices/x.rt', 'QG607', line, detail) for line, detail in
+            [(3, 'legacy::validate_command'), (4, 'ModelOperation::handle'),
+             (6, 'NamedOperation::handle'), (6, 'NamedOperation::handle')]])
+
     def test_scoped_marker_and_type_alias(self):
         body = '''use dtf_seedworks::CommandRequest as Write;
 struct Adjust { n: i32 } impl Write for Adjust {} type Input = Adjust;

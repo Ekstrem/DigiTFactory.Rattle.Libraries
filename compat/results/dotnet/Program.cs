@@ -96,7 +96,7 @@ static class Program
         throw new InvalidDataException($"{combination}: failed specification declared Success without throwing");
     }
 
-    static char Symbol(DomainOperationResultEnum outcome) => outcome switch
+    internal static char Symbol(DomainOperationResultEnum outcome) => outcome switch
     {
         DomainOperationResultEnum.Success => 'S',
         DomainOperationResultEnum.WithWarnings => 'W',
@@ -104,12 +104,13 @@ static class Program
         _ => throw new InvalidDataException(code)
     };
 
-    static string EventSummary(AggregateResult<ResultContext, Model> result, string[] reasons)
+    internal static string EventSummary<T>(AggregateResult<ResultContext, T> result, string[] reasons)
+        where T : IAnemicModel<ResultContext>
     {
         if (result.Result == DomainOperationResultEnum.Exception)
         {
-            Check(result is AggregateResultException<ResultContext, Model> &&
-                  result is not IPublishableAggregateResult<ResultContext, Model>, "publishable failure");
+            Check(result is AggregateResultException<ResultContext, T> &&
+                  result is not IPublishableAggregateResult<ResultContext, T>, "publishable failure");
             try { _ = result.Event; }
             catch (InvalidOperationException ex) when (ex.Message.Contains("QG-021", StringComparison.Ordinal))
             {
@@ -118,16 +119,19 @@ static class Program
             throw new InvalidDataException($"{code}: Exception exposed an event");
         }
 
-        if (result is not IPublishableAggregateResult<ResultContext, Model> publishable)
+        if (result is not IPublishableAggregateResult<ResultContext, T> publishable)
             throw new InvalidDataException($"{code}: missing publishable result");
         var ev = publishable.Event;
+        var before = result.BusinessOperationData.Aggregate;
+        var candidate = result.BusinessOperationData.Model;
         Check(ev is DomainEvent<ResultContext> { BoundedContext: "ResultContext" } &&
               ev.ContextName == "ResultContext" && ev.MicroserviceVersion == 1, "event context");
-        Check(ev.Id == Key(1) && ev.Version == 42 && ev.CorrelationToken == Key(2), "event key");
-        Check(ev.Command.CorrelationToken == Key(2) && ev.Command.CommandName == "Set" &&
-              ev.Command.SubjectName == "actor" && ev.Command.Version == 93, "event command");
+        Check(ev.Id == before.Id && ev.Version == before.Version && ev.CorrelationToken == candidate.CorrelationToken, "event key");
+        Check(ev.Command.CorrelationToken == candidate.CorrelationToken && ev.Command.CommandName == candidate.CommandName &&
+              ev.Command.SubjectName == candidate.SubjectName && ev.Command.Version == candidate.Version, "event command");
         Check(ev.Result == result.Result && ev.Reason == (reasons.FirstOrDefault() ?? ""), "event outcome");
-        Check(ev.ChangedValueObjects.Count == 1 && ev.ChangedValueObjects["n"] is Number(23), "event delta");
+        Check(ReferenceEquals(before, candidate) ? ev.ChangedValueObjects.Count == 0 :
+            ev.ChangedValueObjects.Count == 1 && ev.ChangedValueObjects["n"] is Number(23), "event delta");
         return $"{ev.Version}:{ev.Command.Version}:{Symbol(ev.Result)}:{ev.Reason}";
     }
 
@@ -162,6 +166,11 @@ static class Program
         if (args is ["--repository"])
         {
             Repository.Print();
+            return;
+        }
+        if (args is ["--legacy"])
+        {
+            Legacy.Print(Old, Next);
             return;
         }
         if (args.Length != 0)

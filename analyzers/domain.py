@@ -2,7 +2,7 @@
 
 from functools import cache
 
-from . import catalog, construction, domain_types
+from . import catalog, construction, domain_types, handler_logic
 from .infrastructure import PORTS, SEED_PORTS
 from .syntax import (Source, bare, binding, children, field, follow, mutable, parents,
                      path, position, qualified, text, walk)
@@ -146,7 +146,8 @@ def inspect_source(source, domain_project=False, types=None, notice=None):
 
     operations, gaps, hidden = [], [], set()
     types = types or domain_types.single(source)
-    diagnostics = list(construction.diagnostics(source, domain_project, hidden, types, notice))
+    legacy = dict(handler_logic.legacy_decisions(source, types)) if domain_project else {}
+    diagnostics = list(construction.diagnostics(source, domain_project, hidden, types, notice, legacy))
     diagnostics.extend(types.diagnostics)
     for spec in types.declared:
         reasons = set(spec.issues)
@@ -159,7 +160,7 @@ def inspect_source(source, domain_project=False, types=None, notice=None):
     purity = {}
     for call in source.calls:
         kind = construction.root_kind(source, call, types)
-        if not kind:
+        if not kind and call not in legacy:
             continue
         owner = next((p for p in parents(call) if p.type == 'function_item'), None)
         operation = qualified(owner) if owner is not None else '<module>'
@@ -168,6 +169,8 @@ def inspect_source(source, domain_project=False, types=None, notice=None):
             checked.add(owner)
             diagnostics.append(diagnostic('007', field(owner, 'name'), operation, 'AggregateResult', 'result',
                                           f'{operation} must return {construction.RESULT}'))
+        if call in legacy:
+            continue  # Compatibility decisions are never stages or coverage evidence.
         args = arguments(call)
         row = {**position(call), 'operation': operation, 'skipped': []}
         typed = set()

@@ -31,6 +31,9 @@ def missing_trait(client, trait):
 
 
 REJECT = {
+    'legacy_foreign_scope': ('010', missing_trait('Foreign', 'BoundedContextScope<Counts, Total>')),
+    'legacy_no_role': ('016', missing_trait('Neither', 'BusinessOperationValidator<Scalar>')),
+    'legacy_wrong_role': ('016', missing_trait('CommandOnly', 'BusinessOperationAssertion<Scalar>')),
     'foreign_crud_write': ('010', missing_trait('Writer', 'CommandRepository<Counts, Total, Model<Total>, i32>')),
     'crud_as_view': ('204', missing_trait('Lookup', 'ReadRepository<i32, i32>')),
     'crud_query_as_writer': ('212', missing_trait('Lookup', 'CommandRepository<Counts, Total, Model<Total>, i32>')),
@@ -90,6 +93,7 @@ REJECT = {
     'replace_aggregate_id': ('705', r"^`&mut KeyedEvent<(?:'_?, )?Counts, u32, Total>` has no visible field `aggregate_id`$"),
 }
 ACCEPT = {
+    'legacy_context': ('010',), 'legacy_roles': ('016',),
     'crud_snapshots': ('010',), 'view_count': ('204',), 'staged_insert': ('212',),
     'typed_model': ('010',), 'typed_root': ('013',),
     'keyed_result': ('112', '705'), 'stream_revision': ('705',),

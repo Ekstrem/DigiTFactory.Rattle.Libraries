@@ -60,7 +60,7 @@ impl<'a, V> Rule<'a, V> {
     }
 }
 
-/// Register pure predicates; only the staged builder can add typed rules.
+/// Register pure predicates. Only the staged builder and the legacy list adapter add typed rules.
 pub struct Rules<'a, V> {
     checks: Vec<Rule<'a, V>>,
 }

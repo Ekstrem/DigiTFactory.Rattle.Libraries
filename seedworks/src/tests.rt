@@ -1193,3 +1193,132 @@ fn crud_isolation_rejects_unsupported_transaction_levels() {
         assert_eq!(Isolation::from_code(code), None);
     }
 }
+
+use crate::legacy::{BoundedContextScope, DuplicateOperation, EmptySpecifications, ModelOperation,
+    NamedAggregate, NamedOperation, Scope, Specification, validate_command};
+
+#[test]
+fn legacy_empty_list_is_not_a_rejection_or_an_implicit_skip() {
+    let (old, next) = pair();
+    assert!(matches!(validate_command(&old, &next, &[]), Err(EmptySpecifications)));
+    assert_eq!(crate::AggregateOperation::commit(&old, &next).without_validation().outcome(), Outcome::Success);
+}
+
+#[test]
+fn legacy_mixed_list_groups_roles_without_deduplicating_occurrences() {
+    let (old, next) = pair();
+    let log = Cell::new(0);
+    let first = Probe { log: &log, index: 1, expected: Outcome::WithWarnings };
+    let second = Probe { log: &log, index: 2, expected: Outcome::Success };
+    let specs = [Specification::State(&second), Specification::Command(&first),
+        Specification::State(&first), Specification::Command(&first)];
+    let result = validate_command(&old, &next, &specs).unwrap();
+    assert_eq!(log.get(), 1919219);
+    assert_eq!(result.reasons(), &["1".to_string(), "1".to_string(), "1".to_string()]);
+    assert_eq!(result.event().unwrap().reason(), "1");
+    assert_eq!(result.event().unwrap().changes(), next.values());
+}
+
+#[test]
+fn legacy_blocked_command_runs_all_validators_but_no_assertions() {
+    let (old, next) = pair();
+    let log = Cell::new(0);
+    let block = Probe { log: &log, index: 1, expected: Outcome::Exception };
+    let warn = Probe { log: &log, index: 2, expected: Outcome::WithWarnings };
+    let result = validate_command(&old, &next, &[Specification::State(&warn),
+        Specification::Command(&block), Specification::Command(&warn)]).unwrap();
+    assert_eq!(log.get(), 1929);
+    assert_eq!(result.outcome(), Outcome::Exception);
+    assert_eq!(result.reasons(), &["1".to_string()]);
+    assert_eq!(result.changes(), next.values());
+    assert!(result.event().is_none());
+}
+
+#[test]
+fn legacy_state_errors_displace_command_warnings_in_input_order() {
+    let (old, next) = pair();
+    let log = Cell::new(0);
+    let a = Probe { log: &log, index: 1, expected: Outcome::WithWarnings };
+    let b = Probe { log: &log, index: 2, expected: Outcome::Exception };
+    let c = Probe { log: &log, index: 3, expected: Outcome::Exception };
+    let result = validate_command(&old, &next, &[Specification::State(&c),
+        Specification::Command(&a), Specification::State(&b)]).unwrap();
+    assert_eq!(log.get(), 193929);
+    assert_eq!(result.reasons(), &["3".to_string(), "2".to_string()]);
+    assert!(result.event().is_none());
+}
+
+#[test]
+fn legacy_named_aggregate_borrows_the_registry_not_the_factory_model() {
+    let gate = ModelOperation::new(Some(&Change));
+    let free = ModelOperation::new(None);
+    let mut scope = Scope::<LocalContext, Field>::new(vec![&HasAmount]);
+    scope.register("Gate", &gate).unwrap();
+    scope.register("gate", &free).unwrap();
+    assert_eq!(scope.register("Gate", &free), Err(DuplicateOperation));
+    let aggregate = NamedAggregate::create_instance(&Model::empty([9; 16]), &scope);
+    assert!(std::ptr::eq(aggregate.operations(), scope.operations()));
+    assert_eq!(aggregate.operations().len(), 2);
+    assert!(aggregate.get("GATE").is_none());
+    let (old, next) = pair();
+    let op = aggregate.get("Gate").unwrap();
+    let denied = op.handle(&next, old.command(), &scope);
+    assert_eq!(denied.reasons(), &["Model validation failed by Change".to_string()]);
+    assert!(denied.event().is_none());
+    assert!(aggregate.get("gate").unwrap().handle(&next, old.command(), &scope).event().is_some());
+    assert!(!scope.validators()[0].validate_model(&old));
+    let allowed = op.handle(&old, next.command(), &scope);
+    assert_eq!(allowed.before(), &old);
+    assert_eq!(allowed.candidate(), &old);
+    assert!(allowed.changes().is_empty());
+    assert_eq!(allowed.event().unwrap().recorded_key(), old.key());
+    assert_eq!(allowed.event().unwrap().command(), old.command());
+}
+
+#[test]
+fn legacy_failure_reads_name_once_and_preserves_nonblank_whitespace() {
+    struct Reject<'a> { name: &'a str, reads: Cell<i32> }
+    impl<'a> ModelValidator<LocalContext, Field> for Reject<'a> {
+        fn validate_model(&self, _: &dyn crate::ContextModel<LocalContext, crate::Guid, Field>) -> bool { false }
+    }
+    impl<'a> OperationValidator<LocalContext, Field> for Reject<'a> {
+        fn name(&self) -> &str { self.reads.set(self.reads.get() + 1); self.name }
+    }
+    let (old, next) = pair();
+    let scope = Scope::<LocalContext, Field>::new(Vec::new());
+    for (name, label) in [("", "unknown"), (" \t\u{a0}", "unknown"), (" Gate ", " Gate ")] {
+        let validator = Reject { name, reads: Cell::new(0) };
+        let result = ModelOperation::new(Some(&validator)).handle(&old, next.command(), &scope);
+        assert_eq!(validator.reads.get(), 1);
+        assert_eq!(result.reasons(), &[format!("Model validation failed by {}", label)]);
+        assert_eq!(result.before(), &old);
+        assert_eq!(result.candidate(), &old);
+        assert!(result.event().is_none());
+    }
+}
+
+#[test]
+fn legacy_custom_operation_receives_the_callers_scope_and_command() {
+    struct Custom;
+    impl NamedOperation<LocalContext, Field> for Custom {
+        fn handle(&self, model: &Model<Field>, input: &Command, scope: &dyn BoundedContextScope<LocalContext, Field>)
+            -> crate::AggregateResult<Field>
+        {
+            assert!(scope.operations().is_empty());
+            assert_eq!(scope.validators().len(), 1);
+            let next = model.candidate(input.clone()).with("n", Some(Field::Number(12)));
+            assert!(scope.validators()[0].validate_model(&next));
+            crate::AggregateOperation::commit(model, &next).without_validation()
+        }
+    }
+    let (old, next) = pair();
+    let mut factory = Scope::new(Vec::new());
+    factory.register("custom", &Custom).unwrap();
+    let aggregate = NamedAggregate::create_instance(&next, &factory);
+    let caller = Scope::new(vec![&HasAmount]);
+    let result = aggregate.get("custom").unwrap().handle(&old, next.command(), &caller);
+    assert_eq!(result.before(), &old);
+    assert_eq!(result.candidate(), &next);
+    assert_eq!(result.event().unwrap().recorded_key(), next.key());
+    assert_eq!(result.changes(), next.values());
+}

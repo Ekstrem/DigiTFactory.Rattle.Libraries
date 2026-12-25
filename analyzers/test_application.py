@@ -104,6 +104,9 @@ class Handlers(unittest.TestCase):
 
     def test_domain_checks_and_read_port_are_run_on_the_actual_entries(self):
         self.replace('let pending =', 'if input.amount > 12 { return Err(error); } let pending =', '202', '203')
+        self.replace('let pending =', 'dtf_seedworks::legacy::validate_command(a,b,rules); let pending =', '202', '203')
+        self.replace('let pending =', 'dtf_seedworks::legacy::ModelOperation::new(None).handle(m,c,s); let pending =',
+                     '202', '203')
         self.replace('let pending =', 'let _x = dtf_seedworks::Model::empty(input.id); let pending =', '202', '213')
         self.replace('view.get(id, ct)', 'view.get(id, &Cancellation::new())', '204')
         self.replace('view.get(id, ct)', 'unrelated.get(id, ct)', '204')

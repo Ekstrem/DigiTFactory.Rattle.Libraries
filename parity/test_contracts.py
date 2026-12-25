@@ -54,6 +54,18 @@ class CompilerControls(unittest.TestCase):
                             log + 'error: syntax\n'):
                     self.assertFalse(correct_failure(name, 1, bad))
 
+    def test_legacy_rejections_require_exact_context_and_role(self):
+        for name, client, port in [('legacy_foreign_scope', 'Foreign', 'BoundedContextScope<Counts, Total>'),
+                                   ('legacy_no_role', 'Neither', 'BusinessOperationValidator<Scalar>'),
+                                   ('legacy_wrong_role', 'CommandOnly', 'BusinessOperationAssertion<Scalar>')]:
+            at = f'\n --> parity/compile/src/{name}.rt:{location(name)}:12\n'
+            log = f"error: `{client}` doesn't implement `{port}`" + at
+            with self.subTest(name=name):
+                self.assertTrue(correct_failure(name, 1, log))
+                for bad in (log.replace(port, 'OtherRole'), log.replace(client, 'Fake'), log.replace(name, 'other'),
+                            log.replace(f':{location(name)}:', ':2:'), log + 'error: syntax\n'):
+                    self.assertFalse(correct_failure(name, 1, bad))
+
     def test_crud_rejections_require_exact_model_context_and_port(self):
         writer = 'CommandRepository<Counts, Total, Model<Total>, i32>'
         for name, client, port in [('foreign_crud_write', 'Writer', writer), ('crud_query_as_writer', 'Lookup', writer),

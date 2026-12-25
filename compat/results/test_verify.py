@@ -4,8 +4,8 @@ from pathlib import Path
 import unittest
 from unittest.mock import call, patch
 
-from verify import (KEY_ROWS, REPOSITORY_ROWS, VALIDATION_ROWS, main, reference, verify,
-                    verify_keys, verify_repository, verify_validation)
+from verify import (KEY_ROWS, LEGACY_ROWS, REPOSITORY_ROWS, VALIDATION_ROWS, main, reference, verify,
+                    verify_keys, verify_legacy, verify_repository, verify_validation)
 
 
 class Decisions(unittest.TestCase):
@@ -162,22 +162,69 @@ class Repository(unittest.TestCase):
             self.assertNotIn('SeedWorks repository OK', output.getvalue())
 
 
+class Legacy(unittest.TestCase):
+    def test_every_legacy_field_and_row_is_required(self):
+        rows = list(LEGACY_ROWS)
+        self.assertEqual(len(set(rows)), 15)
+        verify_legacy('peer', rows)
+        for i, row in enumerate(rows):
+            fields = row.split('|')
+            for col in range(len(fields)):
+                changed = fields.copy()
+                changed[col] = 'unexpected'
+                with self.subTest(row=i, col=col), self.assertRaises(ValueError):
+                    verify_legacy('peer', rows[:i] + ['|'.join(changed)] + rows[i + 1:])
+            for wrong in (rows[:i] + rows[i + 1:], rows + [row], rows[:i] + [rows[i - 1]] + rows[i + 1:]):
+                with self.assertRaises(ValueError):
+                    verify_legacy('peer', wrong)
+        for wrong in (rows[::-1], rows + [''], [rows[0] + ' '] + rows[1:]):
+            with self.assertRaises(ValueError):
+                verify_legacy('peer', wrong)
+
+    def test_legacy_roles_dispatch_delta_and_publication(self):
+        for i, changed in ((0, 'validators|ab|S||-'), (1, 'assertions|cd|W|cd|42:93:W:d'),
+                           (2, 'mixed|dbca|W|dbca|42:93:W:d'), (2, 'mixed|abcd|W|abcd|42:93:W:a'),
+                           (3, 'blocked|a|E|a|-'), (3, 'blocked|abcd|E|acd|-'),
+                           (4, 'state-error|abcd|E|acd|-'), (5, 'repeat|ac|W|ac|42:93:W:a'),
+                           (6, 'empty|accepted'), (7, 'scope|4|1|found'),
+                           (8, 'free|1|93:93|0|S||93:93:S:'), (9, 'allowed|1|42:93|1|S||42:93:S:'),
+                           (10, 'denied|1|42:42|0|E|Model validation failed by Gate|42:42:E:Gate'),
+                           (11, 'again|0|93:93|0|S||93:93:S:'), (11, 'again|1|93:93|0|S||93:777:S:'),
+                           (12, 'blank|1|93:93|0|E|Model validation failed by |-'),
+                           (13, 'spaces|1|42:42|0|E|Model validation failed by   |-'),
+                           (14, 'custom|1|42:42|0|S||42:42:S:')):
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                verify_legacy('peer', LEGACY_ROWS[:i] + (changed,) + LEGACY_ROWS[i + 1:])
+
+    def test_main_requires_both_legacy_probes(self):
+        initial = ['\n'.join(rows) for rows in (reference(), KEY_ROWS, VALIDATION_ROWS, REPOSITORY_ROWS) for _ in range(2)]
+        legacy = '\n'.join(LEGACY_ROWS)
+        wrong = legacy.replace('failed by Gate', 'failed by unknown')
+        for net, rt in ((wrong, legacy), (legacy, wrong), (wrong, wrong)):
+            with patch('verify.subprocess.check_output', side_effect=initial + [net, rt]), \
+                    redirect_stdout(StringIO()) as output, self.assertRaises(ValueError):
+                main()
+            self.assertNotIn('SeedWorks legacy OK', output.getvalue())
+
+
 class Probes(unittest.TestCase):
     def test_main_runs_all_probes_in_order(self):
         dll = Path(__file__).parent / 'dotnet/bin/Release/net10.0/Reference.dll'
         dotnet, rattle = ['dotnet', dll], ['bazel-bin/compat/results/decisions']
-        outputs = ['\n'.join(rows) for rows in (reference(), KEY_ROWS, VALIDATION_ROWS, REPOSITORY_ROWS) for _ in range(2)]
+        outputs = ['\n'.join(rows) for rows in (reference(), KEY_ROWS, VALIDATION_ROWS, REPOSITORY_ROWS, LEGACY_ROWS)
+                   for _ in range(2)]
         with patch('verify.subprocess.check_output', side_effect=outputs) as run, \
                 redirect_stdout(StringIO()) as output:
             main()
         self.assertEqual(run.call_args_list, [call(command + args, timeout=30, encoding='utf-8')
-                                              for args in ([], ['--keys'], ['--validation'], ['--repository'])
+                                              for args in ([], ['--keys'], ['--validation'], ['--repository'], ['--legacy'])
                                               for command in (dotnet, rattle)])
         self.assertEqual(output.getvalue().splitlines(), [
             'Decision matrix OK: .NET and Rattle; 81 cases; 1 success, 15 warnings, 65 exceptions; 16 publishable',
             'SeedWorks keys OK: .NET and Rattle; generic key, typed aggregate, distinct AggregateId, 8 interactions',
             'SeedWorks validation OK: .NET and Rattle; eager predicates, deferred reasons, duplicate rules and reasons, unary roles',
             'SeedWorks repository OK: .NET contract checks for 5 interfaces; .NET and Rattle SingleReadMode, default and invalid tags',
+            'SeedWorks legacy OK: .NET and Rattle; ValidateCommand roles, aggregate scope and operation dispatch',
         ])
 
 

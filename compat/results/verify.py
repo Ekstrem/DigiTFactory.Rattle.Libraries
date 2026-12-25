@@ -1,4 +1,4 @@
-"""Compare SeedWorks decisions, typed keys, validation and single reads with independent tables."""
+"""Compare SeedWorks decisions, keys, validation, single reads and legacy operations with independent tables."""
 
 from collections import Counter
 from itertools import product, zip_longest
@@ -86,6 +86,34 @@ def verify_repository(label, rows):
             raise ValueError(f'{label} repository row {i}: expected {wanted!r}, got {actual!r}')
 
 
+# Explicit single-role specifications only. CLR nulls, roleless/dual instances
+# and the compensating role-count defect are controls in the .NET probe alone.
+LEGACY_ROWS = (
+    'validators|ab|S||42:93:S:',
+    'assertions|cd|W|cd|42:93:W:c',
+    'mixed|badc|W|badc|42:93:W:b',
+    'blocked|ab|E|a|-',
+    'state-error|abcd|E|cd|-',
+    'repeat|aacc|W|aacc|42:93:W:a',
+    'empty|rejected',
+    'scope|4|1|missing',
+    # Case, validator (or custom operation) calls, input versions, delta size, decision, reasons, event.
+    'free|0|93:93|0|S||93:93:S:',
+    'allowed|1|93:93|0|S||93:93:S:',
+    'denied|1|42:42|0|E|Model validation failed by Gate|-',
+    'again|1|93:93|0|S||93:93:S:',
+    'blank|1|93:93|0|E|Model validation failed by unknown|-',
+    'spaces|1|42:42|0|E|Model validation failed by unknown|-',
+    'custom|1|42:93|1|S||42:93:S:',
+)
+
+
+def verify_legacy(label, rows):
+    for i, (actual, wanted) in enumerate(zip_longest(rows, LEGACY_ROWS), 1):
+        if actual != wanted:
+            raise ValueError(f'{label} legacy row {i}: expected {wanted!r}, got {actual!r}')
+
+
 def main():
     dll = Path(__file__).parent / 'dotnet/bin/Release/net10.0/Reference.dll'
     commands = (('SeedWorks', ['dotnet', dll]), ('Rattle', ['bazel-bin/compat/results/decisions']))
@@ -103,6 +131,9 @@ def main():
     for label, command in commands:
         verify_repository(label, subprocess.check_output([*command, '--repository'], timeout=30, encoding='utf-8').splitlines())
     print('SeedWorks repository OK: .NET contract checks for 5 interfaces; .NET and Rattle SingleReadMode, default and invalid tags')
+    for label, command in commands:
+        verify_legacy(label, subprocess.check_output([*command, '--legacy'], timeout=30, encoding='utf-8').splitlines())
+    print('SeedWorks legacy OK: .NET and Rattle; ValidateCommand roles, aggregate scope and operation dispatch')
 
 
 if __name__ == '__main__':

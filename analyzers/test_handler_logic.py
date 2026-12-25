@@ -2,8 +2,10 @@
 
 import unittest
 from collections import Counter
+from pathlib import Path
 
 from parity import handler_logic as clients
+from .domain import inspect_source
 from .handler_logic import diagnostics
 from .syntax import Source, children, field, path
 
@@ -18,6 +20,19 @@ def hits(code):
 
 
 class Clients(unittest.TestCase):
+    def test_compiled_legacy_probe_is_not_a_new_command_or_coverage_witness(self):
+        # Feed the client built in //compat/results:decisions to both product profiles.
+        # Its counters are test instrumentation, not a pure domain validator.
+        src = Source((Path(__file__).resolve().parents[1] / 'compat/results/src/legacy.rt').read_bytes())
+        domain = inspect_source(src, domain_project=True)
+        self.assertEqual(domain['gaps'], [])
+        self.assertEqual([op['operation'] for op in domain['operations']], ['Custom::handle'])
+        self.assertEqual([d['operation'] for d in domain['diagnostics'] if d['id'] == 'QG023'],
+                         ['specifications', 'dispatch', 'dispatch'])
+        for fn, expected in [('specifications', [('QG203', ['legacy::validate_command'])]),
+                             ('dispatch', [('QG203', ['NamedOperation::handle'])]), ('print_legacy', [])]:
+            self.assertEqual([(d['id'], d['reasons']) for d in diagnostics(src, src.functions[fn])], expected)
+
     def test_inventory_and_exact_diagnostics_for_each_handler(self):
         inventory = clients.inventory()
         self.assertEqual(len(inventory), 35)
@@ -146,6 +161,73 @@ class Logic(unittest.TestCase):
         self.assertEqual(hits('use dtf_seedworks::*; fn entry(){let old=Model::empty(id); '
                               'ValidationReport::evaluate(&data,&rules);}'),
                          [('QG203', 'handler-logic'), ('QG213', 'Model::empty')])
+
+    def test_legacy_execution_requires_the_actual_module_or_operation_port(self):
+        for src, reason in (
+                ('fn entry(){::dtf_seedworks::legacy::validate_command(a,b,c);}', 'legacy::validate_command'),
+                ('use dtf_seedworks::*; fn entry(){legacy::validate_command(a,b,c);}', 'legacy::validate_command'),
+                ('use dtf_seedworks as sw; use sw::legacy::validate_command as run; '
+                 'fn entry(){let f = run::<V>; f(a,b,c);}', 'legacy::validate_command'),
+                ('use dtf_seedworks::legacy::*; fn entry(){validate_command(a,b,c);}', 'legacy::validate_command'),
+                ('use dtf_seedworks::legacy as l; type Op = l::ModelOperation<C,V>; '
+                 'fn entry(){let f=Op::new; let o=f(None); o.handle(m,c,s);}', 'ModelOperation::handle'),
+                ('use dtf_seedworks::legacy::*; fn entry(){let f=NamedOperation::handle; f(&x,m,c,s);}',
+                 'NamedOperation::handle'),
+                ('use dtf_seedworks::legacy::*; fn entry(){<T as NamedOperation<C,V>>::handle(&x,m,c,s);}',
+                 'NamedOperation::handle'),
+                ('use dtf_seedworks::legacy::*; trait Gate: NamedOperation<C,V> {} '
+                 'fn entry<T: Gate + Send>(o:&T){o.handle(m,c,s);}', 'Gate::handle'),
+                ('use dtf_seedworks::legacy::*; struct Local; impl NamedOperation<C,V> for Local {} '
+                 'fn entry(){Local.handle(m,c,s);}', 'Local::handle')):
+            with self.subTest(src=src):
+                issue, = inspect(src)
+                self.assertEqual((issue['id'], issue['reasons']), ('QG203', [reason]))
+                self.assertEqual(hits(src.replace('dtf_seedworks', 'foreign')), [])
+
+    def test_lookup_and_registry_are_not_execution_or_model_construction(self):
+        header = 'use dtf_seedworks as sw; use sw::legacy::*; '
+        setup = '''let mut scope = Scope::new(vec![]); let op = ModelOperation::new(None);
+            scope.register("post", &op); let agg = NamedAggregate::create_instance(m, &scope);'''
+        self.assertEqual(hits(header + 'fn entry(){' + setup + 'agg.get("post"); agg.operations(); '
+                              'let rules=[Specification::Command(&gate),Specification::State(&rule)];}'), [])
+        self.assertEqual(hits(header + 'fn entry(){use Specification::*; let item = State(&rule);}'), [])
+        check, = inspect(header + 'fn entry(){let x=Specification::State(&gate); x.is_satisfied_by(a,b);}')
+        self.assertEqual(check['reasons'], ['Specification::is_satisfied_by'])
+        for lookup in ('agg.get(key).unwrap()', 'let found=agg.get(key); let x=found.expect("registered"); x',
+                       'scope.operations().get(key).unwrap()', 'agg.operations().get(key).copied().unwrap()',
+                       'table.get(key)?', 'port.operations().get(key)?'):
+            with self.subTest(lookup=lookup):
+                src = (header + 'fn entry(table:&Operations<C,V>, port:&dyn BoundedContextScope<C,V>)->Option<()> {'
+                       + setup + lookup + '.handle(m,c,s); Some(())}')
+                issue, = inspect(src)
+                self.assertEqual((issue['id'], issue['reasons']), ('QG203', ['NamedOperation::handle']))
+                self.assertEqual(hits(src.replace('dtf_seedworks', 'foreign')), [])
+
+    def test_only_the_item_extracted_from_the_named_operation_lookup_is_a_decision(self):
+        for stmt in ('let op=found.ok_or(e)?;op.handle(m,c,s);', 'let Some(op)=found else{return Err(e);};'
+                     'op.handle(m,c,s);', 'if let Some(op)=found{op.handle(m,c,s);}',
+                     'match found{Some(op)=>{op.handle(m,c,s);},None=>{}}'):
+            with self.subTest(stmt=stmt):
+                src = ('use dtf_seedworks::legacy::*; fn entry(r:&NamedAggregate<C,V>)->Result<(),E>{'
+                       'let found=r.get(key);' + stmt + 'Ok(())}')
+                self.assertEqual(hits(src), [('QG203', 'handler-logic')])
+                self.assertEqual(hits(src.replace('r.get', 'other.get')), [])
+                self.assertEqual(hits(src.replace('op.handle', 'let op = other; op.handle')), [])
+
+    def test_legacy_names_are_neither_root_exports_nor_evidence_by_spelling(self):
+        calls = 'fn entry(o:&dyn NamedOperation<C,V>){validate_command(a,b,c); o.handle(m,c,s);}'
+        for prefix in ('use dtf_seedworks::*;', 'use other as dtf_seedworks; use dtf_seedworks::legacy::*;',
+                       'mod dtf_seedworks {} use dtf_seedworks::legacy::*;', 'use crate::dtf_seedworks::legacy::*;',
+                       'use dtf_seedworks::legacy::*; trait NamedOperation {} fn validate_command(){}',
+                       'use dtf_seedworks::legacy::*; use other::{validate_command, NamedOperation};'):
+            with self.subTest(prefix=prefix):
+                self.assertEqual(hits(prefix + calls), [])
+        for snippet in ('fn validate_command(){} validate_command();', 'let validate_command=foreign;validate_command();',
+                        'if let Some(validate_command)=f{validate_command();}', 'other.get(k).unwrap().handle(m,c,s);',
+                        'queue.handle(m,c,s); queue.validate_command(a,b,c);', 'let run=validate_command;'):
+            self.assertEqual(hits('use dtf_seedworks::legacy::*; fn entry(){' + snippet + '}'), [])
+        self.assertEqual(hits('''use dtf_seedworks::legacy::*; struct Local; impl NamedOperation<C,V> for Local {}
+            impl Local { fn handle(&self) {} } fn entry(){Local.handle();}'''), [])
 
     def test_validation_methods_require_their_own_port_or_supertrait(self):
         for marker, method in [('ResultSpecification<C,V,R>', 'is_satisfied_by'),

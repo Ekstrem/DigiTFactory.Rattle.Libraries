@@ -496,6 +496,20 @@ fn delta_protocol_preserves_the_actual_write_result_on_late_cancellation() {
     }
 }
 
+use dtf_seedworks::legacy;
+use dtf_seedworks::{BoundedContext, ContextModel, ContextValue, OperationValidator};
+
+// Keep the original callback fixture as an independent regression check. All four
+// historical cases also exercise the runtime API shipped without dtf_testing.
+fn same_decision<V: ValueObject>(fixture: &AggregateResult<V>, runtime: &AggregateResult<V>) {
+    assert!(fixture.before() == runtime.before());
+    assert!(fixture.candidate() == runtime.candidate());
+    assert_eq!(fixture.outcome(), runtime.outcome());
+    assert_eq!(fixture.reasons(), runtime.reasons());
+    assert!(fixture.changes() == runtime.changes());
+    assert!(fixture.event() == runtime.event());
+}
+
 #[test]
 fn legacy_validate_command_keeps_reason_and_skips_assertions_on_block() {
     use crate::migration::{LegacyCall, Specification, validate};
@@ -508,6 +522,18 @@ fn legacy_validate_command_keeps_reason_and_skips_assertions_on_block() {
     assert_eq!(result.outcome(), Outcome::Exception);
     assert_eq!(result.reasons(), &["command blocked".to_string()]);
     assert!(result.event().is_none());
+    struct Reject;
+    impl dtf_seedworks::BusinessOperationSpecification<Field> for Reject {
+        fn is_satisfied_by(&self, _: &Model<Field>, _: &Model<Field>) -> bool { false }
+        fn failure(&self) -> dtf_seedworks::SpecificationFailure {
+            dtf_seedworks::SpecificationFailure::Exception("command blocked".to_string())
+        }
+    }
+    impl dtf_seedworks::BusinessOperationValidator<Field> for Reject {}
+    impl dtf_seedworks::BusinessOperationAssertion<Field> for Reject {}
+    let runtime = legacy::validate_command(&old, &next, &[legacy::Specification::State(&Reject),
+        legacy::Specification::Command(&Reject)]).unwrap();
+    same_decision(&result, &runtime);
 }
 
 #[test]
@@ -518,6 +544,7 @@ fn legacy_empty_specifications_reject_all_three_construction_paths() {
     for call in [LegacyCall::ValidateCommand, LegacyCall::Exception, LegacyCall::WithWarnings] {
         assert!(matches!(validate(call, &old, &next, &[]), Err(MigrationError::EmptySpecifications)));
     }
+    assert!(matches!(legacy::validate_command(&old, &next, &[]), Err(legacy::EmptySpecifications)));
     let explicit = commit(&old, &next, Rules::skip(), Rules::skip());
     assert_eq!(explicit.outcome(), Outcome::Success);
 }
@@ -543,9 +570,19 @@ fn legacy_constructor_cannot_force_publication_or_rejection() {
 
 fn invalid_model(_: &Model<Field>) -> bool { false }
 
+struct FixtureContext;
+impl BoundedContext for FixtureContext { fn description() -> Context { Field::context() } }
+impl ContextValue<FixtureContext> for Field {}
+
 #[test]
 fn legacy_failed_model_validation_preserves_validator_name_and_unchanged_model() {
     use crate::migration::{ModelValidator, Scope};
+    use legacy::NamedOperation;
+    struct Invalid<'a>(&'a str);
+    impl<'a> dtf_seedworks::ModelValidator<FixtureContext, Field> for Invalid<'a> {
+        fn validate_model(&self, _: &dyn ContextModel<FixtureContext, Guid, Field>) -> bool { false }
+    }
+    impl<'a> OperationValidator<FixtureContext, Field> for Invalid<'a> { fn name(&self) -> &str { self.0 } }
     let model = Model::<Field>::empty([1; 16]);
     for (name, reason) in [("AlwaysFailsModelValidator", "Model validation failed by AlwaysFailsModelValidator"),
             (" \t", "Model validation failed by unknown")] {
@@ -558,6 +595,9 @@ fn legacy_failed_model_validation_preserves_validator_name_and_unchanged_model()
         assert!(result.changes().is_empty());
         assert_eq!(result.before(), &model);
         assert_eq!(result.candidate(), &model);
+        let runtime = legacy::ModelOperation::new(Some(&Invalid(name)))
+            .handle(&model, &command(42), &legacy::Scope::new(Vec::new()));
+        same_decision(&result, &runtime);
     }
 }
 
@@ -572,8 +612,23 @@ impl ValueObject for Employee {
     fn context() -> Context { Context { name: "IEmployee", microservice_version: 1 } }
 }
 
+struct Personnel;
+impl BoundedContext for Personnel { fn description() -> Context { Employee::context() } }
+impl ContextValue<Personnel> for Employee {}
+struct ChangeName;
+impl dtf_seedworks::ModelValidator<Personnel, Employee> for ChangeName {
+    fn validate_model(&self, model: &dyn ContextModel<Personnel, Guid, Employee>) -> bool {
+        valid_second_name(model.values())
+    }
+}
+impl OperationValidator<Personnel, Employee> for ChangeName { fn name(&self) -> &str { "ChangeSecondName" } }
+
 fn long_second_name(model: &Model<Employee>) -> bool {
-    match model.values().get(&"Root".to_string()) {
+    valid_second_name(model.values())
+}
+
+fn valid_second_name(values: &dtf_seedworks::Values<Employee>) -> bool {
+    match values.get(&"Root".to_string()) {
         Some(Some(Employee::Root(_, second))) => second.encode_utf16().count() > 2,
         _ => false,
     }
@@ -621,10 +676,23 @@ fn employee_scope_resolves_create_and_change_second_name() {
     assert_eq!(scope.register("ChangeSecondName", None), Err(MigrationError::DuplicateOperation));
     let short = employee([1; 16], "Ли");
     assert!(!(scope.validators()[0].check)(&short));
-    assert!(!valid_names(&changed.with("NtId", None)));
+    assert!(!valid_names(&changed.clone().with("NtId", None)));
     assert_eq!(scope.handle("ChangeSecondName", &short).unwrap().outcome(), Outcome::Exception);
     assert!(scope.handle("Create", &short).unwrap().event().is_some());
     assert!(matches!(scope.handle("create", &short), Err(MigrationError::UnknownOperation)));
+
+    let create = legacy::ModelOperation::new(None);
+    let change = legacy::ModelOperation::new(Some(&ChangeName));
+    let mut registry = legacy::Scope::<Personnel, Employee>::new(Vec::new());
+    registry.register("Create", &create).unwrap();
+    registry.register("ChangeSecondName", &change).unwrap();
+    assert_eq!(registry.register("ChangeSecondName", &create), Err(legacy::DuplicateOperation));
+    let aggregate = legacy::NamedAggregate::create_instance(&original, &registry);
+    assert!(aggregate.get("create").is_none());
+    for (name, model) in [("Create", &original), ("ChangeSecondName", &changed), ("ChangeSecondName", &short), ("Create", &short)] {
+        let runtime = aggregate.get(name).unwrap().handle(model, &command(42), &registry);
+        same_decision(&scope.handle(name, model).unwrap(), &runtime);
+    }
 }
 
 use crate::{WebApplication, WebApplicationFactory, WebError, WebRequest, WebResponse};

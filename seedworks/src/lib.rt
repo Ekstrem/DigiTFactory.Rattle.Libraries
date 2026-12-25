@@ -3,6 +3,7 @@
 mod characteristics;
 mod context;
 mod crud;
+pub mod legacy;
 mod model;
 pub mod monads;
 mod notifier;

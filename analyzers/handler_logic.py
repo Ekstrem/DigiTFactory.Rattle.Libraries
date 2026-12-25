@@ -11,13 +11,19 @@ from .construction import FLAT, REGISTRATIONS, SKIPS
 from .infrastructure import product_items
 from .resilience import FileTypes
 from .syntax import (SCOPES, Source, bare, binding, children, field, local, parents, path,
-                     pattern_binding, position, text)
+                     pattern_binding, pattern_declaration, position, text)
 
 
 LIB = 'dtf_seedworks::'
 MODEL, RESULT, CHECK, RULES = (LIB + name for name in ('Model', 'AggregateResult', 'Check', 'Rules'))
 OPERATION = LIB + 'AggregateOperation'
 REPORTS = {LIB + 'ValidationReport', LIB + 'OutcomeReport'}
+LEGACY = domain_types.LEGACY + '::'
+VALIDATE = LEGACY + 'validate_command'
+NAMED, MODEL_OPERATION = LEGACY + 'NamedOperation', LEGACY + 'ModelOperation'
+AGGREGATE, OPERATIONS = LEGACY + 'NamedAggregate', LEGACY + 'Operations'
+SPECIFICATION = LEGACY + 'Specification'
+VARIANTS = {SPECIFICATION + '::Command', SPECIFICATION + '::State'}
 STAGES = {OPERATION, LIB + 'CommandChecks', LIB + 'StateStart', LIB + 'StateChecks'}
 STEPS = {*REGISTRATIONS, *SKIPS, 'finish'}
 SPECS = {LIB + 'BusinessOperation' + kind for kind in ('Specification', 'Validator', 'Assertion')}
@@ -35,17 +41,35 @@ def _leaf(name):
     return name.rpartition('::')[2]
 
 
+def _some_value(node):
+    """Only a simple Some(op) in let-else, if-let or match; no inference from the name op."""
+    decl = pattern_declaration(node, binding(node))
+    if not decl or decl.type not in ('let_declaration', 'let_condition', 'match_arm'):
+        return None
+    pattern = field(decl, 'pattern')
+    if decl.type == 'match_arm':
+        pattern = children(pattern)[0]
+        decl = decl.parent.parent
+    if (pattern.type == 'tuple_struct_pattern' and path(field(pattern, 'type')) in ('Some', 'Option::Some')
+            and len(children(pattern)) == 2 and path(children(pattern)[1]) == path(node)):
+        return field(decl, 'value')
+
+
 class _Types(FileTypes):
-    def __init__(self, source):
+    def __init__(self, source, project=None):
+        self.project = project
         nodes = list(product_items(source.tree.root_node))
         self.traits = domain_types.Traits.local(nodes)
         self.models = self.traits.matching(domain_types.MODEL, domain_types.ROOT) | {MODEL}
-        business = self.traits.matching(domain_types.SPECIFICATION)
+        business = self.traits.matching(domain_types.SPECIFICATION) | {SPECIFICATION}
         self.ports = {'failure': business,
                       'is_satisfied_by': business | self.traits.matching(domain_types.RESULT_SPECIFICATION),
                       'validate_model': self.traits.matching(domain_types.MODEL_VALIDATOR)}
         self.specs = set().union(*self.ports.values())
-        self.known = self.models | self.specs | REPORTS
+        self.operations = self.traits.matching(NAMED) | {MODEL_OPERATION}
+        self.registries = self.traits.matching(LEGACY + 'BoundedContextScope') | {LEGACY + 'Scope', AGGREGATE}
+        self.known = self.models | self.specs | REPORTS | self.operations | self.registries | {
+            OPERATIONS, VALIDATE, *VARIANTS}
         self.preferred = self.models
         super().__init__(source)
         self.builders, self.inherent = set(), set()
@@ -75,6 +99,11 @@ class _Types(FileTypes):
         if not name or node.type not in ('identifier', 'type_identifier', 'generic_type', 'scoped_type_identifier',
                                          'scoped_identifier', 'generic_type_with_turbofish'):
             return resolved
+        if self.project:
+            # Domain scans can also resolve explicit re-exports in the supplied mod tree.
+            full = self.project.names.expression(node, self.project.prefix)
+            if full.startswith(LEGACY) and full in self.known:
+                return full
         if marked := self.traits.file_marker(node, resolved, self.known):
             return marked
         head = name.partition('::')[0]
@@ -108,6 +137,10 @@ class _Types(FileTypes):
         # A generic can implement several ports as well as a context model. Choose
         # the bound for this call, restoring the outer choice after nested calls.
         previous, self.preferred = self.preferred, self.ports.get(method, self.models)
+        if method == 'handle':
+            self.preferred = self.operations
+        elif method == 'operations':
+            self.preferred = self.registries
         try:
             if fn.type == 'field_expression':
                 return self.receiver_type(field(fn, 'value'), depth + 1), method
@@ -115,17 +148,40 @@ class _Types(FileTypes):
         finally:
             self.preferred = previous
 
+    def lookup(self, node, depth):
+        # get() alone, or passing the Option through a success-preserving adapter,
+        # is not execution. Only infer the receiver of a subsequent handle call.
+        for _ in range(8):
+            node = self.value(node)
+            if not node or node.type != 'call_expression':
+                return False
+            fn = self.value(field(node, 'function'))
+            method = text(field(fn, 'field') or field(fn, 'name')).removeprefix('r#')
+            if method == 'get':
+                return self.target(node, depth)[0] in (AGGREGATE, OPERATIONS)
+            if method not in ('copied', 'as_ref', 'ok_or', 'ok_or_else'):
+                return False
+            node = field(fn, 'value')
+        return False
+
     def receiver_type(self, node, depth=0):
         node = bare(node)
         if node is None or depth >= 32:
             return ''
         inner = self.unwrapped(node)
+        if self.preferred is self.operations:
+            if self.lookup(_some_value(node) if node.type == 'identifier' else inner, depth):
+                return NAMED
         if inner and inner.type == 'call_expression':
             fun = self.value(field(inner, 'function'))
             if fun and not binding(fun) and self.nominal(fun) == LIB + 'load':
                 return MODEL
         if node.type == 'call_expression':
             owner, method = self.target(node, depth)
+            if self.nominal(self.value(field(node, 'function'))) in VARIANTS:
+                return SPECIFICATION
+            if owner in self.registries and method == 'operations' and (owner, method) not in self.inherent:
+                return OPERATIONS
             if ((owner == MODEL and method in MODEL_METHODS | {'clone'})
                     or (owner == RESULT and method in ('before', 'candidate'))):
                 return MODEL
@@ -158,10 +214,20 @@ class _Types(FileTypes):
         return len(params) == 2 and all(self.nominal(field(p, 'type') if p.type == 'parameter' else p) == MODEL
                                         for p in params)
 
+    def legacy(self, target, owner, method):
+        if method == 'handle' and owner in self.operations and (owner, method) not in self.inherent:
+            return _leaf(owner) + '::handle'
+        if (method and target.type in ('identifier', 'scoped_identifier') and self.nominal(target) == VALIDATE
+                and (target.type != 'identifier' or self.free_function(target))):
+            return 'legacy::validate_command'
+        return ''
+
     def logic(self, call, owner, method):
         target = self.value(field(call, 'function'))
         if target is None:
             return ''
+        if reason := self.legacy(target, owner, method):
+            return reason
         if method == FLAT or (method == 'commit' and self.nominal(target) == FLAT):
             return 'commit'
         if owner == OPERATION and method == 'commit':
@@ -191,9 +257,20 @@ class _Types(FileTypes):
         if (target and target.type in ('identifier', 'scoped_identifier') and not binding(target)
                 and self.source.resolve(target) not in self.source.functions):
             name = self.nominal(target)
-            if self.model(name) and _leaf(name)[:1].isupper():
+            # This enum variant registers a rule; it does not construct a *State model.
+            if name not in VARIANTS and self.model(name) and _leaf(name)[:1].isupper():
                 return _leaf(name)
         return ''
+
+
+def legacy_decisions(source, project):
+    """Share the handler's positive call evidence with the Domain result gates."""
+    types = _Types(source, project)
+    for node in product_items(source.tree.root_node):
+        if node.type == 'call_expression':
+            target = types.value(field(node, 'function'))
+            if target and (reason := types.legacy(target, *types.target(node))):
+                yield node, reason
 
 
 def _input_field(types, fn, node, depth=0):

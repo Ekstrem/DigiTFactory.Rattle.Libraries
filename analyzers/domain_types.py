@@ -47,8 +47,11 @@ SUPERS = {AGGREGATE: (MODEL,), ROOT: (VALUE,), 'dtf_seedworks::Entity': (VALUE,)
           ENTITY_VALIDATOR: (MODEL_VALIDATOR,), OPERATION_VALIDATOR: (MODEL_VALIDATOR,)}
 MARKERS = {name.split('::')[-1] for name in set(SUPERS).union(*SUPERS.values())}
 GUID = 'dtf_seedworks::Guid'
+LEGACY = 'dtf_seedworks::legacy'
+LEGACY_EXPORTS = {'validate_command', 'Specification', 'NamedOperation', 'ModelOperation', 'NamedAggregate',
+                  'Scope', 'BoundedContextScope', 'Operations'}
 EXPORTS = MARKERS | {'Guid', 'AggregateOperation', 'AggregateResult', 'SpecificationFailure', 'Outcome', 'Check',
-                     'KeyedEvent', 'ValidationReport', 'OutcomeReport'}
+                     'KeyedEvent', 'ValidationReport', 'OutcomeReport', 'legacy'}
 IMPLEMENTATION = {'implementation', 'Implementation'}
 TYPES = ('struct_item', 'enum_item', 'trait_item')
 ITEMS = (*TYPES, 'impl_item', 'type_item', 'mod_item', 'use_declaration', 'function_item', 'extern_crate_declaration')
@@ -178,10 +181,13 @@ class _Names:
         self.aliases = {}
         self.stars = set()
         globs = []
+        functions = set()
         for _, scope, item in entries:
             name = join(scope, path(field(item, 'name')))
             if item.type in (*TYPES, 'mod_item'):
                 self.locals.add(name)
+            elif item.type == 'function_item':
+                functions.add(name)
             elif item.type == 'type_item':
                 self.aliases[name] = self.nominal(field(item, 'type'))
             elif item.type == 'extern_crate_declaration':
@@ -199,6 +205,15 @@ class _Names:
         # A renamed library glob works in either declaration order. A local
         # module or another crate renamed to dtf_seedworks cannot grant markers.
         self.stars = {scope for scope, target in globs if self.qualify(scope, target) == 'dtf_seedworks'}
+        # A root glob imports the module, not its contents. Explicit declarations
+        # and imports take precedence over a separate legacy::* glob.
+        for owner, exports in ((LEGACY, LEGACY_EXPORTS), (LEGACY + '::Specification', ('Command', 'State'))):
+            for scope, target in globs:
+                if self.qualify(scope, target) == owner:
+                    for item in exports:
+                        key = join(scope, item)
+                        if key not in self.locals and key not in functions:
+                            self.aliases.setdefault(key, join(owner, item))
 
     @staticmethod
     def nominal(node):

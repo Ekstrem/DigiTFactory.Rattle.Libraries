@@ -69,6 +69,15 @@ class Syntax(unittest.TestCase):
                 self.assertEqual(scan(head + bad), [('QG005', 'Ledger')])
         self.assertEqual(scan(head.replace('dtf_seedworks', 'other') + 'impl Ledger { pub fn read(&self) {} }'), [])
 
+    def test_legacy_registry_factory_is_not_a_context_aggregate_factory(self):
+        code = '''use dtf_seedworks::legacy::NamedAggregate as Registry;
+            struct Ledger(i32); impl dtf_seedworks::Aggregate<K,V> for Ledger {}
+            impl Ledger { pub fn create_instance(m: &Model<V>, s: &Scope) -> Registry<C,V> {
+                Registry::create_instance(m,s)
+            } }'''
+        self.assertEqual(scan(code), [('QG005', 'Ledger')])
+        self.assertEqual(scan(code + 'impl Ledger { pub fn create() -> Self { Ledger(0) } }'), [])
+
     def test_factory_return_and_marker_across_files_with_reexport(self):
         files = {'lib.rt': 'mod model; mod operations; pub use model::Item as Selected;',
                  'model.rt': 'pub struct Item(i32); impl dtf_seedworks::ValueObject for Item {}',

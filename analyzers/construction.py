@@ -205,7 +205,7 @@ def notifier_diagnostics(source):
     yield from notifiers.single(source).diagnostics
 
 
-def diagnostics(source, domain_project, hidden, types, notice=None):
+def diagnostics(source, domain_project, hidden, types, notice=None, legacy=None):
     if notice is None:
         from . import notifiers
         notice = notifiers.single(source)
@@ -214,6 +214,7 @@ def diagnostics(source, domain_project, hidden, types, notice=None):
         return diagnostic('QG' + code, op + ': ' + reason, operation=op, stage='result',
                           rule='AggregateOperation' if code == '017' else 'AggregateResult', **position(node))
 
+    reported = set()
     for node in walk(source.tree.root_node):
         if node.type == 'impl_item' and result_type(source, field(node, 'trait')):
             target = field(node, 'type')
@@ -251,3 +252,16 @@ def diagnostics(source, domain_project, hidden, types, notice=None):
                 yield problem('017', expr, operation, 'missing direct Commit; helper cannot hide the terminal')
             if expr.type != 'struct_expression' or not result_type(source, field(expr, 'name')):
                 yield problem('023', expr, operation, 'helper returns an existing result or bypasses Commit')
+                # The return already reports this decision, including let r = ...;
+                # r.unwrap(). Do not hide a different call beside a real Commit.
+                if legacy:
+                    value, _ = follow(expr)
+                    while value and value.type == 'call_expression':
+                        reported.update(n for n in walk(value) if n in legacy)
+                        _, receiver = method(value)
+                        value, _ = follow(receiver)
+
+    for call, reason in (legacy or {}).items():
+        if call not in reported:
+            owner = next((p for p in parents(call) if p.type == 'function_item'), None)
+            yield problem('023', call, qualified(owner) if owner else '<module>', reason + ' bypasses Commit')

@@ -110,6 +110,22 @@ class CoverageTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, 'fix domain diagnostics'):
                 self.scan(code=bad)
 
+    def test_legacy_execution_cannot_hide_behind_a_green_operation_or_reexport(self):
+        facade = self.domain / 'compatibility.rt'
+        exports = 'pub use dtf_seedworks::legacy::{NamedAggregate as Routes, validate_command as check};'
+        code = self.code + 'mod compatibility; use compatibility::{Routes, check};'
+        for extra in ('fn helper() -> Result<AggregateResult<Field>, E> { check(old,next,rules) }',
+                      'pub fn dispatch() { let r = Routes::create_instance(m,s); r.get(name).unwrap().handle(m,c,s); }'):
+            with self.subTest(extra=extra):
+                facade.write_text(exports, encoding='utf-8')
+                with self.assertRaisesRegex(ValueError, 'fix domain diagnostics'):
+                    self.scan(code=code + extra, log=LOG)
+                facade.write_text(exports.replace('dtf_seedworks', 'other'), encoding='utf-8')
+                self.assertEqual(self.scan(code=code + extra, log=LOG)['diagnostics'], [])
+        for replacement in ('dtf_seedworks::legacy::validate_command(a,b,rules).unwrap()',
+                            'route.get("record").unwrap().handle(a,b,c)'):
+            self.missing(['record:verify'], self.only.replace('record(&Model::empty([2; 16]), metadata(), 15)', replacement))
+
     def test_split_sources_and_explicit_aliases_are_supported(self):
         i = self.only.index('#[test]\nfn ' + BLOCK)
         imports = self.only.split('#[test]')[0]

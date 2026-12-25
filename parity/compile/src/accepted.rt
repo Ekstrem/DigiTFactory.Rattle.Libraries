@@ -260,3 +260,16 @@ pub fn staged_insert(writer: &mut dyn CommandRepository<Counts, Total, Model<Tot
 pub fn view_count(view: &mut dyn ReadRepository<i32, i32>, ct: &Cancellation) -> Result<u64, StoreError<i32>> {
     view.count(ct)
 }
+
+use dtf_seedworks::legacy::{ModelOperation, NamedAggregate, Scope, Specification};
+
+pub fn legacy_roles() -> [Specification<'static, Scalar>; 2] {
+    [Specification::State(&NamedAssertion), Specification::Command(&NewerValidator)]
+}
+
+pub fn legacy_context(model: &Model<Total>) -> bool {
+    let start = ModelOperation::new(Some(&StartValidator));
+    let mut scope = Scope::<Counts, Total>::new(vec![&ExistingValidator]);
+    scope.register("start", &start).unwrap();
+    NamedAggregate::create_instance(model, &scope).get("start").is_some()
+}

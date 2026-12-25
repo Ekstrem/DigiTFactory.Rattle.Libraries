@@ -1,0 +1,130 @@
+//! Opt-in SeedWorks compatibility. New domain commands use AggregateOperation.
+//! This module neither authorizes operation names nor publishes or persists a decision.
+use crate::{AggregateResult, BoundedContext, BusinessOperationAssertion, BusinessOperationSpecification,
+    BusinessOperationValidator, Check, Command, ContextValue, EntityValidator, Model, OperationValidator,
+    Rules, SpecificationFailure, ValueObject, commit};
+use std::collections::BTreeMap;
+
+/// Each entry has one explicit role. No null or unclassified specification, and no
+/// implicit second registration when a type implements both marker traits.
+pub enum Specification<'a, V> {
+    Command(&'a dyn BusinessOperationValidator<V>),
+    State(&'a dyn BusinessOperationAssertion<V>),
+}
+
+// Delegate through the selected role; do not require a dyn-to-dyn upcast or
+// let the choice of role determine the severity of a failed predicate.
+impl<'a, V> BusinessOperationSpecification<V> for Specification<'a, V> {
+    fn is_satisfied_by(&self, before: &Model<V>, candidate: &Model<V>) -> bool {
+        match self {
+            Self::Command(rule) => rule.is_satisfied_by(before, candidate),
+            Self::State(rule) => rule.is_satisfied_by(before, candidate),
+        }
+    }
+
+    fn failure(&self) -> SpecificationFailure {
+        match self {
+            Self::Command(rule) => rule.failure(),
+            Self::State(rule) => rule.failure(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EmptySpecifications;
+
+/// Result.Extension.ValidateCommand: stable partition, including repeated entries.
+/// A malformed list is not a business rejection. The normal decision engine runs once.
+pub fn validate_command<V: ValueObject>(before: &Model<V>, candidate: &Model<V>, specs: &[Specification<'_, V>])
+    -> Result<AggregateResult<V>, EmptySpecifications>
+{
+    if specs.is_empty() { return Err(EmptySpecifications); }
+    let mut command = Rules::skip();
+    let mut state = Rules::skip();
+    for spec in specs {
+        match spec {
+            Specification::Command(_) => command = command.add_spec(spec),
+            Specification::State(_) => state = state.add_spec(spec),
+        }
+    }
+    Ok(commit(before, candidate, command, state))
+}
+
+pub trait NamedOperation<C: BoundedContext, V: ContextValue<C>> {
+    fn handle(&self, model: &Model<V>, command: &Command, scope: &dyn BoundedContextScope<C, V>) -> AggregateResult<V>;
+}
+
+pub type Operations<'a, C, V> = BTreeMap<String, &'a dyn NamedOperation<C, V>>;
+
+pub trait BoundedContextScope<C: BoundedContext, V: ContextValue<C>> {
+    fn operations(&self) -> &Operations<'_, C, V>;
+    fn validators(&self) -> &[&dyn EntityValidator<C, V>];
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DuplicateOperation;
+
+/// A small, case-sensitive registry. An occupied key is never overwritten.
+pub struct Scope<'a, C: BoundedContext, V: ContextValue<C>> {
+    operations: Operations<'a, C, V>,
+    validators: Vec<&'a dyn EntityValidator<C, V>>,
+}
+
+impl<'a, C: BoundedContext, V: ContextValue<C>> Scope<'a, C, V> {
+    pub fn new(validators: Vec<&'a dyn EntityValidator<C, V>>) -> Self {
+        Self { operations: BTreeMap::new(), validators }
+    }
+
+    pub fn register(&mut self, name: &str, operation: &'a dyn NamedOperation<C, V>) -> Result<(), DuplicateOperation> {
+        if self.operations.contains_key(name) { return Err(DuplicateOperation); }
+        self.operations.insert(name.to_string(), operation);
+        Ok(())
+    }
+}
+
+impl<'a, C: BoundedContext, V: ContextValue<C>> BoundedContextScope<C, V> for Scope<'a, C, V> {
+    fn operations(&self) -> &Operations<'_, C, V> { &self.operations }
+    fn validators(&self) -> &[&dyn EntityValidator<C, V>] { &self.validators }
+}
+
+/// Like Aggregate<TContext>.CreateInstance, capture the operation dictionary only.
+/// The model passed to the factory is neither retained nor passed to a validator.
+pub struct NamedAggregate<'a, C: BoundedContext, V: ContextValue<C>> {
+    operations: &'a Operations<'a, C, V>,
+}
+
+impl<'a, C: BoundedContext, V: ContextValue<C>> NamedAggregate<'a, C, V> {
+    pub fn create_instance(_model: &Model<V>, scope: &'a dyn BoundedContextScope<C, V>) -> Self {
+        Self { operations: scope.operations() }
+    }
+
+    pub fn operations(&self) -> &'a Operations<'a, C, V> { self.operations }
+    pub fn get(&self, name: &str) -> Option<&'a dyn NamedOperation<C, V>> { self.operations.get(name).copied() }
+}
+
+/// AggregateBusinessOperation's base implementation validates the supplied snapshot
+/// only. Even on success the resulting event has the *old* command and version.
+/// It is not a new command to append. Implement NamedOperation for custom behavior.
+pub struct ModelOperation<'a, C: BoundedContext, V: ContextValue<C>> {
+    validator: Option<&'a dyn OperationValidator<C, V>>,
+}
+
+impl<'a, C: BoundedContext, V: ContextValue<C>> ModelOperation<'a, C, V> {
+    pub fn new(validator: Option<&'a dyn OperationValidator<C, V>>) -> Self { Self { validator } }
+}
+
+impl<'a, C: BoundedContext, V: ContextValue<C>> NamedOperation<C, V> for ModelOperation<'a, C, V> {
+    fn handle(&self, model: &Model<V>, _command: &Command, _scope: &dyn BoundedContextScope<C, V>) -> AggregateResult<V> {
+        let validator = match self.validator {
+            Some(validator) => validator,
+            None => return commit(model, model, Rules::skip(), Rules::skip()),
+        };
+        let check = |old: &Model<V>, _: &Model<V>| {
+            if validator.validate_model(old) { return Check::Pass; }
+            let name = validator.name();
+            let label = if name.trim().is_empty() { "unknown" } else { name };
+            Check::Block(format!("Model validation failed by {}", label))
+        };
+        commit(model, model, Rules::one(&check), Rules::skip())
+    }
+}

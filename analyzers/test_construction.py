@@ -7,7 +7,8 @@ from contextlib import redirect_stdout, redirect_stderr
 
 from parity.decisions import CLIENT, JOINT, NEGATIVE, TERMINALS, inventory
 from .__main__ import main
-from .domain import analyze
+from .domain import analyze, inspect_source
+from .syntax import Source
 
 
 def cli(path, suite):
@@ -117,6 +118,42 @@ def scan(body):
 
 
 class Construction(unittest.TestCase):
+    def test_legacy_is_not_a_terminal_or_a_specification_severity_error(self):
+        code = HEADER + '''use dtf_seedworks::legacy::{self as old, validate_command as run};
+            impl OrderAggregate for A {
+                fn save(&self) -> R<V> { let r = run(a,b,rules); r.unwrap() }
+            }
+            pub fn post(op:&dyn old::NamedOperation<C,V>) -> R<V> { op.handle(a,b,c) }
+            fn helper() -> R<V> { run(a,b,&[]).expect("rules") }
+            pub fn wrapped() -> Result<R<V>, E> { run(a,b,rules) }
+            fn private() -> Result<R<V>, E> { let f = run; f(a,b,rules) }
+            pub fn deferred() { let f = || run(a,b,rules); }
+            pub fn hidden() -> R<V> {
+                let _ = old::ModelOperation::new(None).handle(a,b,c);
+                Op::commit(a,b).validate_command(&rule).without_state_assertions()
+            }'''
+        report = inspect_source(Source(code.encode()), domain_project=True)
+        self.assertEqual(report['gaps'], [])
+        self.assertEqual([(r['operation'], r['command']) for r in report['operations']], [('hidden', ['rule'])])
+        self.assertEqual([(d['operation'], d['id']) for d in report['diagnostics']], [
+            ('A::save', 'QG017'), ('A::save', 'QG023'), ('post', 'QG017'), ('post', 'QG023'),
+            ('helper', 'QG023'), ('wrapped', 'QG007'), ('wrapped', 'QG023'), ('private', 'QG023'),
+            ('deferred', 'QG023'), ('hidden', 'QG023')])
+
+    def test_only_product_decisions_in_the_selected_domain(self):
+        code = '''use dtf_seedworks::legacy::*;
+            #[test] fn control() { validate_command(a,b,c); }
+            #[cfg(test)] mod more { fn run() { dtf_seedworks::legacy::validate_command(a,b,c); } }
+            pub fn register() {
+                let op = ModelOperation::new(None); scope.register(name,&op);
+                let route = NamedAggregate::create_instance(model,scope); route.get(name);
+                let rules = [Specification::State(&rule), Specification::Command(&gate)];
+                let validate_command = other; validate_command(model,model,&rules);
+            }'''
+        self.assertEqual(inspect_source(Source(code.encode()), domain_project=True),
+                         {'diagnostics': [], 'operations': [], 'gaps': []})
+        self.assertEqual(analyze(b'fn probe(){dtf_seedworks::legacy::validate_command(a,b,c);}')['diagnostics'], [])
+
     def test_expand_early_returns_match_and_if_but_not_nested_lambda(self):
         report = scan('''type Decision = R<Field>;
         impl BusinessAggregate for A {

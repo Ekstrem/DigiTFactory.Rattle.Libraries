@@ -1,0 +1,15 @@
+#![dialect(Rust)]
+use dtf_seedworks::{BusinessOperationSpecification, BusinessOperationValidator, Model, SpecificationFailure};
+use dtf_seedworks::legacy::Specification;
+use dtf_serialization::Scalar;
+
+struct CommandOnly;
+impl BusinessOperationSpecification<Scalar> for CommandOnly {
+    fn is_satisfied_by(&self, _: &Model<Scalar>, _: &Model<Scalar>) -> bool { true }
+    fn failure(&self) -> SpecificationFailure { SpecificationFailure::Exception("stop".to_string()) }
+}
+impl BusinessOperationValidator<Scalar> for CommandOnly {}
+
+pub fn probe() -> Specification<'static, Scalar> {
+    Specification::State(&CommandOnly) // reject
+}

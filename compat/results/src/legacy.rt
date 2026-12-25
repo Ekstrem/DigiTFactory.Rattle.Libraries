@@ -1,0 +1,143 @@
+//! External client of the five opt-in legacy contracts. No storage or publisher.
+use super::{Number, Probe, inspect, inspect_pair, models};
+use dtf_seedworks::legacy::{BoundedContextScope, EmptySpecifications, ModelOperation, NamedAggregate,
+    NamedOperation, Scope, Specification, validate_command};
+use dtf_seedworks::{AggregateOperation, AggregateResult, BoundedContext, Command, Context, ContextModel,
+    ContextValue, EntityValidator, Guid, Model, ModelValidator, OperationValidator, ValueObject, Values};
+use std::cell::Cell;
+
+struct Counts;
+impl BoundedContext for Counts { fn description() -> Context { Number::context() } }
+impl ContextValue<Counts> for Number {}
+
+fn specifications(old: &Model<Number>, next: &Model<Number>) {
+    use Specification::{Command, State};
+    let calls = Cell::new(0);
+    let failures = Cell::new(0);
+    let rule = |index, reason, result| Probe { index, reason, result, calls: &calls, failures: &failures };
+    let a = rule(1, "a", 'W');
+    let b = rule(2, "b", 'W');
+    let c = rule(3, "c", 'W');
+    let d = rule(4, "d", 'W');
+    let stop_c = rule(3, "c", 'E');
+    let stop_d = rule(4, "d", 'E');
+    let run = |label: &str, specs: &[Specification<'_, Number>], failed: i32| {
+        let result = validate_command(old, next, specs).unwrap();
+        let trace = match calls.replace(0) {
+            12 => "ab", 34 => "cd", 2143 => "badc", 1234 => "abcd", 1133 => "aacc",
+            _ => panic!("wrong legacy evaluation trace"),
+        };
+        assert_eq!(failures.replace(0), failed);
+        for reason in result.reasons() { assert_eq!(reason.len(), 1); }
+        println!("{}|{}|{}", label, trace, inspect(&result));
+    };
+    run("validators", &[Command(&rule(1, "a", 'P')), Command(&rule(2, "b", 'P'))], 0);
+    run("assertions", &[State(&c), State(&d)], 34);
+    run("mixed", &[State(&d), Command(&b), State(&c), Command(&a)], 2143);
+    run("blocked", &[State(&stop_c), Command(&rule(1, "a", 'E')), State(&stop_d), Command(&b)], 12);
+    run("state-error", &[State(&stop_c), Command(&a), State(&stop_d), Command(&rule(2, "b", 'P'))], 134);
+    run("repeat", &[State(&c), Command(&a), Command(&a), State(&c)], 1133);
+    assert!(matches!(validate_command(old, next, &[]), Err(EmptySpecifications)));
+    println!("empty|rejected");
+}
+
+struct Gate {
+    label: &'static str,
+    calls: Cell<i32>,
+    reads: Cell<i32>,
+    last: Cell<i64>,
+}
+impl Gate {
+    fn new(label: &'static str) -> Self {
+        Self { label, calls: Cell::new(0), reads: Cell::new(0), last: Cell::new(0) }
+    }
+}
+impl ModelValidator<Counts, Number> for Gate {
+    fn validate_model(&self, model: &dyn ContextModel<Counts, Guid, Number>) -> bool {
+        self.calls.set(self.calls.get() + 1);
+        self.last.set(model.version());
+        self.label == "Gate" && model.version() == 93
+    }
+}
+impl OperationValidator<Counts, Number> for Gate {
+    fn name(&self) -> &str {
+        assert!(self.calls.get() > 0);
+        self.reads.set(self.reads.get() + 1);
+        self.label
+    }
+}
+
+struct Unexpected;
+impl ModelValidator<Counts, Number> for Unexpected {
+    fn validate_model(&self, _: &dyn ContextModel<Counts, Guid, Number>) -> bool { panic!("unexpected entity validation") }
+}
+impl EntityValidator<Counts, Number> for Unexpected {}
+
+struct Custom<'a> {
+    caller: &'a dyn BoundedContextScope<Counts, Number>,
+    calls: Cell<i32>,
+}
+impl<'a> NamedOperation<Counts, Number> for Custom<'a> {
+    fn handle(&self, model: &Model<Number>, input: &Command, scope: &dyn BoundedContextScope<Counts, Number>)
+        -> AggregateResult<Number>
+    {
+        self.calls.set(self.calls.get() + 1);
+        assert!(std::ptr::eq(scope.operations(), self.caller.operations()));
+        let (old, next) = models();
+        assert_eq!(model, &old);
+        assert_eq!(input, next.command());
+        let candidate = model.candidate(input.clone()).with("n", Some(Number(23)));
+        AggregateOperation::commit(model, &candidate).without_validation()
+    }
+}
+
+fn dispatch(old: &Model<Number>, next: &Model<Number>) {
+    let other = Scope::new(vec![&Unexpected]);
+    let custom = Custom { caller: &other, calls: Cell::new(0) };
+    let gate = Gate::new("Gate");
+    let blank = Gate::new("");
+    let spaces = Gate::new("  ");
+    let plain = ModelOperation::new(None);
+    let checked = ModelOperation::new(Some(&gate));
+    let unnamed = ModelOperation::new(Some(&blank));
+    let mut scope = Scope::new(vec![&Unexpected]);
+    scope.register("free", &plain).unwrap();
+    scope.register("gate", &checked).unwrap();
+    scope.register("blank", &unnamed).unwrap();
+    scope.register("custom", &custom).unwrap();
+    let aggregate = NamedAggregate::create_instance(old, &scope);
+    assert!(std::ptr::eq(aggregate.operations(), scope.operations()));
+    let lookup = if aggregate.get("missing").is_some() { "found" } else { "missing" };
+    println!("scope|{}|{}|{}", aggregate.operations().len(), scope.validators().len(), lookup);
+    let run = |label: &str, op: &dyn NamedOperation<Counts, Number>, model: &Model<Number>, validator: Option<&Gate>| {
+        let unrelated = Command { name: "Unused".to_string(), subject: "other".to_string(),
+            version: 222, correlation_token: [9; 16] };
+        let result = op.handle(model, &unrelated, &other);
+        let calls = match validator {
+            Some(check) => {
+                assert_eq!(check.last.get(), model.key().version);
+                assert_eq!(check.reads.replace(0), if result.event().is_some() { 0 } else { 1 });
+                check.calls.replace(0)
+            }
+            None => 0,
+        };
+        println!("{}|{}|{}:{}|{}|{}", label, calls, result.before().key().version, result.candidate().key().version,
+            result.changes().len(), inspect_pair(&result, model, model, &Values::new()));
+    };
+    let op = aggregate.get("gate").unwrap();
+    run("free", aggregate.get("free").unwrap(), next, None);
+    run("allowed", op, next, Some(&gate));
+    run("denied", op, old, Some(&gate));
+    run("again", op, next, Some(&gate));
+    run("blank", aggregate.get("blank").unwrap(), next, Some(&blank));
+    run("spaces", &ModelOperation::new(Some(&spaces)), old, Some(&spaces));
+    let result = aggregate.get("custom").unwrap().handle(old, next.command(), &other);
+    println!("custom|{}|{}:{}|{}|{}", custom.calls.get(), result.before().key().version,
+        result.candidate().key().version, result.changes().len(), inspect(&result));
+}
+
+pub fn print_legacy() {
+    let (old, next) = models();
+    specifications(&old, &next);
+    dispatch(&old, &next);
+}
