@@ -117,7 +117,8 @@ pub fn columns_migration_rejects_schema_drift_without_altering_rows(dsn: &str) {
         let create = format!(r#"CREATE TABLE {} ("Amount" {}, "Version" bigint NOT NULL, "Id" uuid {})"#, table, payload, key);
         db.query(&create, &[]).unwrap();
         let input = if name == "Generated" { "DEFAULT" } else { "'7'" };
-        db.query(&format!("INSERT INTO {} VALUES ({},42,gen_random_uuid())", table, input), &[]).unwrap();
+        let insert = format!(r#"INSERT INTO {} ("Amount","Version","Id") VALUES ({},42,gen_random_uuid())"#, table, input);
+        db.query(&insert, &[]).unwrap();
         let spec = Layout { fields: vec![field("Amount", Kind::I32, false)], search: None, stop: None };
         let mut store = ColumnStore::new(Client::connect(dsn).unwrap(), "LayoutChecks", name, spec).unwrap();
         assert_eq!(store.migrate(), Err(Error::Migration));
