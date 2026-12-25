@@ -155,14 +155,30 @@ fn command_and_query_posts_use_distinct_ports() {
     }).unwrap();
 }
 
+use dtf_seedworks::{Guid, Page, ReadRepository};
 use dtf_testing::{View, WebApplication, WebApplicationFactory, WebRequest, WebResponse};
 use journal_api::Api;
 use std::sync::mpsc;
 use std::time::Duration;
 
+// Count actual reads: an unchanged projection alone cannot detect a second query.
+struct Meter {
+    inner: View<Field, i32>,
+    keys: Vec<Guid>,
+}
+
+impl ReadRepository<i32, FixtureError> for Meter {
+    fn get(&mut self, id: Guid, ct: &Cancellation) -> Result<Option<Row<i32>>, StoreError<FixtureError>> {
+        self.keys.push(id);
+        self.inner.get(id, ct)
+    }
+    fn page(&mut self, _: Page, _: &Cancellation) -> Result<Vec<Row<i32>>, StoreError<FixtureError>> { panic!("page") }
+    fn count(&mut self, _: &Cancellation) -> Result<u64, StoreError<FixtureError>> { panic!("count") }
+}
+
 // Transport glue only. Routing, authorization, body validation and the calls
 // to both controllers are in Journal.Api, not alternate handlers in the test.
-struct Host<'a>(Api<'a, Journal<Field>, View<Field, i32>, FixtureError>);
+struct Host<'a>(Api<'a, Journal<Field>, Meter, FixtureError>);
 
 impl WebApplication for Host<'_> {
     fn handle(&mut self, req: &WebRequest) -> WebResponse {
@@ -199,7 +215,7 @@ fn expect_failure(client: &mut WebApplicationFactory<Host<'_>>, method: &str, pa
 #[test]
 fn http_actor_rejects_empty_identities_and_forged_body_claims_before_clock() {
     let store = Mutex::new(Journal::<Field>::new());
-    let view = Mutex::new(amounts());
+    let view = Mutex::new(Meter { inner: amounts(), keys: Vec::new() });
     let queue = CommandQueue::<Field, FixtureError>::start(1,
         |_| panic!("write"), |_| panic!("project"), |_, _| panic!("report")).unwrap();
     {
@@ -220,7 +236,8 @@ fn http_actor_rejects_empty_identities_and_forged_body_claims_before_clock() {
     }
     queue.shutdown();
     assert_eq!(store.lock().unwrap().len(), 0);
-    assert!(view.lock().unwrap().rows().is_empty());
+    assert!(view.lock().unwrap().keys.is_empty());
+    assert!(view.lock().unwrap().inner.rows().is_empty());
 }
 
 fn reject_bad_requests(client: &mut WebApplicationFactory<Host<'_>>) {
@@ -257,14 +274,14 @@ fn http_record_and_find_enforce_grants_and_preserve_read_only_state() {
     assert_eq!(registry.resolve("POST", FIND).unwrap().route, Read::route());
     let id = [1; 16];
     let store = Arc::new(Mutex::new(Journal::<Field>::new()));
-    let view = Arc::new(Mutex::new(amounts()));
+    let view = Arc::new(Mutex::new(Meter { inner: amounts(), keys: Vec::new() }));
     let writer = store.clone();
     let worker = view.clone();
     let (sent, applied) = mpsc::channel();
     let queue = CommandQueue::start(4,
         move |e: &DomainEvent<Field>| writer.lock().unwrap().append(e),
         move |e| {
-            worker.lock().unwrap().apply(e)?;
+            worker.lock().unwrap().inner.apply(e)?;
             sent.send(e.command().version).unwrap();
             Ok(())
         },
@@ -281,7 +298,8 @@ fn http_record_and_find_enforce_grants_and_preserve_read_only_state() {
         let mut client = WebApplicationFactory::new(Host(api));
         reject_bad_requests(&mut client);
         assert_eq!(store.lock().unwrap().len(), 0);
-        assert!(view.lock().unwrap().rows().is_empty());
+        assert!(view.lock().unwrap().keys.is_empty());
+        assert!(view.lock().unwrap().inner.rows().is_empty());
 
         let result = client.request("POST", RECORD, Some(WRITE), NEW).unwrap();
         assert_eq!(result.status, 200);
@@ -291,19 +309,23 @@ fn http_record_and_find_enforce_grants_and_preserve_read_only_state() {
             version: 42, correlation_token: [42; 16] });
         // A successful HTTP write is not a projection barrier.
         assert_eq!(applied.recv_timeout(Duration::from_secs(5)).unwrap(), 42);
-        let before = view.lock().unwrap().rows().clone();
+        assert!(view.lock().unwrap().keys.is_empty());
+        let before = view.lock().unwrap().inner.rows().clone();
         assert_eq!(before.len(), 1);
         assert_eq!(before.get(&id), Some(&(42, 17)));
 
         let found = client.request("POST", FIND, Some(READ), FILTER).unwrap();
         assert_eq!(found.status, 200);
         assert_eq!(found.body, br#"{"amount":17,"version":42}"#.to_vec());
+        assert_eq!(view.lock().unwrap().keys, vec![id]);
         expect_failure(&mut client, "POST", FIND, Some(READ), br#"{"minimum":18}"#, 404);
+        assert_eq!(view.lock().unwrap().keys, vec![id, id]);
         expect_failure(&mut client, "POST", RECORD, Some(WRITE), br#"{"amount":0,"expected":42}"#, 400);
         expect_failure(&mut client, "POST", RECORD, Some(WRITE), NEW, 409);
         expect_failure(&mut client, "POST", RECORD, Some(WRITE), br#"{"amount":5,"expected":99}"#, 409);
         assert_eq!(store.lock().unwrap().load(id), Some(saved));
-        assert_eq!(view.lock().unwrap().rows(), &before);
+        assert_eq!(view.lock().unwrap().keys, vec![id, id]);
+        assert_eq!(view.lock().unwrap().inner.rows(), &before);
     }
     queue.shutdown();
     assert_eq!(stamp, 45); // No metadata created on any query, binding or authorization failure.
@@ -311,13 +333,13 @@ fn http_record_and_find_enforce_grants_and_preserve_read_only_state() {
     assert_eq!(decisions, vec![(42, Outcome::Success), (43, Outcome::Exception), (44, Outcome::Success)]);
     assert_eq!(store.lock().unwrap().len(), 1);
     assert!(matches!(applied.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
-    assert_eq!(view.lock().unwrap().rows().get(&id), Some(&(42, 17)));
+    assert_eq!(view.lock().unwrap().inner.rows().get(&id), Some(&(42, 17)));
 }
 
 #[test]
 fn http_health_observes_failure_and_recovery_without_command_access() {
     let store = Mutex::new(Journal::<Field>::new());
-    let view = Mutex::new(amounts());
+    let view = Mutex::new(Meter { inner: amounts(), keys: Vec::new() });
     let queue = CommandQueue::<Field, FixtureError>::start(1,
         |_| panic!("write"), |_| panic!("project"), |_, _| panic!("report")).unwrap();
     let mut calls = 0;
@@ -342,5 +364,6 @@ fn http_health_observes_failure_and_recovery_without_command_access() {
     queue.shutdown();
     assert_eq!(calls, 3);
     assert_eq!(store.lock().unwrap().len(), 0);
-    assert!(view.lock().unwrap().rows().is_empty());
+    assert!(view.lock().unwrap().keys.is_empty());
+    assert!(view.lock().unwrap().inner.rows().is_empty());
 }

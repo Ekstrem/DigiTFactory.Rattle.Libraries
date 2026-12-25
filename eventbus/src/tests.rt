@@ -623,6 +623,40 @@ fn projection_subscription_skips_failed_write_then_reports_observer_error() {
     assert_eq!(calls.get(), 1);
 }
 
+struct CountWriter { calls: i32, fail: bool }
+
+impl dtf_seedworks::EventWriter<Field, i32> for CountWriter {
+    fn save(&mut self, value: &DomainEvent<Field>) -> Result<(), i32> {
+        assert_eq!(value.recorded_key(), event().recorded_key());
+        self.calls += 1;
+        if self.fail { Err(42) } else { Ok(()) }
+    }
+}
+
+#[test]
+fn projected_publish_rejects_context_before_the_writer() {
+    let calls = Cell::new(0);
+    let mut handler = CountEventHandler { calls: &calls };
+    let mut writer = CountWriter { calls: 0, fail: false };
+    assert_eq!(crate::publish_projected(&Foreign, &mut writer, &mut handler, mismatch, &event()), Err(99));
+    assert_eq!(crate::publish_projected(&NextVersion, &mut writer, &mut handler, mismatch, &event()), Err(99));
+    assert_eq!((writer.calls, calls.get()), (0, 0));
+}
+
+#[test]
+fn projected_publish_uses_one_writer_then_one_projection() {
+    let calls = Cell::new(0);
+    let mut handler = CountEventHandler { calls: &calls };
+    let mut writer = CountWriter { calls: 0, fail: true };
+    assert_eq!(crate::publish_projected(&Local, &mut writer, &mut handler, mismatch, &event()), Err(42));
+    assert_eq!((writer.calls, calls.get()), (1, 0));
+    writer.fail = false;
+    for delivery in 1..=2 {
+        assert_eq!(crate::publish_projected(&Local, &mut writer, &mut handler, mismatch, &event()), Ok(vec![7]));
+        assert_eq!((writer.calls, calls.get()), (delivery + 1, delivery));
+    }
+}
+
 struct Lease(mpsc::Sender<i32>, i32);
 impl Drop for Lease {
     fn drop(&mut self) { self.0.send(self.1).unwrap(); }

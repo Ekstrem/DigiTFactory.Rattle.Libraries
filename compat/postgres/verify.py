@@ -46,14 +46,24 @@ def main(source, bindir, work):
                        env={**env, 'DTF_TEST_POSTGRES': connection}, check=True, timeout=60)
         passed(work / f'{suite}.trx', expected)
     print('PostgreSQL source OK: 5 original xUnit cases, none skipped', flush=True)
+    suite = 'EventBus.InMemory.Tests'
+    bus = source / 'Examples' / suite / f'DigiTFactory.Libraries.{suite}.csproj'
+    subprocess.run(['dotnet', 'test', bus, '-c', 'Release', '--no-build', '--no-restore',
+                    '--results-directory', work, '--logger', 'trx;LogFileName=bus.trx'], env=env, check=True, timeout=60)
+    passed(work / 'bus.trx', ['PublishAsync_WaitsForDurableHandler_ThenDispatchesProjection',
+                              'PublishAsync_DurableFailure_PropagatesAndSkipsProjection',
+                              'PublishAsync_DurableHandlerWithObserver_DeliversOnlyOnce'])
+    print('InMemory source OK: 3 original xUnit cases, none skipped', flush=True)
     dll = Path(__file__).parent / 'bin/Release/net10.0/Reference.dll'
     for command, marker in [(['dotnet', dll, 'seed'], 'EF seed OK'),
                             (['bazel-bin/compat/postgres/exchange'], 'Rattle exchange OK'),
-                            (['dotnet', dll, 'verify'], 'EF verify OK: Full ES correlation 42/93/miss, duplicate accepted and rolled back')]:
+                            (['dotnet', dll, 'verify'], 'EF verify OK: Full ES correlation 42/93/miss, duplicate accepted and rolled back'),
+                            (['dotnet', dll, 'composition'], 'EF composition OK')]:
         if subprocess.check_output(command, env=env, text=True, timeout=30).splitlines() != [marker]:
             raise ValueError(f'Expected {marker}')
     print('PostgreSQL exchange OK: EF -> Rattle -> EF; events, JSONB deltas, projections, snapshots and state v1')
     print('PostgreSQL source Full ES OK: GetByCorrelationToken 42/93/miss; same token on another ID accepted and rolled back')
+    print('PostgreSQL composition OK: missing rehydrator rejected; scoped stores 42/93; one shared bus, subscriber removed')
 
 
 if __name__ == '__main__':

@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-use dtf_seedworks::{BoundedContext, Context, DomainEvent, DomainEventHandler, EventBusProducer, EventObserver};
+use dtf_seedworks::{BoundedContext, Context, DomainEvent, DomainEventHandler, EventBusProducer, EventObserver, EventWriter};
 
 mod delivery;
 mod provider;
@@ -17,6 +17,22 @@ pub fn with_scope<S: 'static, T, E>(open: impl FnOnce() -> Result<S, E>,
 {
     let mut scope = open()?;
     apply(&mut scope)
+}
+
+/// Single-delivery composition: one required writer, one typed projection, no
+/// registry to forget to populate or accidentally reuse across requests.
+/// Unlike a raw bus, reject a foreign event before even calling the writer.
+/// After a successful write observer failures are diagnostics, never a retry signal.
+pub fn publish_projected<C: BoundedContext, V, E>(context: &C, writer: &mut dyn EventWriter<V, E>,
+    handler: &mut (impl DomainEventHandler<C> + EventObserver<V, E>), wrong_context: fn() -> E,
+    event: &DomainEvent<V>) -> Result<Vec<E>, E>
+{
+    if C::description() != event.context() { return Err(wrong_context()); }
+    let mut save = |value: &DomainEvent<V>| writer.save(value);
+    let mut bus = InMemoryBus::new();
+    bus.subscribe(Subscriber::Durable(&mut save));
+    bus.subscribe_projection(context, handler, wrong_context);
+    bus.publish_durable(event)
 }
 
 /// One binding per subscriber. A dual handler has an explicit legacy path.

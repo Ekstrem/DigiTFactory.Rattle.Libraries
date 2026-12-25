@@ -33,6 +33,10 @@ class Module:
         for item in walk(root):
             if item.type in ('attribute_item', 'inner_attribute_item') and text(item) != '#![dialect(Rust)]':
                 raise ValueError('Conditional or generated projection roles are not supported')
+            # An associated type (e.g. ReadCodec::Value) is not a module alias.
+            if (item.type == 'type_item' and item.parent.type == 'declaration_list'
+                    and item.parent.parent.type == 'impl_item' and field(item.parent.parent, 'trait')):
+                continue
             if item.type in ('mod_item', 'macro_definition', 'extern_crate_declaration', 'trait_item', 'type_item'):
                 raise ValueError('Use one flat projection module with direct implementations')
             if item.type in ('struct_item', 'impl_item', 'use_declaration') and item.parent != root:

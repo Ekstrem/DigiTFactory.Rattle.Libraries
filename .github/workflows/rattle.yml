@@ -117,6 +117,10 @@ jobs:
           "$py" -m analyzers.actor "$service/src/Journal.Api/Program.rt" --entry Program::dispatch
           "$py" -m analyzers.read_models "$service/src/Journal.InternalContracts/Record.rt" --context JournalContext --model RecordReadModel
           "$py" -m analyzers.projections postgres/src/live_projection.rt --context Counts --handler CountsEventHandler --value dtf_serialization::Scalar --error dtf_postgres::Error
+          "$py" -m analyzers.actions "$service/src/Journal.Api/Program.rt" --entry Program::dispatch
+          ../bazel query --output=streamed_jsonproto //postgres:all > "$RUNNER_TEMP/postgres.jsonl"
+          "$py" -m analyzers.composition postgres/src/liveprogram.rt "$RUNNER_TEMP/postgres.jsonl" --target //postgres:live_program --command deliver --query find --context Counts --handler CountsEventHandler --value dtf_serialization::Scalar --schema Composed --view ReadModel.ComposedCounts.Amount
+          "$py" -m analyzers.test_composition "$RUNNER_TEMP/postgres.jsonl"
           "$py" -m analyzers.layout parity/transitions/BC-Ledger/src/Ledger.Domain
           "$py" -m analyzers --require-context --require-operations parity/transitions/BC-Ledger/src/Ledger.Domain
           "$py" -m analyzers parity/transitions/BC-Ledger/src
@@ -128,7 +132,7 @@ jobs:
             analyzers.test_domain_types analyzers.test_factories analyzers.test_validators analyzers.test_layout analyzers.test_transitions analyzers.test_provider analyzers.test_infrastructure \
             analyzers.test_notifiers analyzers.test_adapters analyzers.test_field_ports analyzers.test_reachability \
             analyzers.test_application analyzers.test_handler_logic analyzers.test_query_ports analyzers.test_dto analyzers.test_actor \
-            analyzers.test_read_models analyzers.test_projections
+            analyzers.test_read_models analyzers.test_projections analyzers.test_actions analyzers.test_composition
       - name: Run native Rattle tests without proofs
         working-directory: dtf
         shell: bash
@@ -174,6 +178,7 @@ jobs:
             suite=${side}Repository.Postgres.Tests
             dotnet build -c Release "../source-dotnet/Examples/$suite/DigiTFactory.Libraries.$suite.csproj" -p:WarningsAsErrors=NU1603
           done
+          dotnet build -c Release ../source-dotnet/Examples/EventBus.InMemory.Tests/DigiTFactory.Libraries.EventBus.InMemory.Tests.csproj -p:WarningsAsErrors=NU1603
           dotnet build -c Release compat/postgres/Reference.csproj -p:DtfSource="$GITHUB_WORKSPACE/source-dotnet" -p:WarningsAsErrors=NU1603
       - name: Exercise Rattle repositories, concurrent writes and projections on isolated PostgreSQL
         working-directory: dtf

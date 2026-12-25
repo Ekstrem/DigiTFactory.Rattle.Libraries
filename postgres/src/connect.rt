@@ -1,8 +1,11 @@
 //! Bounded opening of a fresh libpq session on a trusted Unix socket. Never takes
 //! an operation or an existing Client. No SQL or uncertain outcome is replayable.
-use crate::{Client, dtf_pg_open_socket};
+use crate::{Client, Error, dtf_pg_open_socket};
+use crate::event::{EventLog, FullEventStore};
+use crate::read::{ReadCodec, ReadStore};
 use dtf_crosscutting::resilience::{Failure, Fault, Pipeline, Retry};
 use dtf_seedworks::Cancellation;
+use dtf_serialization::{Codec, Format, Serializer};
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,6 +18,13 @@ pub enum ConnectError {
     Failed { attempts: u32 },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenError {
+    Connection(ConnectError),
+    Store(Error),
+}
+
+#[derive(Clone, Copy)]
 pub struct ConnectPolicy {
     max_attempts: u32,
     first_delay: Duration,
@@ -42,6 +52,25 @@ impl ConnectPolicy {
     pub fn connect(&self, dsn: &str, ct: &Cancellation) -> Result<Client, ConnectError> {
         let endpoint = Endpoint::parse(dsn)?;
         self.open(&endpoint, &endpoint, ct)
+    }
+
+    /// Full Event Sourcing with the default migration provider. Only opening the
+    /// client is retryable. Neither factory performs migrations, reads or writes.
+    pub fn event_store<C: Codec>(&self, dsn: &str, schema: &str, codec: Serializer<C>, ct: &Cancellation)
+        -> Result<FullEventStore<Serializer<C>>, OpenError>
+    {
+        if codec.format() != Format::JsonEnvelope { return Err(OpenError::Store(Error::InvalidData)); }
+        let client = self.connect(dsn, ct).map_err(OpenError::Connection)?;
+        let log = EventLog::new(client, schema).map_err(OpenError::Store)?;
+        Ok(FullEventStore::new(log, codec))
+    }
+
+    /// A separate session for one projection or read scope. Never reuses the event store client.
+    pub fn read_store<C: ReadCodec>(&self, dsn: &str, schema: &str, table: &str, column: &str,
+        codec: C, ct: &Cancellation) -> Result<ReadStore<C>, OpenError>
+    {
+        let client = self.connect(dsn, ct).map_err(OpenError::Connection)?;
+        ReadStore::new(client, schema, table, column, codec).map_err(OpenError::Store)
     }
 
     /// Validate both trusted endpoints first. Only the first attempt uses primary;

@@ -1,0 +1,67 @@
+//! A separate consumer, not a local reimplementation of the composition root.
+use crate::live_flow::change;
+use dtf_postgres::Error;
+use dtf_postgres::connect::{ConnectError, ConnectPolicy, OpenError};
+use dtf_seedworks::{Cancellation, Model, ModelRepository, Row, StoreError};
+use dtf_serialization::{Format, ScalarCodec, Serializer};
+use live_program::{Number, deliver, find, open_view};
+use std::time::Duration;
+
+fn codec() -> Serializer<ScalarCodec> {
+    Serializer::create_default(ScalarCodec, ScalarCodec::registry().unwrap())
+}
+
+pub fn composition_policy_rejects_bad_inputs_before_use(dsn: &str) {
+    let policy = ConnectPolicy::new(2, Duration::from_millis(5)).unwrap();
+    let bad = Serializer::new(ScalarCodec, ScalarCodec::registry().unwrap(), Format::MessagePack);
+    let ct = Cancellation::new();
+    assert_eq!(policy.event_store("", "Bad", bad, &ct).err(), Some(OpenError::Store(Error::InvalidData)));
+    assert_eq!(policy.event_store(dsn, "Bad;", codec(), &ct).err(), Some(OpenError::Store(Error::InvalidIdentifier)));
+    assert_eq!(policy.read_store(dsn, "Only", "Counts", "Id", Number, &ct).err(), Some(OpenError::Store(Error::InvalidIdentifier)));
+    assert_eq!(open_view(&policy, "", &ct).err(), Some(OpenError::Connection(ConnectError::InvalidDsn)));
+    ct.cancel();
+    assert_eq!(find(&policy, dsn, [1; 16], &ct), Err(StoreError::Cancelled));
+    let decision = change(&Model::empty([1; 16]), 42, 10, 4);
+    assert_eq!(deliver(&policy, dsn, decision.event().unwrap(), &ct),
+        Err(OpenError::Connection(ConnectError::Cancelled { attempts: 0 })));
+}
+
+pub fn composition_rejects_failed_save_and_keeps_projection_errors(dsn: &str) {
+    let ct = Cancellation::new();
+    let policy = ConnectPolicy::new(2, Duration::from_millis(5)).unwrap();
+    let id = [1; 16];
+    let decision = change(&Model::empty(id), 42, 11, 12);
+    let event = decision.event().unwrap();
+    let missing = Error::Server(*b"42P01");
+    // Neither opening the stores nor delivering an event is a migration.
+    assert_eq!(deliver(&policy, dsn, event, &ct), Err(OpenError::Store(missing)));
+    let mut writer = policy.event_store(dsn, "Composed", codec(), &ct).unwrap();
+    writer.log().migrate().unwrap();
+    assert_eq!(find(&policy, dsn, id, &ct), Err(StoreError::Backend(missing)));
+    assert_eq!(deliver(&policy, dsn, event, &ct), Ok(vec![missing]));
+    assert_eq!(writer.by_correlation([11; 16], &ct), Ok(Some(decision.candidate().clone())));
+    open_view(&policy, dsn, &ct).unwrap().migrate().unwrap();
+    assert_eq!(deliver(&policy, dsn, event, &ct), Err(OpenError::Store(Error::Conflict)));
+    assert_eq!(find(&policy, dsn, id, &ct), Ok(None));
+    assert_eq!(writer.log().count(id), Ok(1));
+}
+
+pub fn composition_reads_committed_projection_without_writing_history(dsn: &str) {
+    let ct = Cancellation::new();
+    let policy = ConnectPolicy::new(2, Duration::from_millis(5)).unwrap();
+    let id = [2; 16];
+    let mut writer = policy.event_store(dsn, "Composed", codec(), &ct).unwrap();
+    writer.log().migrate().unwrap();
+    open_view(&policy, dsn, &ct).unwrap().migrate().unwrap();
+    let first = change(&Model::empty(id), 42, 12, 17);
+    let second = change(first.candidate(), 50, 13, 17);
+    let third = change(second.candidate(), 93, 14, 23);
+    assert!(second.event().unwrap().changes().is_empty());
+    for (decision, expected) in [(&first, 17), (&second, 17), (&third, 23)] {
+        assert_eq!(deliver(&policy, dsn, decision.event().unwrap(), &ct), Ok(Vec::new()));
+        let version = decision.candidate().key().version;
+        assert_eq!(find(&policy, dsn, id, &ct), Ok(Some(Row { id, version, data: expected })));
+    }
+    assert_eq!(writer.history(id, &ct), Ok(vec![first.candidate().clone(), second.candidate().clone(), third.candidate().clone()]));
+    assert_eq!(writer.log().count(id), Ok(3));
+}

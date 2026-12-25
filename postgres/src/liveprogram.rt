@@ -1,0 +1,82 @@
+#![dialect(Rust)]
+
+//! Minimal synchronous Full ES composition root, not an HTTP server or a queue.
+use dtf_postgres::Error;
+use dtf_postgres::connect::{ConnectError, ConnectPolicy, OpenError};
+use dtf_postgres::read::{ReadCodec, ReadStore};
+use dtf_seedworks::{BoundedContext, Cancellation, Context, DomainEvent, DomainEventHandler, EventObserver,
+    Guid, ReadModelStore, ReadRepository, Row, StoreError, ValueObject};
+use dtf_serialization::{Scalar, ScalarCodec, Serializer};
+
+struct Counts;
+impl BoundedContext for Counts {
+    fn description() -> Context { Scalar::context() }
+}
+
+pub struct Number;
+impl ReadCodec for Number {
+    type Value = i32;
+    fn encode(&self, value: &i32) -> Result<String, Error> { Ok(value.to_string()) }
+    fn decode(&self, value: &str) -> Result<i32, Error> { value.parse().map_err(|_| Error::InvalidData) }
+}
+
+pub fn open_view(policy: &ConnectPolicy, dsn: &str, ct: &Cancellation) -> Result<ReadStore<Number>, OpenError> {
+    policy.read_store(dsn, "ReadModel", "ComposedCounts", "Amount", Number, ct)
+}
+
+fn read_error(error: OpenError) -> StoreError<Error> {
+    match error {
+        OpenError::Connection(ConnectError::Cancelled { .. }) => StoreError::Cancelled,
+        OpenError::Connection(_) => StoreError::Backend(Error::Connect),
+        OpenError::Store(cause) => StoreError::Backend(cause),
+    }
+}
+
+pub fn find(policy: &ConnectPolicy, dsn: &str, id: Guid, ct: &Cancellation)
+    -> Result<Option<Row<i32>>, StoreError<Error>>
+{
+    let mut view = open_view(policy, dsn, ct).map_err(read_error)?;
+    view.get(id, ct)
+}
+
+fn backend(error: StoreError<Error>) -> Error {
+    match error { StoreError::Backend(cause) => cause, _ => Error::InvalidData }
+}
+
+struct CountsEventHandler {
+    policy: ConnectPolicy,
+    dsn: String,
+}
+
+impl DomainEventHandler<Counts> for CountsEventHandler {}
+impl EventObserver<Scalar, Error> for CountsEventHandler {
+    fn on_next(&mut self, event: &DomainEvent<Scalar>) -> Result<(), Error> {
+        // The command is already committed: the caller's cancellation cannot undo it.
+        let ct = Cancellation::new();
+        ::dtf_eventbus::with_scope(|| open_view(&self.policy, &self.dsn, &ct).map_err(read_error).map_err(backend), |view| {
+            let previous = view.get(event.id(), &ct).map_err(backend)?;
+            let version = previous.as_ref().map(|row| row.version).unwrap_or(0);
+            if version >= event.command().version { return Ok(()); }
+            if version != event.version() { return Err(Error::Conflict); }
+            let data = match event.changes().get("count") {
+                Some(Some(Scalar::Int(value))) => *value,
+                None => previous.ok_or(Error::InvalidData)?.data,
+                _ => return Err(Error::InvalidData),
+            };
+            view.upsert_if_newer(Row { id: event.id(), version: event.command().version, data }, &ct).map_err(backend)?;
+            Ok(())
+        })
+    }
+}
+
+fn wrong_context() -> Error { Error::WrongContext }
+
+pub fn deliver(policy: &ConnectPolicy, dsn: &str, event: &DomainEvent<Scalar>, ct: &Cancellation)
+    -> Result<Vec<Error>, OpenError>
+{
+    let registry = ScalarCodec::registry().map_err(|e| OpenError::Store(Error::Serialization(e)))?;
+    let codec = Serializer::create_default(ScalarCodec, registry);
+    let mut store = policy.event_store(dsn, "Composed", codec, ct)?;
+    let mut handler = CountsEventHandler { policy: *policy, dsn: dsn.to_string() };
+    ::dtf_eventbus::publish_projected(&Counts, &mut store, &mut handler, wrong_context, event).map_err(OpenError::Store)
+}

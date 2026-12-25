@@ -8,6 +8,7 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="$(DtfSource)/CommandRepository.Postgres/DigiTFactory.Libraries.CommandRepository.Postgres.csproj" />
+    <ProjectReference Include="$(DtfSource)/EventBus.InMemory/DigiTFactory.Libraries.EventBus.InMemory.csproj" />
     <ProjectReference Include="$(DtfSource)/ReadRepository.Postgres/DigiTFactory.Libraries.ReadRepository.Postgres.csproj" />
   </ItemGroup>
 </Project>

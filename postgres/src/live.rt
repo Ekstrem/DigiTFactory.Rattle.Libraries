@@ -10,6 +10,7 @@ mod live_strategy;
 mod live_connect;
 mod live_once;
 mod live_projection;
+mod live_composition;
 
 fn main() {
     let socket = std::env::var("DTF_TEST_PG_SOCKET").expect("missing isolated database socket");
@@ -134,4 +135,10 @@ fn main() {
     println!("ok postgres::scoped_subscription_drops_each_session_and_skips_failed_write");
     live_projection::scoped_replay_releases_failed_and_redundant_writes(&dsn);
     println!("ok postgres::scoped_replay_releases_failed_and_redundant_writes");
+    live_composition::composition_policy_rejects_bad_inputs_before_use(&dsn);
+    println!("ok postgres::composition_policy_rejects_bad_inputs_before_use");
+    live_composition::composition_rejects_failed_save_and_keeps_projection_errors(&dsn);
+    println!("ok postgres::composition_rejects_failed_save_and_keeps_projection_errors");
+    live_composition::composition_reads_committed_projection_without_writing_history(&dsn);
+    println!("ok postgres::composition_reads_committed_projection_without_writing_history");
 }

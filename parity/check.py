@@ -222,6 +222,29 @@ def report(cases, gates, diagnostics):
                 'eventbus::projection_scopes_release_before_success_or_failure_and_skip_failed_open'}) and
             "'--storage', source" in (ROOT / 'compat/analyzers/verify.py').read_text(encoding='utf-8') and
             (ROOT / 'compat/analyzers/StorageControls.cs').is_file(), 'Missing storage or subscription evidence')
+    actions = {'seedworks::command_request_consumes_input_once_and_preserves_a_failed_write',
+               'seedworks::query_request_distinguishes_no_row_from_read_failure',
+               'journal_integration_tests::http_actor_rejects_empty_identities_and_forged_body_claims_before_clock',
+               'journal_integration_tests::http_record_and_find_enforce_grants_and_preserve_read_only_state'}
+    projected = {k for k in native if k.startswith('eventbus::projected_publish_')}
+    wired = {k for k, path in postgres.items() if '/live_composition.rt#' in path}
+    inputs = 'postgres::composition_policy_rejects_bad_inputs_before_use'
+    delivery = projected | (wired - {inputs})
+    require(len(projected) == 2 and len(wired) == 3 and inputs in wired and actions <= native.keys() and
+            all(Counter(partial.get(n, [])[1:]) == Counter(keys) for n, keys in [
+                ('403', actions), ('404', wired), ('405', delivery), ('406', delivery | subscriptions | {subscribed})]),
+            'Missing API dispatch or composition controls')
+    for analyzer, controls in [('actions', ['journal_and_catalog', 'real_api_mutations', 'parser_boundaries_and_disguised_sites']),
+                               ('composition', ['graph', 'store_bindings', 'bus_and_receipt', 'projection_and_connection'])]:
+        tests = (ROOT / f'analyzers/test_{analyzer}.py').read_text(encoding='utf-8')
+        require((ROOT / f'analyzers/{analyzer}.py').is_file() and all(f'def test_{case}(' in tests for case in controls),
+                f'Missing {analyzer} analyzer controls')
+    verify_pg = (ROOT / 'compat/postgres/verify.py').read_text(encoding='utf-8')
+    originals = [k for k in mapped if k.startswith('PublishAsync_')]
+    require((ROOT / 'postgres/src/liveprogram.rt').is_file() and (ROOT / 'compat/postgres/Composition.cs').is_file()
+            and len(originals) == 3 and all(name in verify_pg for name in ['EF composition OK', 'EventBus.InMemory.Tests', *originals])
+            and 'await Composition.Check(' in (ROOT / 'compat/postgres/Program.cs').read_text(encoding='utf-8'),
+            'Missing source DI or InMemory check')
     once = {key for key, path in postgres.items() if '/live_once.rt#' in path}
     require(len(once) == 9 and Counter(partial.get('207', [])[1:]) == Counter(once)
             and 'bash postgres/live.sh bazel-bin/postgres/live ../source-dotnet' in workflow
@@ -247,6 +270,13 @@ def report(cases, gates, diagnostics):
             '//parity/dto:dto_clients', '//parity/actors:actor_clients', 'analyzers.test_dto', 'analyzers.test_actor',
             '//parity/read_models:read_model_clients', '//parity/projections:projection_clients',
             'analyzers.test_read_models', 'analyzers.test_projections', 'compat/analyzers/verify.py ../source-dotnet',
+            'analyzers.test_actions analyzers.test_composition',
+            '-m analyzers.actions "$service/src/Journal.Api/Program.rt" --entry Program::dispatch',
+            'query --output=streamed_jsonproto //postgres:all > "$RUNNER_TEMP/postgres.jsonl"',
+            '-m analyzers.composition postgres/src/liveprogram.rt "$RUNNER_TEMP/postgres.jsonl" --target //postgres:live_program '
+            '--command deliver --query find --context Counts --handler CountsEventHandler --value dtf_serialization::Scalar '
+            '--schema Composed --view ReadModel.ComposedCounts.Amount', '-m analyzers.test_composition "$RUNNER_TEMP/postgres.jsonl"',
+            'dotnet build -c Release ../source-dotnet/Examples/EventBus.InMemory.Tests/DigiTFactory.Libraries.EventBus.InMemory.Tests.csproj',
             '-m analyzers.read_models "$service/src/Journal.InternalContracts/Record.rt" --context JournalContext --model RecordReadModel',
             '-m analyzers.projections postgres/src/live_projection.rt --context Counts --handler CountsEventHandler '
             '--value dtf_serialization::Scalar --error dtf_postgres::Error',
@@ -411,6 +441,12 @@ def report(cases, gates, diagnostics):
         f'В Rattle [модели](read_models) — {len(views)} клиентов, [роли](projections) — {len(observers)}. '
         '[Подписка и replay](../postgres/src/live_projection.rt) проверяют выход из каждой сессии по PID. '
         'Это не проверка контейнера DI или всех транзитивных зависимостей обработчика.', '',
+        'QG-403–406: [действия](../analyzers/actions.py) и [подмены Journal](../analyzers/test_actions.py) проверяют '
+        'две ветки API. У отдельного [клиента PostgreSQL](../postgres/src/liveprogram.rt) проверяются '
+        '[прямые зависимости и вызовы](../analyzers/composition.py), [подмены](../analyzers/test_composition.py) и '
+        '[доставка](../postgres/src/live_composition.rt). Мутации исходников не входят в число компилируемых клиентов. '
+        'В .NET нет четырёх отдельных диагностик Roslyn. [Эталон DI](../compat/postgres/Composition.cs) читает историю и '
+        'проекцию после обмена EF → Rattle → EF. Отдельно проверяются три исходных xUnit InMemory по TRX.', '',
         '[SnapshotAfterN и StateOnly](../postgres/src/live_strategy.rt) добавляют проверки сверх исходного xUnit. '
         'В .NET на этой ревизии восстановление обеих стратегий не закончено. [Обмен с EF](../compat/postgres/Program.cs) '
         'проверяет исходные таблицы и новый явный контракт AggregateJson v1, а не несуществующий .NET-десериализатор агрегата. '

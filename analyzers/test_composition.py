@@ -1,0 +1,133 @@
+"""Exercise the PostgreSQL composition module and the graph separately and together."""
+
+import io
+import json
+import sys
+import unittest
+from contextlib import redirect_stdout, redirect_stderr
+from copy import deepcopy
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from . import composition
+from .test_dependencies import _attr, _crate, _lines
+
+
+TARGET = '//postgres:live_program'
+SOURCE = Path(__file__).resolve().parents[1] / 'postgres/src/liveprogram.rt'
+PROGRAM = SOURCE.read_text(encoding='utf-8')
+BUS = '//eventbus:dtf_eventbus'
+PG = '//postgres:dtf_postgres'
+DEPS = {BUS, PG, '//serialization:dtf_serialization', '//seedworks:dtf_seedworks',
+        '@rattle//library/core:core', '@rattle//library/std:std'}
+PARAMS = dict(command='deliver', query='find', context='Counts', handler='CountsEventHandler',
+              value='dtf_serialization::Scalar', schema='Composed', view='ReadModel.ComposedCounts.Amount')
+
+
+def run(rows, *extra):
+    out, err = io.StringIO(), io.StringIO()
+    with TemporaryDirectory() as temp, redirect_stdout(out), redirect_stderr(err):
+        file = Path(temp) / 'dump.jsonl'
+        file.write_text(''.join(_lines(rows)), encoding='utf-8')
+        flags = [opt for key, value in PARAMS.items() for opt in ('--' + key, value)]
+        code = composition.main([str(SOURCE), str(file), '--target', TARGET, *flags, *extra])
+    return code, out.getvalue(), err.getvalue()
+
+
+def check_query(rows):
+    # Execute on the actual Bazel query in CI, not a reconstruction from BUILD.
+    code, out, err = run(rows, '--json')
+    if code or err or json.loads(out)['diagnostics'] or {
+            name.replace('@@rattle+//', '@rattle//') for name in json.loads(out)['dependencies']} != DEPS:
+        raise ValueError('Unexpected product graph or wiring: ' + out + err)
+    for old, new, gate in [(BUS, '', 'QG405'), (PG, '', 'QG404'), (BUS, '//broker:dtf_eventbus', 'QG405'),
+                          ('', '@other//rabbitmq:client', 'QG405'), ('', '//service:other', 'QG405')]:
+        changed = deepcopy(rows)
+        edges = _attr(changed, TARGET)['stringListValue']
+        if old:
+            edges.remove(next(dep for dep in edges if dep.lstrip('@') == old))
+        if new:
+            edges.append(new)
+        code, out, err = run(changed, '--json')
+        if code != 1 or err or [d['id'] for d in json.loads(out)['diagnostics']] != [gate]:
+            raise ValueError(f'Expected {gate} for {old} -> {new}: {out}{err}')
+    bad = deepcopy(rows)
+    for target in (TARGET, TARGET + '.tests'):
+        _attr(bad, target, 'root')['stringValue'] = '//postgres:src/live_projection.rt'
+    for changed in (bad, [row for row in rows if row['rule']['name'].lstrip('@') != TARGET + '.tests']):
+        code, out, err = run(changed)
+        if code != 2 or out or not err:
+            raise ValueError('Substituted root or missing test companion accepted')
+
+
+class Composition(unittest.TestCase):
+    def mutate(self, gate, edits):
+        for before, after in edits:
+            with self.subTest(before=before, after=after):
+                self.assertEqual(PROGRAM.count(before), 1)
+                rows = composition.analyze(PROGRAM.replace(before, after).encode(), DEPS, **PARAMS)
+                self.assertEqual([d['id'] for d in rows], [gate])
+                self.assertEqual(rows[0]['severity'], 'error')
+                self.assertGreater(rows[0]['column'], 0)
+                self.assertTrue(rows[0]['help_uri'].endswith('/05-api.md#qg-' + gate[2:]))
+                self.assertTrue(rows[0]['formatted'].endswith(' | QG: ' + rows[0]['help_uri']))
+
+    def test_graph(self):
+        rows = _crate(TARGET, DEPS, 'src/liveprogram.rt') + _crate(PG, [], 'src/lib.rt')
+        check_query(rows)
+        self.assertIn('Composition OK:', run(rows)[1])
+        self.assertEqual(run(rows, '--query', 'other')[0], 2)
+        _attr(rows, TARGET)['stringListValue'].append('//bus:alias')
+        self.assertIn('error QG405:', run(rows)[1])
+
+    def test_compiled_program_and_explicit_aliases(self):
+        for text in (PROGRAM, PROGRAM.replace('ConnectPolicy', 'Policy').replace('ConnectError, Policy,',
+                     'ConnectError, ConnectPolicy as Policy,'), PROGRAM.replace('let mut store', 'let mut journal')
+                     .replace('&mut store', '&mut journal').replace('let mut view', 'let mut mv').replace('view.get(id', 'mv.get(id'),
+                     PROGRAM.replace('::dtf_eventbus::publish_projected', '::dtf_eventbus::/*RabbitMQ*/publish_projected')):
+            self.assertEqual(composition.analyze(text.encode(), DEPS, **PARAMS), [])
+
+    def test_store_bindings(self):
+        self.mutate('QG404', [('"Composed"', '"Other"'), ('"ComposedCounts"', '"Other"'),
+                              ('"Amount"', '"Version"'), ('"ReadModel"', '"Elsewhere"'),
+                              ('event_store(dsn,', 'event_store("untrusted",'), ('Number, ct)', 'Number, &Cancellation::new())'),
+                              ('codec, ct)?', 'codec, &Cancellation::new())?'), ('view.get(id, ct)', 'view.get([0; 16], ct)'),
+                              ('view.get(id, ct)', 'Ok(None)'), ('open_view(policy, dsn, ct)', 'open_view(policy, "", ct)'),
+                              ('Serializer::create_default', 'other::Serializer::create_default')])
+
+    def test_bus_and_receipt(self):
+        self.mutate('QG405', [('::dtf_eventbus::publish_projected', '::other::publish_projected'),
+                              ('::dtf_eventbus::publish_projected', 'crate::dtf_eventbus::publish_projected'),
+                              ('::dtf_eventbus::publish_projected', 'return ::dtf_eventbus::publish_projected'),
+                              ('use dtf_postgres::Error;', 'use dtf_postgres::Error; use rabbit_mq::Channel as C;'),
+                              ('struct Counts;', 'struct Counts; struct MassTransit;'),
+                              ('wrong_context, event).map_err(OpenError::Store)', 'wrong_context, event).or(Ok(Vec::new()))'),
+                              ('fn wrong_context() -> Error {', 'fn wrong_context() -> Error { let _x = ::dtf_eventbus::publish_projected;')])
+
+    def test_projection_and_connection(self):
+        self.mutate('QG406', [('(&Counts,', '(&Other,'), ('&mut store, &mut handler', '&mut other, &mut handler'),
+                              ('&mut handler, wrong_context', '&mut other, wrong_context'),
+                              ('wrong_context, event)', 'wrong_context, &event.clone())'),
+                              ('policy: *policy', 'policy: *other'), ('dsn: dsn.to_string()', 'dsn: String::new()'),
+                              ('impl DomainEventHandler<Counts>', 'impl DomainEventHandler<Other>'),
+                              ('::dtf_eventbus::with_scope', 'other::with_scope'),
+                              ('view.get(event.id(), &ct)', 'view.get([0; 16], &ct)'),
+                              ('view.upsert_if_newer', 'view.upsert'), ('|view| {', '|view| { return Ok(());'),
+                              ('id: event.id(), version:', 'id: [0; 16], version:'),
+                              ('&mut store, &mut handler', '&mutstore, &muthandler'),
+                              ('&self.policy, &self.dsn, &ct', '&self.policy, "", &ct')])
+
+    def test_untrusted_or_unlisted(self):
+        for extra in ('type Value = i32;', 'mod dtf_eventbus {}', 'use other as dtf_eventbus;', 'use dtf_seedworks::*;',
+                      'fn hidden() {}', '#[cfg(test)] fn hidden() {}', 'fn deliver() {}', 'struct OtherEventHandler;'):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                composition.analyze((PROGRAM + '\n' + extra).encode(), DEPS, **PARAMS)
+        for field, wrong in [('schema', ''), ('view', 'Read.Amount'), ('value', ''), ('context', 'Bogus'),
+                             ('handler', 'Missing'), ('command', 'find'), ('query', 'absent')]:
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                composition.analyze(PROGRAM.encode(), DEPS, **{**PARAMS, field: wrong})
+
+
+if __name__ == '__main__':
+    check_query([json.loads(line) for line in Path(sys.argv[1]).read_text(encoding='utf-8').splitlines()])
+    print('Composition query OK: six direct dependencies, five edge substitutions and two malformed dumps rejected')
