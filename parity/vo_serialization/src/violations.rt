@@ -1,0 +1,80 @@
+#![dialect(Rust)]
+
+use dtf_seedworks::{Context, DomainEvent, Model, ValueObject, Values as Slots};
+use dtf_serialization::{Codec, Error, Format, Payload, Scalar, ScalarCodec};
+use dtf_serialization::json::{self, Json, JsonError, stringify as render};
+use std::collections::BTreeMap;
+use vo_inputs::raw;
+
+type Fields = Slots<Scalar>;
+
+fn flatten(fields: &Fields) -> Json {
+    Json::Object(fields.iter().map(|(key, slot)| (key.clone(), raw(slot))).collect())
+}
+
+pub fn vo_values(values: &Slots<Scalar>) -> Result<String, JsonError> {
+    json::stringify(&flatten(values))
+}
+
+pub fn vo_delta(event: &DomainEvent<Scalar>) -> Result<String, JsonError> {
+    dtf_serialization::json::stringify(&flatten(event.changes()))
+}
+
+pub fn vo_snapshot(model: &Model<Scalar>) -> Result<String, JsonError> {
+    let snapshot = Model::values(model);
+    render(&flatten(snapshot))
+}
+
+pub fn vo_renamed(input: &Fields) -> Result<String, JsonError> {
+    use dtf_serialization::json as wire;
+    let mirror = input;
+    let document = flatten(mirror);
+    wire::stringify(&document)
+}
+
+pub fn vo_manual(event: &DomainEvent<Scalar>) -> Result<String, JsonError> {
+    let amount = match event.changes().get("Amount") {
+        Some(Some(Scalar::Int(n))) => Json::Number(n.to_string()),
+        _ => Json::Null,
+    };
+    json::stringify(&amount)
+}
+
+pub struct Update { pub fields: Fields }
+pub fn vo_field(update: &Update) -> Result<String, JsonError> {
+    json::stringify(&flatten(&update.fields))
+}
+
+pub fn vo_iterator(model: &Model<Scalar>) -> Result<String, JsonError> {
+    let flat = model.values().values().map(raw).collect();
+    json::stringify(&Json::Array(flat))
+}
+
+pub fn vo_insert(event: &DomainEvent<Scalar>) -> Result<String, JsonError> {
+    let mut fields = BTreeMap::new();
+    for (name, value) in event.changes() {
+        fields.insert(name.clone(), raw(value));
+    }
+    json::stringify(&Json::Object(fields))
+}
+
+pub fn vo_function_alias(model: &Model<Scalar>) -> Result<String, JsonError> {
+    let emit = render;
+    emit(&flatten(model.values()))
+}
+
+#[derive(Clone, PartialEq)]
+pub struct Count { pub amount: i32 }
+impl ValueObject for Count {
+    fn context() -> Context { Context { name: "Counts", microservice_version: 1 } }
+}
+pub fn vo_member(value: &Count) -> Result<String, JsonError> {
+    json::stringify(&Json::Number(value.amount.to_string()))
+}
+
+pub fn vo_payload(value: &Scalar) -> Result<String, Error> {
+    match ScalarCodec.encode(value, Format::JsonEnvelope)? {
+        Payload::Json(data) => json::stringify(&data).map_err(Error::Json),
+        _ => Err(Error::Payload),
+    }
+}

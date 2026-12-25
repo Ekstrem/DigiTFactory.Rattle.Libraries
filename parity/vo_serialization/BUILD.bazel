@@ -1,0 +1,19 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "vo_inputs",
+    root = "src/clean/inputs.rt",
+    srcs = ["src/clean/inputs.rt"],
+    deps = ["@rattle//library/std", "//seedworks:dtf_seedworks", "//serialization:dtf_serialization"],
+    testonly = True,
+    tags = ["manual"],
+)
+
+rattle_library(
+    name = "vo_clients",
+    root = "src/violations.rt",
+    srcs = ["src/violations.rt"],
+    deps = ["@rattle//library/std", "//seedworks:dtf_seedworks", "//serialization:dtf_serialization", ":vo_inputs"],
+    testonly = True,
+    tags = ["manual"],
+)

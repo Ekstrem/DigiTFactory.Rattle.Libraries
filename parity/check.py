@@ -39,8 +39,11 @@ from live import live_tests
 from native import ROOT, native_tests
 from shape import ORIGINS, inventory as shape_probes
 from specifications import inventory as analyzer_probes
+import stores
 import suites
 import validators
+import vo_serialization
+import writeback
 
 
 REV = '86813b39ba50c00189b926cfbf6f0d57c764bc05'
@@ -149,6 +152,7 @@ def report(cases, gates, diagnostics):
     contracts, principals = dto.inventory(), actors.inventory()
     views, observers = read_models.inventory(), projections.inventory()
     outside, duplicates = invariants.inventory(), interfaces.inventory()
+    bindings, writes, vo_json = stores.inventory(), writeback.inventory(), vo_serialization.inventory()
     typed = {key: kind for key, (numbers, kind, _) in probes.items() if '201' in numbers}
     require(Counter(typed.values()) == {'допуск': 2, 'отказ': 8}
             and all(partial.get('201', [])[1:].count('compile::' + key) == 1 for key in typed),
@@ -156,7 +160,7 @@ def report(cases, gates, diagnostics):
     for group in (shape_probes(), identity.inventory(), suites.inventory(), decisions.inventory(),
                   resilience.inventory(), delivery, types, members, models, results, rules, modules, registration, ports,
                   decorators, buses, fields, paths, handlers, logic, readers, contracts, principals, views, observers,
-                  outside, duplicates):
+                  outside, duplicates, bindings, writes, vo_json):
         require(not (clients.keys() & group.keys()), 'Duplicate analyzer clients')
         clients.update(group)
     identity_gates = {}
@@ -263,6 +267,9 @@ def report(cases, gates, diagnostics):
             '--contract "$service/trace.json" --log "$RUNNER_TEMP/native.log"' in workflow,
             'Missing Journal trace contract, analyzer or native results')
     for analyzer, controls in [('trace', ['journal_links', 'routes_and_responses', 'delta_and_view', 'native_evidence']),
+                               ('stores', ['compiled_clients', 'live_program', 'cli']),
+                               ('writeback', ['compiled_clients', 'live_projectors', 'scoped_mutations', 'delegation_is_not_a_name_test']),
+                               ('vo_serialization', ['compiled_clients', 'warning_free_cli', 'untrusted_call_is_not_an_envelope']),
                                ('invariants', ['compiled_clients', 'only_direct_domain_is_exempt', 'missing_command_is_not_a_pass']),
                                ('interfaces', ['compiled_clients', 'platform_copies_still_match_real_traits', 'warning_cli']),
                                ('bearer', ['strict_host_and_different_policy', 'registration', 'protected_dispatch', 'warning_cli']),
@@ -302,6 +309,12 @@ def report(cases, gates, diagnostics):
             '//parity/interfaces:interface_clients', 'analyzers.test_interfaces',
             '-m analyzers.invariants parity/invariants/src/clean --command Adjust',
             '-m analyzers.interfaces parity/interfaces/src/clean --context Counts --deny-warnings',
+            '//parity/stores:store_clients', '//parity/writeback:writeback_clients', '//parity/vo_serialization:vo_clients',
+            'analyzers.test_stores', 'analyzers.test_writeback', 'analyzers.test_vo_serialization',
+            '-m analyzers.stores postgres/src/liveprogram.rt --event deliver --read open_view',
+            '-m analyzers.writeback postgres/src/liveprogram.rt --handler CountsEventHandler',
+            '-m analyzers.writeback postgres/src/live_flow.rt --entry persist_delta',
+            '-m analyzers.vo_serialization parity/vo_serialization/src/clean',
             '//parity/notifiers:notifier_clients', 'analyzers.test_notifiers',
             '//parity/adapters:adapter_clients', 'analyzers.test_adapters',
             '//parity/field_ports:field_clients', 'analyzers.test_field_ports',
@@ -385,6 +398,8 @@ def report(cases, gates, diagnostics):
             ('dto', contracts, {'допуск': 4, 'отказ': 9, 'предупреждение': 12}),
             ('actors', principals, {'допуск': 4, 'отказ': 12}),
             ('read_models', views, {'допуск': 5, 'отказ': 9}), ('projections', observers, {'допуск': 3, 'отказ': 9}),
+            ('stores', bindings, {'допуск': 10, 'отказ': 14}), ('writeback', writes, {'допуск': 5, 'отказ': 15}),
+            ('vo_serialization', vo_json, {'допуск': 9, 'отказ': 11}),
             ('handler_logic', logic, {'допуск': 10, 'отказ': 25}), ('query_ports', readers, {'допуск': 15, 'отказ': 20}),
             ('reachability', paths, {'допуск': 5, 'предупреждение': 7, 'не определено': 2})):
         suite = 'actor' if package == 'actors' else package
@@ -393,9 +408,14 @@ def report(cases, gates, diagnostics):
                 and (ROOT / 'analyzers' / f'test_{suite}.py').is_file(), f'Missing {package} clients or tests')
     for key, (numbers, _, _) in {**registration, **ports, **decorators, **buses, **fields, **paths,
                                  **handlers, **logic, **readers, **contracts, **principals, **views, **observers,
-                                 **outside, **duplicates}.items():
+                                 **outside, **duplicates, **bindings, **writes, **vo_json}.items():
         for number in numbers:
             require(partial.get(number, [])[1:].count('analyze::' + key) == 1, f'Missing QG-{number} witness: {key}')
+    protocol = {k for k in native if k.startswith('testing::delta_protocol_')}
+    delayed = 'postgres::delayed_projection_cannot_replace_a_newer_row'
+    require(len(protocol) == 5 and delayed in postgres and all(
+        delayed in partial.get(n, [])[1:] for n in ('305', '306')) and
+        protocol <= set(partial.get('305', [])[1:] + partial.get('306', [])[1:]), 'Missing delta protocol witnesses')
     for name, numbers in (
             ('query_response_preserves_the_public_columns_of_the_committed_view', ('205', '501')),
             ('http_actor_rejects_empty_identities_and_forged_body_claims_before_clock', ('209',)),
@@ -487,6 +507,10 @@ def report(cases, gates, diagnostics):
         '92 диагностики всех семи анализаторов. QG303 в .NET ищет `*ReadModel` с собственным свойством `Version`; '
         'QG304 смотрит только на маркер у `*EventHandler`, не на `IObserver` или `*EventConsumer`. '
         f'В Rattle [модели](read_models) — {len(views)} клиентов, [роли](projections) — {len(observers)}. '
+        f'[Подключения](stores) — {len(bindings)}, [запись проекций](writeback) — {len(writes)}, '
+        f'[сериализация VO](vo_serialization) — {len(vo_json)}. Один проектор может проверять два правила. '
+        f'Для [project_delta](../seedworks/src/repository.rt) — {len(protocol)} тестов и '
+        f'[чередование двух сессий на PostgreSQL]({postgres[delayed]}). '
         '[Подписка и replay](../postgres/src/live_projection.rt) проверяют выход из каждой сессии по PID. '
         'Это не проверка контейнера DI или всех транзитивных зависимостей обработчика.', '',
         'QG-403–406: [действия](../analyzers/actions.py) и [подмены Journal](../analyzers/test_actions.py) проверяют '
@@ -634,7 +658,8 @@ def report(cases, gates, diagnostics):
             if number in ('002', '003', '004', '005', '006', '007', '010', '011', '012', '013', '014', '015',
                           '016', '017', '020', '023', '024', '025',
                           '101', '102', '103', '104', '105', '106', '108', '109', '110', '111', '112',
-                          '201', '202', '203', '204', '205', '206', '209', '210', '211', '212', '213', '410', '501', '602', '603',
+                          '201', '202', '203', '204', '205', '206', '209', '210', '211', '212', '213',
+                          '301', '302', '303', '304', '305', '306', '311', '410', '501', '602', '603',
                           '607', '608', '609', '610', '611', '612', '613', '614', '615', '616', '619', '706', '707'):
                 kinds = {clients[name.removeprefix('analyze::')][1] for name in names if name.startswith('analyze::')}
                 expected = {'допуск', 'предупреждение' if number in ('108', '110', '205', '206', '501', '608') else 'отказ'}

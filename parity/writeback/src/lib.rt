@@ -1,0 +1,160 @@
+#![dialect(Rust)]
+
+use dtf_seedworks::{Cancellation, DomainEvent, ReadModelStore as Write, ReadRepository as Read,
+    Row, StoreError, project_delta as apply};
+use dtf_serialization::Scalar;
+
+type Update = Result<bool, StoreError<()>>;
+
+fn merge(previous: Option<i32>, event: &DomainEvent<Scalar>) -> Result<i32, ()> {
+    match event.changes().get("count") {
+        Some(Some(Scalar::Int(n))) => Ok(*n),
+        None => previous.ok_or(()),
+        _ => Err(()),
+    }
+}
+
+fn amount(old: Option<Row<i32>>, e: &DomainEvent<Scalar>) -> Result<i32, StoreError<()>> {
+    merge(old.map(|r| r.data), e).map_err(StoreError::Backend)
+}
+
+pub fn writeback_delegate<S: Read<i32, ()> + Write<i32, ()>>(s: &mut S, e: &DomainEvent<Scalar>, ct: &Cancellation) -> Update {
+    ::dtf_seedworks::project_delta(s, e, ct, merge)
+}
+
+pub fn writeback_alias<S: Write<i32, ()> + Read<i32, ()>>(mv: &mut S, delta: &DomainEvent<Scalar>, token: &Cancellation) -> Update {
+    apply(mv, delta, token, merge)
+}
+
+pub fn writeback_where<S>(s: &mut S, e: &DomainEvent<Scalar>, ct: &Cancellation) -> Update
+where S: Read<i32, ()> + Write<i32, ()>
+{
+    dtf_seedworks::project_delta(s, e, ct, merge)
+}
+
+pub fn writeback_direct<S: Read<i32, ()> + Write<i32, ()>>(s: &mut S, e: &DomainEvent<Scalar>, ct: &Cancellation) -> Update {
+    let old = s.get(e.id(), ct)?;
+    let v = old.as_ref().map(|r| r.version).unwrap_or(0);
+    if v >= e.command().version { return Ok(false); }
+    if v != e.version() { return Err(StoreError::Conflict); }
+    let data = amount(old, e)?;
+    s.upsert_if_newer(Row { id: e.id(), version: e.command().version, data }, ct)
+}
+
+pub fn writeback_reversed<S: Read<i32, ()> + Write<i32, ()>>(view: &mut S, event: &DomainEvent<Scalar>, token: &Cancellation) -> Update {
+    let previous = view.get(event.id(), token)?;
+    let current = previous.as_ref().map(|row| row.version).unwrap_or(0);
+    if event.command().version <= current { return Ok(false); }
+    if event.version() != current { return Err(StoreError::Conflict); }
+    view.upsert_if_newer(Row { data: amount(previous, event)?, version: event.command().version, id: event.id() }, token)
+}
+
+pub fn writeback_strict<S: Read<i32, ()> + Write<i32, ()>>(s: &mut S, e: &DomainEvent<Scalar>, ct: &Cancellation) -> Update {
+    let old = s.get(e.id(), ct)?;
+    let v = old.as_ref().map(|r| r.version).unwrap_or(0);
+    if v > e.command().version { return Ok(false); }
+    if v != e.version() { return Err(StoreError::Conflict); }
+    s.upsert_if_newer(Row { id: e.id(), version: e.command().version, data: amount(old, e)? }, ct)
+}
+
+pub fn writeback_inverted<S: Read<i32, ()> + Write<i32, ()>>(s: &mut S, e: &DomainEvent<Scalar>, ct: &Cancellation) -> Update {
+    let old = s.get(e.id(), ct)?;
+    let v = old.as_ref().map(|r| r.version).unwrap_or(0);
+    if v <= e.command().version { return Ok(false); }
+    if v != e.version() { return Err(StoreError::Conflict); }
+    s.upsert_if_newer(Row { id: e.id(), version: e.command().version, data: amount(old, e)? }, ct)
+}
+
+pub fn writeback_predecessor<S: Read<i32, ()> + Write<i32, ()>>(s: &mut S, e: &DomainEvent<Scalar>, ct: &Cancellation) -> Update {
+    let old = s.get(e.id(), ct)?;
+    let v = old.as_ref().map(|r| r.version).unwrap_or(0);
+    if v >= e.version() { return Ok(false); }
+    if v != e.version() { return Err(StoreError::Conflict); }
+    s.upsert_if_newer(Row { id: e.id(), version: e.command().version, data: amount(old, e)? }, ct)
+}
+
+pub fn writeback_sentinel<S: Read<i32, ()> + Write<i32, ()>>(s: &mut S, e: &DomainEvent<Scalar>, ct: &Cancellation) -> Update {
+    let old = s.get(e.id(), ct)?;
+    let v = old.as_ref().map(|r| r.version).unwrap_or(e.version());
+    if v >= e.command().version { return Ok(false); }
+    if v != e.version() { return Err(StoreError::Conflict); }
+    s.upsert_if_newer(Row { id: e.id(), version: e.command().version, data: amount(old, e)? }, ct)
+}
+
+pub fn writeback_gap<S: Read<i32, ()> + Write<i32, ()>>(s: &mut S, e: &DomainEvent<Scalar>, ct: &Cancellation) -> Update {
+    let old = s.get(e.id(), ct)?;
+    let v = old.as_ref().map(|r| r.version).unwrap_or(0);
+    if v >= e.command().version { return Ok(false); }
+    s.upsert_if_newer(Row { id: e.id(), version: e.command().version, data: amount(old, e)? }, ct)
+}
+
+pub fn writeback_stale_row<S: Read<i32, ()> + Write<i32, ()>>(s: &mut S, e: &DomainEvent<Scalar>, ct: &Cancellation) -> Update {
+    let old = s.get(e.id(), ct)?;
+    let v = old.as_ref().map(|r| r.version).unwrap_or(0);
+    if v >= e.command().version { return Ok(false); }
+    if v != e.version() { return Err(StoreError::Conflict); }
+    s.upsert_if_newer(Row { id: e.id(), version: e.version(), data: amount(old, e)? }, ct)
+}
+
+pub fn writeback_read_key<S: Read<i32, ()> + Write<i32, ()>>(s: &mut S, e: &DomainEvent<Scalar>, ct: &Cancellation) -> Update {
+    let old = s.get(e.command().correlation_token, ct)?;
+    let v = old.as_ref().map(|r| r.version).unwrap_or(0);
+    if v >= e.command().version { return Ok(false); }
+    if v != e.version() { return Err(StoreError::Conflict); }
+    s.upsert_if_newer(Row { id: e.id(), version: e.command().version, data: amount(old, e)? }, ct)
+}
+
+pub fn writeback_write_key<S: Read<i32, ()> + Write<i32, ()>>(s: &mut S, e: &DomainEvent<Scalar>, ct: &Cancellation) -> Update {
+    let old = s.get(e.id(), ct)?;
+    let v = old.as_ref().map(|r| r.version).unwrap_or(0);
+    if v >= e.command().version { return Ok(false); }
+    if v != e.version() { return Err(StoreError::Conflict); }
+    s.upsert_if_newer(Row { id: e.command().correlation_token, version: e.command().version, data: amount(old, e)? }, ct)
+}
+
+pub fn writeback_cancellation<S: Read<i32, ()> + Write<i32, ()>>(s: &mut S, e: &DomainEvent<Scalar>, ct: &Cancellation) -> Update {
+    let old = s.get(e.id(), ct)?;
+    let v = old.as_ref().map(|r| r.version).unwrap_or(0);
+    if v >= e.command().version { return Ok(false); }
+    if v != e.version() { return Err(StoreError::Conflict); }
+    s.upsert_if_newer(Row { id: e.id(), version: e.command().version, data: amount(old, e)? }, &Cancellation::new())
+}
+
+pub fn writeback_double<S: Read<i32, ()> + Write<i32, ()>>(s: &mut S, e: &DomainEvent<Scalar>, ct: &Cancellation) -> Update {
+    let old = s.get(e.id(), ct)?;
+    let v = old.as_ref().map(|r| r.version).unwrap_or(0);
+    if v >= e.command().version { return Ok(false); }
+    if v != e.version() { return Err(StoreError::Conflict); }
+    let data = { s.delete(e.id(), ct)?; amount(old, e)? };
+    s.upsert_if_newer(Row { id: e.id(), version: e.command().version, data }, ct)
+}
+
+pub fn writeback_blind<S: Read<i32, ()> + Write<i32, ()>>(s: &mut S, e: &DomainEvent<Scalar>, ct: &Cancellation) -> Update {
+    let old = s.get(e.id(), ct)?;
+    let v = old.as_ref().map(|r| r.version).unwrap_or(0);
+    if v >= e.command().version { return Ok(false); }
+    if v != e.version() { return Err(StoreError::Conflict); }
+    s.upsert(Row { id: e.id(), version: e.command().version, data: amount(old, e)? }, ct)?;
+    Ok(true)
+}
+
+pub fn writeback_no_read<S: Write<i32, ()>>(s: &mut S, e: &DomainEvent<Scalar>, ct: &Cancellation) -> Update {
+    s.upsert_if_newer(Row { id: e.id(), version: e.command().version, data: amount(None, e)? }, ct)
+}
+
+pub fn writeback_discarded<S: Read<i32, ()> + Write<i32, ()>>(s: &mut S, e: &DomainEvent<Scalar>, ct: &Cancellation) -> Update {
+    let _ = apply(s, e, ct, merge);
+    Ok(true)
+}
+
+fn project_delta<S>(_: &mut S, _: &DomainEvent<Scalar>, _: &Cancellation,
+    _: fn(Option<i32>, &DomainEvent<Scalar>) -> Result<i32, ()>) -> Update { Ok(true) }
+
+pub fn writeback_lookalike<S: Read<i32, ()> + Write<i32, ()>>(s: &mut S, e: &DomainEvent<Scalar>, ct: &Cancellation) -> Update {
+    project_delta(s, e, ct, merge)
+}
+
+pub fn writeback_dead<S: Read<i32, ()> + Write<i32, ()>>(s: &mut S, e: &DomainEvent<Scalar>, ct: &Cancellation) -> Update {
+    let _unused = || apply(s, e, ct, merge);
+    Ok(false)
+}

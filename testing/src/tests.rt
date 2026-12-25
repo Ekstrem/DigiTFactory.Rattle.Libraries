@@ -2,7 +2,7 @@ use crate::{FixtureError, Journal, ProjectionCheck, ProjectionFailure, View};
 use dtf_eventbus::{CommandQueue, DeliveryError, InMemoryBus, Projection, Receipt, Subscriber};
 use dtf_seedworks::{AggregateResult, Cancellation, Check, Command, Context, DomainEvent,
     EventBusProducer, EventWriter, Guid, Model, ModelRepository, Outcome, Page, ReadModelStore,
-    ReadRepository, Row as ReadRow, Rules, StoreError, ValueObject, Version, commit, load};
+    ReadRepository, Row as ReadRow, Rules, StoreError, ValueObject, Version, commit, load, project_delta};
 use std::sync::{Arc, Mutex};
 
 // Test fixture only. Two independent fields force replay to merge, not replace.
@@ -381,6 +381,119 @@ fn projection_through_ports_merges_deltas_and_detects_a_missing_predecessor() {
     assert!(!apply_row(&mut store, first.event().unwrap(), &ct).unwrap());
     assert!(!apply_row(&mut store, second.event().unwrap(), &ct).unwrap());
     assert_eq!(store.get(id, &ct).unwrap(), Some(ReadRow { id, version: 50, data: (7, true) }));
+}
+
+fn merge_row(previous: Option<Row>, event: &DomainEvent<Field>) -> Result<Row, FixtureError> {
+    project(previous.as_ref(), event)
+}
+
+#[test]
+fn delta_protocol_orders_gaps_repeats_and_empty_changes() {
+    let id = [1; 16];
+    let first = change(&Model::empty(id), 42, 7);
+    let next = change(first.candidate(), 93, 7);
+    let a = first.event().unwrap();
+    let b = next.event().unwrap();
+    assert!(b.changes().is_empty());
+    let ct = Cancellation::new();
+    let mut store = View::new(project);
+    assert_eq!(project_delta(&mut store, b, &ct, |_, _| panic!("gap")), Err(StoreError::Conflict));
+    assert_eq!(project_delta(&mut store, a, &ct, merge_row), Ok(true));
+    assert_eq!(project_delta(&mut store, b, &ct, merge_row), Ok(true));
+    for event in [a, b] {
+        assert_eq!(project_delta(&mut store, event, &ct, |_, _| panic!("replay")), Ok(false));
+    }
+    assert_eq!(store.get(id, &ct), Ok(Some(ReadRow { id, version: 93, data: (7, false) })));
+}
+
+#[test]
+fn delta_protocol_rejects_malformed_versions_before_merge() {
+    let first = change(&Model::empty([2; 16]), 42, 7);
+    let ct = Cancellation::new();
+    let mut store = View::new(project);
+    assert_eq!(project_delta(&mut store, first.event().unwrap(), &ct, merge_row), Ok(true));
+    for version in [42, 41, -1] {
+        let invalid = change(first.candidate(), version, 9);
+        assert_eq!(project_delta(&mut store, invalid.event().unwrap(), &ct, merge_row), Err(StoreError::Conflict));
+    }
+    assert_eq!(store.rows().get(&[2; 16]), Some(&(42, (7, false))));
+}
+
+#[test]
+fn delta_protocol_keeps_previous_on_merge_failure_or_cancellation() {
+    let ct = Cancellation::new();
+    let first = change(&Model::empty([3; 16]), 42, 7);
+    let mut store = View::new(project);
+    let event = first.event().unwrap();
+    assert_eq!(project_delta(&mut store, event, &ct, |_, _| Err(FixtureError::InvalidDelta)),
+        Err(StoreError::Backend(FixtureError::InvalidDelta)));
+    assert_eq!(project_delta(&mut store, event, &ct, |before, e| {
+        ct.cancel();
+        merge_row(before, e)
+    }), Err(StoreError::Cancelled));
+    assert_eq!(project_delta(&mut store, event, &ct, |_, _| panic!("cancelled")), Err(StoreError::Cancelled));
+    assert!(store.rows().is_empty());
+}
+
+struct FaultyPort {
+    read: Result<Option<ReadRow<Row>>, StoreError<FixtureError>>,
+    saved: Option<ReadRow<Row>>,
+    fail: bool,
+}
+
+impl ReadRepository<Row, FixtureError> for FaultyPort {
+    fn get(&mut self, _: Guid, _: &Cancellation) -> Result<Option<ReadRow<Row>>, StoreError<FixtureError>> {
+        std::mem::replace(&mut self.read, Ok(None))
+    }
+    fn page(&mut self, _: Page, _: &Cancellation) -> Result<Vec<ReadRow<Row>>, StoreError<FixtureError>> { panic!("page") }
+    fn count(&mut self, _: &Cancellation) -> Result<u64, StoreError<FixtureError>> { panic!("count") }
+}
+
+impl ReadModelStore<Row, FixtureError> for FaultyPort {
+    fn upsert(&mut self, _: ReadRow<Row>, _: &Cancellation) -> Result<(), StoreError<FixtureError>> { panic!("blind") }
+    fn delete(&mut self, _: Guid, _: &Cancellation) -> Result<(), StoreError<FixtureError>> { panic!("delete") }
+    fn upsert_if_newer(&mut self, row: ReadRow<Row>, ct: &Cancellation) -> Result<bool, StoreError<FixtureError>> {
+        ct.cancel();
+        if self.fail { return Err(StoreError::Backend(FixtureError::InvalidDelta)); }
+        assert!(self.saved.is_none());
+        self.saved = Some(row);
+        Ok(true)
+    }
+}
+
+#[test]
+fn delta_protocol_rejects_wrong_keys_invalid_rows_and_read_errors() {
+    let id = [4; 16];
+    let first = change(&Model::empty(id), 42, 7);
+    let ct = Cancellation::new();
+    for (read, expected) in [
+        (Err(StoreError::AmbiguousToken), StoreError::AmbiguousToken),
+        (Ok(Some(ReadRow { id: [5; 16], version: 93, data: (9, true) })), StoreError::WrongStream),
+        (Ok(Some(ReadRow { id, version: 0, data: (9, true) })), StoreError::Conflict),
+    ] {
+        let mut port = FaultyPort { read, saved: None, fail: false };
+        assert_eq!(project_delta(&mut port, first.event().unwrap(), &ct, |_, _| panic!("bad input")), Err(expected));
+        assert!(port.saved.is_none());
+    }
+}
+
+#[test]
+fn delta_protocol_preserves_the_actual_write_result_on_late_cancellation() {
+    let id = [6; 16];
+    let first = change(&Model::empty(id), 42, 7);
+    for fail in [true, false] {
+        let ct = Cancellation::new();
+        let mut port = FaultyPort { read: Ok(None), saved: None, fail };
+        let result = project_delta(&mut port, first.event().unwrap(), &ct, merge_row);
+        assert!(ct.is_cancelled());
+        if fail {
+            assert_eq!(result, Err(StoreError::Backend(FixtureError::InvalidDelta)));
+            assert!(port.saved.is_none());
+        } else {
+            assert_eq!(result, Ok(true));
+            assert_eq!(port.saved, Some(ReadRow { id, version: 42, data: (7, false) }));
+        }
+    }
 }
 
 #[test]

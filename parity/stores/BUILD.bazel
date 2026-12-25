@@ -1,0 +1,15 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "store_clients",
+    root = "src/lib.rt",
+    srcs = ["src/lib.rt"],
+    deps = [
+        "@rattle//library/std",
+        "//seedworks:dtf_seedworks",
+        "//serialization:dtf_serialization",
+        "//postgres:dtf_postgres",
+    ],
+    testonly = True,
+    tags = ["manual"],
+)

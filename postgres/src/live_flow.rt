@@ -211,20 +211,64 @@ fn project(dsn: &str, table: &str, event: &DomainEvent<Scalar>) -> Result<(), Er
 }
 
 fn projection_error(error: StoreError<Error>) -> Error {
-    match error { StoreError::Backend(cause) => cause, _ => Error::InvalidData }
+    match error {
+        StoreError::Backend(cause) => cause,
+        StoreError::Conflict => Error::Conflict,
+        _ => Error::InvalidData,
+    }
+}
+
+fn merge_snapshot(previous: Option<Values<Scalar>>, event: &DomainEvent<Scalar>) -> Result<Values<Scalar>, Error> {
+    let mut data = previous.unwrap_or_else(Values::new);
+    for (key, value) in event.changes() { data.insert(key.clone(), value.clone()); }
+    Ok(data)
+}
+
+fn persist_delta(target: &mut ReadStore<Snapshot>, event: &DomainEvent<Scalar>, ct: &Cancellation)
+    -> Result<bool, StoreError<Error>>
+{
+    ::dtf_seedworks::project_delta(target, event, ct, merge_snapshot)
 }
 
 pub(crate) fn apply_delta(target: &mut ReadStore<Snapshot>, event: &DomainEvent<Scalar>) -> Result<(), Error> {
-    let ct = Cancellation::new();
-    let previous = target.get(event.id(), &ct).map_err(projection_error)?;
-    let version = previous.as_ref().map(|r| r.version).unwrap_or(0);
-    if version >= event.command().version { return Ok(()); }
-    if version != event.version() { return Err(Error::Conflict); }
-    let mut data = previous.map(|r| r.data).unwrap_or_else(Values::new);
-    for (key, value) in event.changes() { data.insert(key.clone(), value.clone()); }
-    let row = Row { id: event.id(), version: event.command().version, data };
-    target.upsert_if_newer(row, &ct).map_err(projection_error)?;
+    persist_delta(target, event, &Cancellation::new()).map_err(projection_error)?;
     Ok(())
+}
+
+pub fn delayed_projection_cannot_replace_a_newer_row(dsn: &str) {
+    let ct = Cancellation::new();
+    let id = [34; 16];
+    let mut source = writer(dsn, "Delayed").unwrap();
+    source.log().migrate().unwrap();
+    let first = change(&Model::empty(id), 42, 1, 17);
+    let next = change(first.candidate(), 50, 2, 17);
+    let last = change(next.candidate(), 93, 3, 23);
+    let a = first.event().unwrap();
+    let b = next.event().unwrap();
+    let c = last.event().unwrap();
+    for event in [a, b, c] { source.save(event).unwrap(); }
+    assert!(b.changes().is_empty());
+    let mut slow = view(dsn, "Delayed").unwrap();
+    slow.migrate().unwrap();
+    let mut fast = view(dsn, "Delayed").unwrap();
+    assert_eq!(persist_delta(&mut slow, a, &ct), Ok(true));
+    assert_eq!(persist_delta(&mut fast, c, &ct), Err(StoreError::Conflict));
+    // Test seam only: interleave the second session exactly between get and upsert.
+    let mut entered = false;
+    let result = dtf_seedworks::project_delta(&mut slow, b, &ct, |previous, event| {
+        entered = true;
+        assert_eq!(previous.as_ref(), Some(first.candidate().values()));
+        assert_eq!(persist_delta(&mut fast, b, &ct), Ok(true));
+        assert_eq!(fast.get(id, &ct).unwrap().unwrap().version, 50);
+        assert_eq!(persist_delta(&mut fast, c, &ct), Ok(true));
+        merge_snapshot(previous, event)
+    });
+    assert!(entered);
+    assert_eq!(result, Ok(false));
+    for event in [a, b, c] { assert_eq!(persist_delta(&mut slow, event, &ct), Ok(false)); }
+    let expected = Row { id, version: 93, data: last.candidate().values().clone() };
+    assert_eq!(view(dsn, "Delayed").unwrap().get(id, &ct), Ok(Some(expected)));
+    assert_eq!(source.log().count(id), Ok(3));
 }
 
 fn rebuild(dsn: &str, schema: &str, table: &str) -> Result<usize, StoreError<Error>> {

@@ -84,6 +84,8 @@ fn main() {
     println!("ok postgres::simultaneous_writers_cannot_branch_from_one_head");
     live_flow::durable_queue_rebuild_and_redelivery_match(&dsn);
     println!("ok postgres::durable_queue_rebuild_and_redelivery_match");
+    live_flow::delayed_projection_cannot_replace_a_newer_row(&dsn);
+    println!("ok postgres::delayed_projection_cannot_replace_a_newer_row");
     live_flow::failed_projection_recovers_without_resending_command(&dsn);
     println!("ok postgres::failed_projection_recovers_without_resending_command");
     live_flow::backlog_leaves_a_durable_tail(&dsn);

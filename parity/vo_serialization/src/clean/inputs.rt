@@ -1,0 +1,63 @@
+#![dialect(Rust)]
+
+use dtf_seedworks::{DomainEvent, Model, Values};
+use dtf_serialization::{Codec, Error, Format, Payload, Scalar, ScalarCodec, Serializer};
+use dtf_serialization::json::{self, Json, JsonError};
+
+pub fn vo_envelope(values: &Values<Scalar>) -> Result<String, Error> {
+    Serializer::create_default(ScalarCodec, ScalarCodec::registry()?).serialize(values)
+}
+
+pub fn vo_event(event: &DomainEvent<Scalar>, wire: &Serializer<ScalarCodec>) -> Result<String, Error> {
+    wire.serialize(event.changes())
+}
+
+pub fn vo_model(model: &Model<Scalar>, wire: &Serializer<ScalarCodec>) -> Result<String, Error> {
+    Serializer::serialize(wire, model.values())
+}
+
+// Transport embeds the serialized envelope as a string, not a second raw VO payload.
+pub fn vo_transport(event: &DomainEvent<Scalar>) -> Result<String, Error> {
+    let wire = Serializer::new(ScalarCodec, ScalarCodec::registry()?, Format::JsonEnvelope);
+    let encoded = wire.serialize(event.changes())?;
+    json::stringify(&Json::String(encoded)).map_err(Error::Json)
+}
+
+pub fn vo_dto(value_objects: &str) -> Result<String, JsonError> {
+    let tag = "ChangedValueObjects".to_string() + value_objects;
+    json::stringify(&Json::String(tag))
+}
+
+pub fn vo_metadata(event: &DomainEvent<Scalar>) -> Result<String, JsonError> {
+    json::stringify(&Json::Number(event.command().version.to_string()))
+}
+
+pub fn vo_shadow(data: &Values<Scalar>, dto: &Json) -> Result<String, JsonError> {
+    if data.is_empty() { return json::stringify(&Json::Null); }
+    let data = dto;
+    json::stringify(data)
+}
+
+mod metrics {
+    pub fn stringify(size: usize) -> String { size.to_string() }
+}
+
+pub fn vo_foreign(values: &Values<Scalar>) -> String {
+    use metrics::stringify;
+    stringify(values.len())
+}
+
+pub fn vo_codec(value: &Scalar) -> Result<Payload, Error> {
+    ScalarCodec.encode(value, Format::JsonEnvelope)
+}
+
+// Shared client conversion; constructing an intermediate Json for use inside a
+// Codec is not by itself a wire write. Used by the incorrect clients as well.
+pub fn raw(slot: &Option<Scalar>) -> Json {
+    match slot {
+        Some(Scalar::Bool(flag)) => Json::Bool(*flag),
+        Some(Scalar::Int(number)) => Json::Number(number.to_string()),
+        Some(Scalar::Text(word)) => Json::String(word.clone()),
+        None => Json::Null,
+    }
+}

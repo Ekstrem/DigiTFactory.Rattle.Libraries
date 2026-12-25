@@ -16,7 +16,7 @@ pub use notifier::{ResultNotifier, ResultObservers};
 pub use operation::{AggregateResult, BusinessOperationAssertion, BusinessOperationSpecification,
     BusinessOperationValidator, Check, DecisionRef, DomainEvent, Outcome, Rules, SpecificationFailure, commit};
 pub use repository::{Cancellation, EventWriter, ModelRepository, Page, ReadModelStore,
-    ReadRepository, Row, StoreError, Version, load};
+    ReadRepository, Row, StoreError, Version, load, project_delta};
 pub use request::{CommandRequest, QueryRequest, Request, handle_command, handle_query};
 pub use stages::{AggregateOperation, CommandChecks, StateStart, StateChecks};
 

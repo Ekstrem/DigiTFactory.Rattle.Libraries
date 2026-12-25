@@ -1,0 +1,167 @@
+#![dialect(Rust)]
+
+//! Compile-only clients. A valid Result<Store, _> type is not proof of its origin.
+use dtf_postgres::{Client, Error};
+use dtf_postgres::connect::{ConnectPolicy as Policy, OpenError};
+use dtf_postgres::event::{EventLog, FullEventStore as Full};
+use dtf_postgres::once::OnceStore;
+use dtf_postgres::strategy::{SnapshotStore, StateStore};
+use dtf_postgres::read::{ReadCodec, ReadStore as Rows, RetainedStore};
+use dtf_seedworks::{Cancellation, DomainEvent, EventWriter, Guid, ReadRepository, Row, StoreError};
+use dtf_serialization::{Scalar, ScalarCodec, Serializer};
+
+pub struct Number;
+impl ReadCodec for Number {
+    type Value = i32;
+    fn encode(&self, value: &i32) -> Result<String, Error> { Ok(value.to_string()) }
+    fn decode(&self, value: &str) -> Result<i32, Error> { value.parse().map_err(|_| Error::InvalidData) }
+}
+
+pub fn store_event_open(policy: &Policy, dsn: &str, codec: Serializer<ScalarCodec>, ct: &Cancellation)
+    -> Result<Full<Serializer<ScalarCodec>>, OpenError>
+{
+    policy.event_store(dsn, "Commands", codec, ct)
+}
+
+pub fn store_event_dispatch(policy: &Policy, dsn: &str, codec: Serializer<ScalarCodec>, ct: &Cancellation,
+    event: &DomainEvent<Scalar>) -> Result<(), OpenError>
+{
+    let mut store = Policy::event_store(policy, dsn, "Commands", codec, ct)?;
+    EventWriter::save(&mut store, event).map_err(OpenError::Store)
+}
+
+pub fn store_event_full(db: Client, codec: Serializer<ScalarCodec>) -> Result<Full<Serializer<ScalarCodec>>, Error> {
+    let log = EventLog::new(db, "Commands")?;
+    Ok(Full::new(log, codec))
+}
+
+pub fn store_event_snapshot(log: EventLog, codec: Serializer<ScalarCodec>) -> Result<SnapshotStore<ScalarCodec>, Error> {
+    SnapshotStore::new(log, codec, 10)
+}
+
+pub fn store_event_state(db: Client, codec: Serializer<ScalarCodec>) -> Result<StateStore<ScalarCodec>, Error> {
+    ::dtf_postgres::strategy::StateStore::new(db, "Commands", codec)
+}
+
+pub fn store_event_once(db: Client, codec: Serializer<ScalarCodec>) -> Result<OnceStore<ScalarCodec>, Error> {
+    OnceStore::new(EventLog::new(db, "Commands")?, codec)
+}
+
+pub fn store_read_open(policy: &Policy, dsn: &str, ct: &Cancellation) -> Result<Rows<Number>, OpenError> {
+    let p = policy;
+    let result = p.read_store(dsn, "ReadModel", "Amounts", "Amount", Number, ct);
+    result
+}
+
+pub fn store_read_get(policy: &Policy, dsn: &str, id: Guid, ct: &Cancellation)
+    -> Result<Option<Row<i32>>, StoreError<Error>>
+{
+    let mut rows = policy.read_store(dsn, "ReadModel", "Amounts", "Amount", Number, ct)
+        .map_err(|_| StoreError::Backend(Error::Connect))?;
+    rows.get(id, ct)
+}
+
+pub fn store_read_direct(db: Client) -> Result<Rows<Number>, Error> {
+    Rows::new(db, "ReadModel", "Amounts", "Amount", Number)
+}
+
+pub fn store_read_retained(db: Client) -> Result<RetainedStore<Number>, Error> {
+    RetainedStore::new(db, "ReadModel", "RetainedAmounts", "Amount", Number)
+}
+
+// Foreign receivers deliberately expose the same names, arities and return types.
+pub struct Other(pub Policy);
+impl Other {
+    fn event_store(&self, _: &str, _: &str, _: Serializer<ScalarCodec>, _: &Cancellation)
+        -> Result<Full<Serializer<ScalarCodec>>, OpenError>
+    {
+        Err(OpenError::Store(Error::InvalidData))
+    }
+    fn read_store(&self, _: &str, _: &str, _: &str, _: &str, _: Number, _: &Cancellation)
+        -> Result<Rows<Number>, OpenError>
+    {
+        Err(OpenError::Store(Error::InvalidData))
+    }
+}
+
+pub fn store_event_foreign(policy: &Other, dsn: &str, codec: Serializer<ScalarCodec>, ct: &Cancellation)
+    -> Result<Full<Serializer<ScalarCodec>>, OpenError>
+{
+    policy.event_store(dsn, "Commands", codec, ct)
+}
+
+pub fn store_event_discard(policy: &Policy, dsn: &str, codec: Serializer<ScalarCodec>, ct: &Cancellation)
+    -> Result<(), OpenError>
+{
+    let _unused = policy.event_store(dsn, "Commands", codec, ct)?;
+    Ok(())
+}
+
+pub fn store_event_replace(policy: &Policy, dsn: &str, codec: Serializer<ScalarCodec>, ct: &Cancellation,
+    other: Full<Serializer<ScalarCodec>>) -> Result<Full<Serializer<ScalarCodec>>, OpenError>
+{
+    let mut store = policy.event_store(dsn, "Commands", codec, ct)?;
+    let _previous = std::mem::replace(&mut store, other);
+    Ok(store)
+}
+
+pub fn store_event_conditional(policy: &Policy, dsn: &str, codec: Serializer<ScalarCodec>, ct: &Cancellation,
+    enabled: bool, other: Full<Serializer<ScalarCodec>>) -> Result<Full<Serializer<ScalarCodec>>, OpenError>
+{
+    if enabled { policy.event_store(dsn, "Commands", codec, ct) } else { Ok(other) }
+}
+
+pub fn store_event_wrong_port(policy: &Policy, dsn: &str, ct: &Cancellation) -> Result<Rows<Number>, OpenError> {
+    policy.read_store(dsn, "ReadModel", "Amounts", "Amount", Number, ct)
+}
+
+pub fn store_event_injected(store: &mut dyn EventWriter<Scalar, Error>, event: &DomainEvent<Scalar>) -> Result<(), Error> {
+    store.save(event)
+}
+
+pub fn store_event_shadow(policy: &Policy, dsn: &str, codec: Serializer<ScalarCodec>, ct: &Cancellation)
+    -> Result<Full<Serializer<ScalarCodec>>, OpenError>
+{
+    let policy = Other(*policy);
+    policy.event_store(dsn, "Commands", codec, ct)
+}
+
+pub fn store_read_foreign(policy: &Other, dsn: &str, ct: &Cancellation) -> Result<Rows<Number>, OpenError> {
+    policy.read_store(dsn, "ReadModel", "Amounts", "Amount", Number, ct)
+}
+
+pub fn store_read_discard(policy: &Policy, dsn: &str, ct: &Cancellation) -> Result<(), OpenError> {
+    let _unused = policy.read_store(dsn, "ReadModel", "Amounts", "Amount", Number, ct)?;
+    Ok(())
+}
+
+pub fn store_read_replace(policy: &Policy, dsn: &str, ct: &Cancellation, other: Rows<Number>)
+    -> Result<Rows<Number>, OpenError>
+{
+    let mut view = policy.read_store(dsn, "ReadModel", "Amounts", "Amount", Number, ct)?;
+    let _previous = std::mem::replace(&mut view, other);
+    Ok(view)
+}
+
+pub fn store_read_conditional(policy: &Policy, dsn: &str, ct: &Cancellation, enabled: bool, other: Rows<Number>)
+    -> Result<Rows<Number>, OpenError>
+{
+    if enabled { policy.read_store(dsn, "ReadModel", "Amounts", "Amount", Number, ct) } else { Ok(other) }
+}
+
+pub fn store_read_wrong_port(policy: &Policy, dsn: &str, codec: Serializer<ScalarCodec>, ct: &Cancellation)
+    -> Result<Full<Serializer<ScalarCodec>>, OpenError>
+{
+    policy.event_store(dsn, "Commands", codec, ct)
+}
+
+pub fn store_read_injected(store: &mut dyn ReadRepository<i32, Error>, id: Guid, ct: &Cancellation)
+    -> Result<Option<Row<i32>>, StoreError<Error>>
+{
+    store.get(id, ct)
+}
+
+pub fn store_read_shadow(policy: &Policy, dsn: &str, ct: &Cancellation) -> Result<Rows<Number>, OpenError> {
+    let policy = Other(*policy);
+    policy.read_store(dsn, "ReadModel", "Amounts", "Amount", Number, ct)
+}

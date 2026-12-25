@@ -88,8 +88,34 @@ pub trait ReadRepository<R, E> {
     fn count(&mut self, ct: &Cancellation) -> Result<u64, StoreError<E>>;
 }
 
+/// upsert_if_newer must compare and write atomically, not read and then overwrite.
 pub trait ReadModelStore<R, E> {
     fn upsert(&mut self, row: Row<R>, ct: &Cancellation) -> Result<(), StoreError<E>>;
     fn upsert_if_newer(&mut self, row: Row<R>, ct: &Cancellation) -> Result<bool, StoreError<E>>;
     fn delete(&mut self, id: Guid, ct: &Cancellation) -> Result<(), StoreError<E>>;
+}
+
+/// One row per stream, a single committed history, no concurrent deletion or reset.
+/// Merge must be pure: another delivery may win after the read. A gap requires replay.
+pub fn project_delta<S, V, R, E>(store: &mut S, event: &DomainEvent<V>, ct: &Cancellation,
+    merge: impl FnOnce(Option<R>, &DomainEvent<V>) -> Result<R, E>) -> Result<bool, StoreError<E>>
+where S: ReadRepository<R, E> + ReadModelStore<R, E>
+{
+    ct.check()?;
+    let id = event.id();
+    let version = event.command().version;
+    if event.version() < 0 || version <= event.version() { return Err(StoreError::Conflict); }
+    let previous = store.get(id, ct)?;
+    ct.check()?;
+    let current = match &previous {
+        Some(row) if row.id != id => return Err(StoreError::WrongStream),
+        Some(row) if row.version <= 0 => return Err(StoreError::Conflict),
+        Some(row) => row.version,
+        None => 0,
+    };
+    if current >= version { return Ok(false); }
+    if current != event.version() { return Err(StoreError::Conflict); }
+    let data = merge(previous.map(|row| row.data), event).map_err(StoreError::Backend)?;
+    ct.check()?;
+    store.upsert_if_newer(Row { id, version, data }, ct)
 }

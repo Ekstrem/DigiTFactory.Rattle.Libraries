@@ -104,7 +104,8 @@ jobs:
             //parity/application:handler_clients //parity/handler_logic:logic_clients //parity/query_ports:query_clients \
             //parity/dto:dto_clients //parity/actors:actor_clients \
             //parity/read_models:read_model_clients //parity/projections:projection_clients \
-            //parity/invariants:invariant_clients //parity/interfaces:interface_clients
+            //parity/invariants:invariant_clients //parity/interfaces:interface_clients \
+            //parity/stores:store_clients //parity/writeback:writeback_clients //parity/vo_serialization:vo_clients
           /usr/bin/python3.12 -m venv "$RUNNER_TEMP/analysis"
           py="$RUNNER_TEMP/analysis/bin/python"
           "$py" -m pip install --only-binary=:all: --require-hashes -r analyzers/requirements.txt
@@ -112,6 +113,10 @@ jobs:
           "$py" -m analyzers --suite services parity/compile/src/accepted.rt
           "$py" -m analyzers.invariants parity/invariants/src/clean --command Adjust
           "$py" -m analyzers.interfaces parity/interfaces/src/clean --context Counts --deny-warnings
+          "$py" -m analyzers.stores postgres/src/liveprogram.rt --event deliver --read open_view
+          "$py" -m analyzers.writeback postgres/src/liveprogram.rt --handler CountsEventHandler
+          "$py" -m analyzers.writeback postgres/src/live_flow.rt --entry persist_delta
+          "$py" -m analyzers.vo_serialization parity/vo_serialization/src/clean
           service=parity/identity/BC-Journal
           "$py" -m analyzers.structure "$service"
           ../bazel query --output=streamed_jsonproto "//$service/src/..." > "$RUNNER_TEMP/journal.jsonl"
@@ -142,7 +147,7 @@ jobs:
             analyzers.test_notifiers analyzers.test_adapters analyzers.test_field_ports analyzers.test_reachability \
             analyzers.test_application analyzers.test_handler_logic analyzers.test_query_ports analyzers.test_dto analyzers.test_actor \
             analyzers.test_read_models analyzers.test_projections analyzers.test_actions analyzers.test_composition analyzers.test_bearer analyzers.test_trace \
-            analyzers.test_invariants analyzers.test_interfaces
+            analyzers.test_invariants analyzers.test_interfaces analyzers.test_stores analyzers.test_writeback analyzers.test_vo_serialization
           "$py" -m analyzers.bearer bearer/src/livehost.rt --issuer https://issuer.example --audience records --path /records --post records.write --get records.read --deny-warnings
       - name: Run native Rattle tests without proofs
         working-directory: dtf
