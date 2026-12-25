@@ -7,7 +7,7 @@ import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from . import construction, domain, naming
+from . import construction, domain, domain_types, naming
 from .catalog import diagnostic
 from .crosscutting import generated
 from .structure import _linked
@@ -54,8 +54,10 @@ def _reasons(source, predicate):
 
 def _inventory(root):
     operations, declared, attached = {}, set(), set()
-    for file, source in _project(root):
-        report = domain.inspect_source(source, domain_project=True)
+    sources = dict(_project(root))
+    issues = domain_types.scan(sources)
+    for file, source in sources.items():
+        report = domain.inspect_source(source, domain_project=True, type_issues=issues[file])
         if report['gaps'] or report['diagnostics']:
             raise ValueError(f'{file}: fix domain diagnostics and gaps before measuring coverage')
         entries = defaultdict(list)

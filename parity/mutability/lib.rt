@@ -1,0 +1,15 @@
+#![dialect(Rust)]
+
+//! Compile-only clients. Being legal Rattle does not make these safe domain abstractions.
+pub mod implementation {
+    pub mod record;
+}
+pub mod values;
+pub mod snapshot;
+pub mod access;
+
+// Outside implementation/ and without domain markers this is an ordinary DTO.
+pub struct Plain { pub count: i32 }
+impl Plain {
+    pub fn set_count(&mut self, n: i32) { self.count = n; }
+}

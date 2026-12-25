@@ -1,0 +1,13 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "marker_clients",
+    root = "lib.rt",
+    srcs = glob(["*.rt"]),
+    deps = [
+        "@rattle//library/std",
+        "//seedworks:dtf_seedworks",
+    ],
+    testonly = True,
+    tags = ["manual"],
+)

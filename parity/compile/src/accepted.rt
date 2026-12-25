@@ -54,3 +54,7 @@ pub fn typed_storage(codec: &Serializer<ScalarCodec>, event: &DomainEvent<Scalar
 pub fn warning_validator(_: &Model<Scalar>, _: &Model<Scalar>) -> Check {
     Check::Warn("review".to_string())
 }
+
+pub fn replace_amount(old: &Model<Scalar>, amount: i32) -> Model<Scalar> {
+    old.clone().with("Amount", Some(Scalar::Int(amount)))
+}

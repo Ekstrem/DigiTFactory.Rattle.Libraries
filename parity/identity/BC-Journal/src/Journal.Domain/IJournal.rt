@@ -9,13 +9,13 @@ pub trait IJournal: BoundedContext {}
 
 fn positive(_: &Model<Field>, next: &Model<Field>) -> Check {
     match next.values().get(&"Amount".to_string()) {
-        Some(Some(n)) if n.0 > 0 => Check::Pass,
+        Some(Some(n)) if n.value() > 0 => Check::Pass,
         _ => Check::Block("positive amount required".to_string()),
     }
 }
 
 pub fn record(old: &Model<Field>, metadata: Command, amount: i32) -> AggregateResult<Field> {
-    let next = old.candidate(metadata).with("Amount", Some(Field(amount)));
+    let next = old.candidate(metadata).with("Amount", Some(Field::create_instance(amount)));
     AggregateOperation::commit(old, &next)
         .without_command_validation()
         .validate_state(&positive)

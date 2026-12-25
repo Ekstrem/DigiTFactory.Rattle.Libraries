@@ -145,6 +145,18 @@ def constraints(owner, name):
                     yield from bounds(field(predicate, 'bounds'))
 
 
+def supertraits(trait):
+    # Only bounds on Self count. T: Trait (or &Self: Trait) is not a supertrait.
+    if field(trait, 'bounds'):
+        yield from children(field(trait, 'bounds'))
+    for clause in children(trait):
+        if clause.type == 'where_clause':
+            for predicate in children(clause):
+                left = field(predicate, 'left')
+                if left and left.type == 'type_identifier' and path(left) == 'Self':
+                    yield from children(field(predicate, 'bounds'))
+
+
 def local(node):
     """Use simple lexical bindings; never look through an intervening pattern binding."""
     node = bare(node)

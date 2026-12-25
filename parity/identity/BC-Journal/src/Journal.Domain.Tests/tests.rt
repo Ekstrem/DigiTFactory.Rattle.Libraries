@@ -13,7 +13,7 @@ fn record_when_positive_emits_journal_amount() {
     assert_eq!(result.outcome(), Outcome::Success);
     let event = result.event().unwrap();
     assert_eq!(event.context(), Context { name: "Journal", microservice_version: 1 });
-    assert_eq!(event.changes().get(&"Amount".to_string()), Some(&Some(Field(15))));
+    assert_eq!(event.changes().get(&"Amount".to_string()), Some(&Some(Field::create_instance(15))));
     assert_eq!(event.command(), &metadata());
     assert_eq!(event.acted_on_key().version, 0);
     assert_eq!(event.recorded_key().version, 42);
@@ -52,5 +52,5 @@ fn record_when_rejected_between_writes_preserves_the_previous_version() {
     assert_eq!(store.append(stale.event().unwrap()), Err(FixtureError::VersionConflict));
     assert_eq!(store.len(), 2);
     assert_eq!(store.at(id, 50).unwrap(), at_42);
-    assert_eq!(store.load(id).unwrap().values().get(&"Amount".to_string()), Some(&Some(Field(21))));
+    assert_eq!(store.load(id).unwrap().values().get(&"Amount".to_string()), Some(&Some(Field::create_instance(21))));
 }

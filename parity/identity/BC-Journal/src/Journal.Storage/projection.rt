@@ -10,7 +10,7 @@ pub fn amounts() -> View<Field, i32> {
 
 fn project(previous: Option<&i32>, event: &DomainEvent<Field>) -> Result<i32, FixtureError> {
     match event.changes().get(&"Amount".to_string()) {
-        Some(Some(amount)) => Ok(amount.0),
+        Some(Some(amount)) => Ok(amount.value()),
         None => previous.copied().ok_or(FixtureError::InvalidDelta),
         _ => Err(FixtureError::InvalidDelta),
     }

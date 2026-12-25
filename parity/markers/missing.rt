@@ -1,0 +1,14 @@
+use dtf_seedworks::{AggregateRoot, AnemicModel, Guid, ValueObject};
+
+pub trait MissingAnemicModel {}
+pub trait DelegatedAnemicModel<T, V: ValueObject> where T: AnemicModel<Guid, V> {}
+
+pub trait MissingRoot {}
+pub trait DelegatedRoot<T> where T: AggregateRoot {}
+pub trait ValueOnlyRoot: ValueObject {}
+
+#[derive(Clone, PartialEq)]
+pub struct MissingValue(i32);
+
+#[derive(Clone, PartialEq)]
+pub enum MissingValueObject { Pending, Final }

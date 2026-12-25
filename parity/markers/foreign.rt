@@ -1,0 +1,9 @@
+use super::controls::{AggregateRoot, AnemicModel, ValueObject};
+
+pub trait ForeignAnemicModel: AnemicModel {}
+pub trait ForeignRoot: AggregateRoot {}
+
+#[derive(Clone, PartialEq)]
+pub struct ForeignValue(i32);
+
+impl ValueObject for ForeignValue {}

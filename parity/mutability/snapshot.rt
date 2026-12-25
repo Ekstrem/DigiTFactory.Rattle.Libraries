@@ -1,0 +1,48 @@
+use dtf_seedworks::{Aggregate, AnemicModel, CommandSubject, Guid, HasCorrelationToken,
+    HasKey, HasVersion, Model, Values};
+use super::values::Price;
+
+pub struct Balance(Model<Price>);
+impl Balance {
+    pub fn create(model: Model<Price>) -> Self { Self(model) }
+    pub fn with_price(mut self, price: Price) -> Self {
+        self.0 = self.0.with("Price", Some(price));
+        self
+    }
+}
+
+impl HasKey<Guid> for Balance {
+    fn id(&self) -> Guid { self.0.key().id }
+}
+impl HasVersion<i64> for Balance {
+    fn version(&self) -> i64 { self.0.key().version }
+}
+impl HasCorrelationToken<Guid> for Balance {
+    fn correlation_token(&self) -> Guid { self.0.key().correlation_token }
+}
+impl CommandSubject for Balance {
+    fn command_name(&self) -> &str { self.0.command().name.as_str() }
+    fn subject_name(&self) -> &str { self.0.command().subject.as_str() }
+}
+impl AnemicModel<Guid, Price> for Balance {
+    fn values(&self) -> &Values<Price> { self.0.values() }
+}
+impl Aggregate<Guid, Price> for Balance {}
+
+pub struct Snapshot { pub current: Model<Price> }
+impl HasKey<Guid> for Snapshot {
+    fn id(&self) -> Guid { self.current.key().id }
+}
+impl HasVersion<i64> for Snapshot {
+    fn version(&self) -> i64 { self.current.key().version }
+}
+impl HasCorrelationToken<Guid> for Snapshot {
+    fn correlation_token(&self) -> Guid { self.current.key().correlation_token }
+}
+impl CommandSubject for Snapshot {
+    fn command_name(&self) -> &str { self.current.command().name.as_str() }
+    fn subject_name(&self) -> &str { self.current.command().subject.as_str() }
+}
+impl AnemicModel<Guid, Price> for Snapshot {
+    fn values(&self) -> &Values<Price> { self.current.values() }
+}

@@ -1,0 +1,38 @@
+use dtf_seedworks::{AggregateRoot as RootMarker, AnemicModel as ModelMarker, Context, Guid,
+    ValueObject as ValueMarker};
+use super::controls::SplitValueObject as RemoteAmount;
+
+pub trait LedgerAnemicModel: dtf_seedworks::AnemicModel<Guid, LedgerValue> {}
+pub trait AliasAnemicModel: ModelMarker<Guid, LedgerValue> {}
+pub trait PostedAnemicModel: LedgerAnemicModel {}
+pub trait ConstrainedAnemicModel where Self: ModelMarker<Guid, LedgerValue> {}
+pub trait BatchAnemicModel: dtf_seedworks::Aggregate<Guid, LedgerValue> {}
+
+pub trait LedgerRoot: dtf_seedworks::AggregateRoot {}
+pub trait AliasRoot: RootMarker {}
+pub trait PostedRoot: LedgerRoot {}
+pub trait ConstrainedRoot where Self: RootMarker {}
+
+#[derive(Clone, PartialEq)]
+pub struct LedgerValue(i32);
+
+#[derive(Clone, PartialEq)]
+pub enum EntryValueObject { Posted, Reversed }
+
+fn ledger_context() -> Context { Context { name: "Ledger", microservice_version: 1 } }
+
+impl dtf_seedworks::ValueObject for LedgerValue {
+    fn context() -> Context { ledger_context() }
+}
+
+impl ValueMarker for EntryValueObject {
+    fn context() -> Context { ledger_context() }
+}
+
+impl dtf_seedworks::ValueObject for crate::controls::SplitValue {
+    fn context() -> Context { ledger_context() }
+}
+
+impl ValueMarker for RemoteAmount {
+    fn context() -> Context { ledger_context() }
+}

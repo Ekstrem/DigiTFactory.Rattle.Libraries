@@ -1,0 +1,15 @@
+use dtf_seedworks::Model;
+use super::values::{Amount as Total, Price};
+use crate::snapshot::Balance as Account;
+
+impl Total {
+    pub fn reset(&mut self) { *self = Self::Zero; }
+}
+
+impl crate::snapshot::Snapshot {
+    pub fn set_current(&mut self, model: Model<Price>) { self.current = model; }
+}
+
+impl Account {
+    pub fn replace_balance(&mut self, model: Model<Price>) { *self = Self::create(model); }
+}

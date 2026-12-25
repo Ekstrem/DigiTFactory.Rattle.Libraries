@@ -1,7 +1,7 @@
 use dtf_seedworks::{BoundedContext, Context, ValueObject};
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Amount(pub i32);
+pub struct Amount(i32);
 
 impl BoundedContext for Amount {
     fn description() -> Context { Context { name: "Journal", microservice_version: 1 } }
@@ -11,4 +11,10 @@ impl super::IJournal for Amount {}
 
 impl ValueObject for Amount {
     fn context() -> Context { Self::description() }
+}
+
+impl Amount {
+    // Positivity belongs to the transition, not construction of its candidate.
+    pub fn create_instance(value: i32) -> Self { Self(value) }
+    pub fn value(&self) -> i32 { self.0 }
 }

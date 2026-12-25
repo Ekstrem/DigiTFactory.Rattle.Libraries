@@ -14,6 +14,8 @@ import completion
 import decisions
 import descriptors
 import identity
+import markers
+import mutability
 import resilience
 from live import live_tests
 from native import ROOT, native_tests
@@ -118,8 +120,9 @@ def report(cases, gates, diagnostics):
     probes = compiler_probes()
     clients = analyzer_probes()
     delivery = completion.inventory()
+    types, members = markers.inventory(), mutability.inventory()
     for group in (shape_probes(), identity.inventory(), suites.inventory(), decisions.inventory(),
-                  resilience.inventory(), delivery):
+                  resilience.inventory(), delivery, types, members):
         require(not (clients.keys() & group.keys()), 'Duplicate analyzer clients')
         clients.update(group)
     identity_gates = {}
@@ -169,14 +172,18 @@ def report(cases, gates, diagnostics):
     workflow = (ROOT / '.github/workflows/rattle.yml').read_text(encoding='utf-8')
     require(all(s in workflow for s in ('//parity/resilience:resilience_clients', 'analyzers.test_resilience',
             '//parity/completion:completion_clients', 'analyzers.test_completion',
+            '//parity/markers:marker_clients', '//parity/mutability:mutability_clients', 'analyzers.test_domain_types',
             '-m analyzers.health --require-app "$service/src/Journal.Api"',
             'analyzers.test_coverage', 'analyzers.test_naming', '-m analyzers.coverage ', '--domain-crate journal_domain',
             '--test-crate dtf_journal_domain_tests --log "$RUNNER_TEMP/native.log"', '//parity/naming:naming_tests',
             'parity/naming/verify.py "$RUNNER_TEMP/naming.log"')), 'Missing analyzer client or coverage controls')
-    require('--resilience' in (ROOT / 'compat/analyzers/verify.py').read_text(encoding='utf-8') and
-            (ROOT / 'compat/analyzers/ResilienceControls.cs').is_file(), 'Missing .NET resilience controls')
-    require('--completion' in (ROOT / 'compat/analyzers/verify.py').read_text(encoding='utf-8') and
-            (ROOT / 'compat/analyzers/CompletionControls.cs').is_file(), 'Missing .NET completion controls')
+    verifier = (ROOT / 'compat/analyzers/verify.py').read_text(encoding='utf-8')
+    for mode, name in (('resilience', 'Resilience'), ('completion', 'Completion'), ('domain-types', 'DomainType')):
+        require('--' + mode in verifier and (ROOT / f'compat/analyzers/{name}Controls.cs').is_file(),
+                f'Missing .NET {mode} controls')
+    require({'006', '010', '011', '013', '014', '015'} <= partial.keys(), 'Missing domain type evidence')
+    require({'compile::replace_amount', 'compile::mutate_model'} <= set(partial['011'][1:]),
+            'Missing public and private model API controls')
     require('parity/test_descriptors.py ../source-dotnet' in workflow and 'compat/analyzers/verify.py ../source-dotnet' in workflow
             and 'def test_every_analyzer_diagnostic_contains_canonical_qg_help_link(' in
             (HERE / 'test_descriptors.py').read_text(encoding='utf-8'), 'Missing diagnostic help checks')
@@ -236,6 +243,10 @@ def report(cases, gates, diagnostics):
         '[18 компиляций Roslyn](../compat/analyzers/CompletionControls.cs) подтверждают: исходный QG110 '
         'ищет вызов GetAggregateAsync по имени и не замечает потери completion. Для QG-111 в исходнике нет '
         'дескриптора Roslyn; диагностика Rattle дополняет регрессионные тесты, не увеличивая число исходных ID.', '',
+        f'[Маркеры](markers/__init__.py): {len(types)} клиентов. [Изменяемость](mutability/__init__.py): {len(members)} клиентов. '
+        '[24 компиляции Roslyn](../compat/analyzers/DomainTypeControls.cs) проверяют 48 диагностик шести правил. '
+        'В Rattle вместо свойств CLR проверяются открытые поля, явные ячейки и публичные методы с `&mut self`. '
+        'Индекс [объявлений и реализаций](../analyzers/domain_types.py) следует по явным модулям, а не по сходству имён.', '',
         f'Отдельно [компиляционные проверки](contracts.py): число примеров клиента — {len(probes)}. '
         'В строках «компилятор» допуск означает компиляцию корректного API, отказ — ожидаемую причину '
         'в отмеченной строке. Это проверка конкретных ограничений типов, не перенос Roslyn один к одному. '
@@ -292,7 +303,8 @@ def report(cases, gates, diagnostics):
         if number in partial:
             note, *names = partial[number]
             require(len(set(names)) >= 2 and note, f'Need controls: QG-{number}')
-            if number in ('002', '003', '004', '017', '023', '025', '103', '110', '111', '112', '410', '602', '603',
+            if number in ('002', '003', '004', '006', '010', '011', '013', '014', '015', '017', '023', '025',
+                          '103', '110', '111', '112', '410', '602', '603',
                           '609', '610', '611', '612', '613', '614', '615', '616', '619', '706', '707'):
                 kinds = {clients[name.removeprefix('analyze::')][1] for name in names if name.startswith('analyze::')}
                 expected = {'допуск', 'отказ'}

@@ -1,0 +1,35 @@
+use dtf_seedworks::{Context, ValueObject as Marker};
+use std::cell::Cell as Slot;
+
+#[derive(Clone, PartialEq)]
+pub struct Price(i32);
+
+impl Price {
+    pub fn create_instance(cents: i32) -> Self { Self(cents) }
+    pub fn cents(&self) -> i32 { self.0 }
+}
+
+impl Marker for Price {
+    fn context() -> Context { Context { name: "Ledger", microservice_version: 1 } }
+}
+
+#[derive(Clone, PartialEq)]
+pub struct OpenPrice(pub i32);
+impl Marker for OpenPrice {
+    fn context() -> Context { Price::context() }
+}
+
+#[derive(Clone, PartialEq)]
+pub struct HiddenPrice { cents: Slot<i32> }
+impl Marker for HiddenPrice {
+    fn context() -> Context { Price::context() }
+}
+impl HiddenPrice {
+    pub fn overwrite(&self, n: i32) { self.cents.set(n); }
+}
+
+#[derive(Clone, PartialEq)]
+pub enum Amount { Zero, Other(i32) }
+impl Marker for Amount {
+    fn context() -> Context { Price::context() }
+}

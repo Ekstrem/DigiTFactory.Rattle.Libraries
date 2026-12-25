@@ -6,7 +6,7 @@ from pathlib import Path
 
 from .catalog import diagnostic
 from .structure import project_name
-from .syntax import children, field, path, position, qualified, walk
+from .syntax import children, field, path, position, qualified, supertraits, walk
 
 
 CONTEXT = 'dtf_seedworks::BoundedContext'
@@ -22,20 +22,8 @@ def hints(filename, project):
     return project or derived, folder, derived
 
 
-def bases(source, trait):
-    # `trait A: T` and `trait A where Self: T` are equivalent. A bound on a
-    # generic parameter (trait A<U: T>) does NOT make A a marker.
-    for item in children(trait):
-        if item.type == 'trait_bounds':
-            yield from map(source.resolve, children(item))
-        if item.type == 'where_clause':
-            for predicate in children(item):
-                if predicate.type == 'where_predicate' and path(field(predicate, 'left')) == 'Self':
-                    yield from map(source.resolve, children(field(predicate, 'bounds')))
-
-
 def context_markers(source, traits):
-    ancestors = {qualified(t): set(bases(source, t)) for t in traits}
+    ancestors = {qualified(t): set(map(source.resolve, supertraits(t))) for t in traits}
     markers = {CONTEXT}
     while True:
         found = {name for name, parents in ancestors.items() if parents & markers} - markers

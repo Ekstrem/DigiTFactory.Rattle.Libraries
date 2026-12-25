@@ -1,0 +1,18 @@
+// Same exported names as the SeedWorks markers, but unrelated contracts.
+pub use std::fmt::{Debug as AnemicModel, Display as AggregateRoot};
+pub use std::marker::Copy as ValueObject;
+
+// Wrong declaration kind or a non-terminal match is not a marker obligation.
+pub struct SnapshotAnemicModel;
+pub trait AnemicModelEditor {}
+pub struct SnapshotRoot;
+pub trait RootCatalog {}
+pub trait DraftValueObject {}
+pub struct ValueObjectDraft;
+
+// Both implementations are in the sibling module accepted.
+#[derive(Clone, PartialEq)]
+pub enum SplitValue { Debit, Credit }
+
+#[derive(Clone, PartialEq)]
+pub struct SplitValueObject(i64);

@@ -21,6 +21,7 @@ def unavailable(owner, method):
 
 
 REJECT = {
+    'mutate_model': ('011', r'^`Model<Scalar>` has no visible field `values`$'),
     'missing_command': ('017', ARITY),
     'missing_state': ('017', ARITY),
     'success_for_rejection': ('018', r'expected `Check`, found `Outcome`'),
@@ -40,6 +41,7 @@ REJECT = {
     'raw_changes': ('311', r'expected .*Json.*, found .*(?:BTreeMap|Values)'),
 }
 ACCEPT = {
+    'replace_amount': ('011',),
     'both_stages': ('017', '023'), 'state_only': ('017', '023'),
     'command_only': ('017', '023'), 'explicit_skip': ('017', '023'),
     'captured_input': ('017',), 'other_constructor': ('023',),

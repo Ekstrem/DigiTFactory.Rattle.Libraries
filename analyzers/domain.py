@@ -1,6 +1,6 @@
-"""QG-017/023/024/025 for flat and staged SeedWorks operations in one file."""
+"""Domain type contracts and QG-017/023/024/025 for flat and staged SeedWorks operations."""
 
-from . import catalog, construction
+from . import catalog, construction, domain_types
 from .syntax import (Source, bare, binding, children, field, follow, mutable, parents,
                      path, position, qualified, text, walk)
 
@@ -109,9 +109,10 @@ def analyze(data):
     return inspect_source(Source(data))
 
 
-def inspect_source(source, domain_project=False):
+def inspect_source(source, domain_project=False, type_issues=None):
     operations, gaps, hidden = [], [], set()
     diagnostics = list(construction.diagnostics(source, domain_project, hidden))
+    diagnostics.extend(domain_types.single(source) if type_issues is None else type_issues)
     purity = {}
     for call in source.calls:
         kind = construction.root_kind(source, call)

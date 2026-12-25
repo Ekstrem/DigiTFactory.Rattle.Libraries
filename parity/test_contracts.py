@@ -31,9 +31,18 @@ class CompilerControls(unittest.TestCase):
 
     def test_each_gate_has_both_controls(self):
         controls = inventory()
-        for gate in ('017', '018', '023', '112', '311'):
+        for gate in ('011', '017', '018', '023', '112', '311'):
             self.assertEqual({kind for gates, kind, _ in controls.values() if gate in gates},
                              {'допуск', 'отказ'})
+
+    def test_require_the_private_model_values_field_not_a_missing_method(self):
+        name = 'mutate_model'
+        log = ('error: `Model<Scalar>` has no visible field `values`\n'
+               f' --> parity/compile/src/{name}.rt:{location(name)}:11\n')
+        self.assertTrue(correct_failure(name, 1, log))
+        for change in (log.replace('Model<', 'Other<'), log.replace('values', 'clear'),
+                       log.replace('field', 'method')):
+            self.assertFalse(correct_failure(name, 1, change))
 
     def test_custom_result_requires_the_actual_trait_position_and_source(self):
         log = ('error: expected a trait\n --> parity/compile/src/custom_result.rt:6:6\n  |\n'
